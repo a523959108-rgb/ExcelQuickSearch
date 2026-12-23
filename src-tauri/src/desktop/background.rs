@@ -115,6 +115,7 @@ pub(super) fn start(app: AppHandle) {
             {
                 admin::lock(&monitor)
             } else {
+                engine::versions::clear_private(None);
                 let _ = monitor.emit("private-closed", ());
             }
         }

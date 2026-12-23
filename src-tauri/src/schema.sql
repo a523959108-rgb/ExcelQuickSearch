@@ -152,11 +152,14 @@ WHEN NOT EXISTS (SELECT 1 FROM sheets s JOIN file_versions v ON v.id=s.version_i
     AND json_array_length(NEW.values_json)=json_array_length(s.headers_json)
     AND (NEW.business_key IS NULL OR json_array_length(NEW.business_key)=json_array_length(s.key_columns_json)))
 BEGIN SELECT RAISE(ABORT,'row, columns or key outside block definition'); END;
--- 普通 FTS5，分词由应用完成。行 ID 由 SQLite 分配，索引数据行只追加和删除。
-CREATE VIRTUAL TABLE rows_fts USING fts5(tokens,tokenize='unicode61');
-CREATE TRIGGER rows_ai AFTER INSERT ON rows BEGIN
+-- 新库仅保存词对应的行号。应用将行与全文索引写在同一事务内。
+-- 保留旧写入方传入分词时的同步触发器，兼容 0.3.1。
+-- BEGIN COMPACT FTS
+CREATE VIRTUAL TABLE rows_fts USING fts5(tokens,tokenize='unicode61',content='',contentless_delete=1,detail=none);
+CREATE TRIGGER rows_ai AFTER INSERT ON rows WHEN NEW.tokens!='' BEGIN
     INSERT INTO rows_fts(rowid,tokens) VALUES(NEW.id,NEW.tokens);
 END;
+-- END COMPACT FTS
 CREATE TRIGGER rows_ad AFTER DELETE ON rows BEGIN
     DELETE FROM rows_fts WHERE rowid=OLD.id;
 END;

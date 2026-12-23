@@ -162,6 +162,23 @@ fn paired_part(value: &str, code_first: bool, requested: Role) -> Option<&str> {
     )
 }
 
+pub(super) fn alignment_key(column: &str, header: &str) -> impl Fn(&str) -> String {
+    let part = Columns::new(normalized(column), HashSet::from([normalized(header)])).target(header);
+    move |raw| {
+        let value = normalized(raw);
+        if let Some(Part::Pair {
+            code_first,
+            requested,
+        }) = part
+        {
+            if let Some(key) = paired_part(&value, code_first, requested) {
+                return key.to_owned();
+            }
+        }
+        value
+    }
+}
+
 impl LinkedCell {
     pub fn parse(a: &Value) -> Fallible<Option<Self>> {
         let input = &a["linkedCell"];

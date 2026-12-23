@@ -1,12 +1,16 @@
-import {useState,useEffect,useRef} from "react"
+import {useState,useEffect,useLayoutEffect,useRef,useMemo} from "react"
 import {useVirtualizer} from "@tanstack/react-virtual"
-import {ChevronLeft,ChevronRight,KeyRound,ArrowUpDown,ArrowDown,ArrowUp,ChevronDown,Columns3,FileSpreadsheet,ListFilter,Pin,PanelRightOpen,GripVertical,PanelBottom,Trash2,FolderPlus} from "lucide-react"
-import {address,limit,groups,visible,schema,num,distinct,getValue,type Group,type Page,type Query,type Hit,type Patch,type UI,type Choice,type Area,type Sort,type Rule} from "./data"
+import {ArrowLeftToLine,ChevronLeft,ChevronRight,KeyRound,ArrowUpDown,ArrowDown,ArrowUp,ChevronDown,Columns3,FileSpreadsheet,ListFilter,Pin,PanelRightOpen,GripVertical,PanelBottom,Trash2,FolderPlus} from "lucide-react"
+import {address,limit,groups,visible,resultColumns,schema,num,distinct,getValue,type Group,type Page,type Query,type Hit,type Patch,type UI,type Choice,type Area,type Sort,type Rule} from "./data"
 import {Modal} from "./Chrome"
 import {Tick,Text} from "./Control"
+import {SourceHint,type Origin} from "./ResultSource"
+import {ColumnsDialog,moveColumn} from "./ResultColumns"
+import "./Results.css"
+export {ColumnsDialog}
 
 export interface Board{
- fold?:{closed:boolean};groupPage?:(group:string,offset:number)=>Promise<Hit[]>
+ fold?:{closed:boolean};groupPage?:(group:string,offset:number,size:number)=>Promise<Hit[]>
  anchors?:Record<string,Anchor>
  area:Area;pref:UI;patch:Patch;items:Hit[];choice:Choice;pick:(sel:Choice)=>void
  query?:Query;change?:(q:Query)=>void;page?:Page;compact?:boolean;cards?:boolean;hideSource?:boolean
@@ -29,27 +33,6 @@ function selectCells(sel:Choice,ids:number[],cols:string[],append:boolean){
  const cells:Choice["cells"]=append?{...sel.cells}:{}
  for(const id of ids)cells[id]=distinct([...(cells[id]??[]),...cols])
  return {cells,ids:distinct([...(append?sel.ids:[]),...ids])}
-}
-export function ColumnsDialog({first,close,pref,patch,group}:{first:Hit;close:()=>void;pref:UI;patch:Patch;group?:Group}){
- const key=schema(first)
- const [order,set]=useState(visible(first,pref.columns))
- const sorted=[...order,...first.headers.filter(h=>!order.includes(h))]
- return <Modal title="显示列与列序" close={close}>
-  <p>拖动调整顺序。复制和导出使用勾选列，同表头分组共享设置。</p>
-  <div className="line">
-   <button onClick={()=>set(first.headers)}>恢复默认列</button>
-   {!!group&&<button onClick={()=>set(order.filter(h=>!group.empty.includes(h)))}>隐藏全组空列</button>}
-  </div>
-  {sorted.map((h,i)=><div className="line prefrow" key={h} draggable onDragStart={e=>e.dataTransfer.setData("text/eqs-col",h)} onDragOver={e=>e.preventDefault()} onDrop={e=>{
-   const from=e.dataTransfer.getData("text/eqs-col")
-   if(!first.headers.includes(from))return
-   const next=order.filter(c=>c!==from);next.splice(i,0,from);set(next)
-  }}>
-   <GripVertical/><Tick label={h} v={order.includes(h)} change={v=>set(v?[...order,h]:order.filter(c=>c!==h))}/>
-   <div className="grow"/><small>{order.includes(h)?i+1:"隐藏"}</small>
-  </div>)}
-  <div className="buttons"><button onClick={close}>取消</button><button className="primary" disabled={!order.length} onClick={()=>{patch({columns:{...pref.columns,[key]:{...pref.columns[key],order}}});close()}}>应用列设置</button></div>
- </Modal>
 }
 function Filter({apply,query,column,group,close}:{apply:(q:Query)=>void;query:Query;column:string;group:string;close:()=>void}){
  const rest=query.filters??[],prev=rest.find(r=>r.column===column&&r.group===group)
@@ -83,12 +66,13 @@ function heading(group:Group,query?:Query){
  if(query?.groupBy==="sheet")return group.title
  return group.headers.slice(0,3).join(" · ")+(group.headers.length>3?" …":"")
 }
-type WithAnchors=Board&{anchors:Record<string,Anchor>}
-type Pager={offset:number;move:(next:number)=>void;collapse:()=>void}
+type WithAnchors=Board&{anchors:Record<string,Anchor>;selected:Set<number>}
+type Pager={offset:number;size:number;position:{x:number;y:number};move:(next:number)=>void;collapse:()=>void}
 export function Results(props:Board){
  const anchors=useRef<Record<string,Anchor>>({})
- const shared={...props,anchors:props.anchors??anchors.current}
- const lists=groups(props.items)
+ const selected=useMemo(()=>new Set(props.choice.ids),[props.choice.ids])
+ const shared={...props,selected,anchors:props.anchors??anchors.current}
+ const lists=useMemo(()=>groups(props.items),[props.items])
  if(props.groupPage&&props.page){
   const seed=new Map(lists)
   return <>{props.page.groups.map(group=><PagedGroup key={props.page!.queryId+":"+group.key}
@@ -97,22 +81,50 @@ export function Results(props:Board){
  return <>{lists.map(([key,list])=><ResultGroup key={key} {...shared} items={list}/>)}</>
 }
 
+// A quick scroll can put many groups into the observer queue at once. Keep
+// the cap across query changes, and cancel pending work as groups leave.
+const queue=new Set<()=>Promise<void>>()
+let running=0
+function drain(){
+ while(running<2&&queue.size){
+  const job=queue.values().next().value!
+  queue.delete(job)
+  running++
+  void job().finally(()=>{running--;drain()})
+ }
+}
+function groupSource(items:Hit[],query?:Query,count=items.length):Origin|undefined{
+ const first=items[0]
+ if(!first)return
+ // Never label a merged group from just the currently loaded page.
+ if(query?.groupBy!=="sheet"&&(count!==items.length||!items.every(h=>h.path===first.path&&h.sheet===first.sheet&&h.block===first.block)))return
+ const {file,path,sheet,block}=first
+ return {file,path,sheet,block}
+}
+function GroupTitle({title,source}:{title:string;source?:Origin}){
+ return <strong className="clip" title={source?undefined:title}>{source?<SourceHint item={source}>{title}</SourceHint>:title}</strong>
+}
+
 // Render every group heading, including sheets beyond the first global page.
 // Only nearby tables request data. Page changes never reset other groups.
 function PagedGroup(p:WithAnchors&{group:Group}){
  const {group}=p
- const [offset,move]=useState(0),[closed,fold]=useState(false)
+ const [offset,move]=useState(0),[closed,fold]=useState(!!p.fold?.closed)
+ const size=Math.max(1,Math.min(limit,Math.floor(20000/Math.max(1,group.headers.length))))
+ const position=useRef({x:0,y:0})
  const [near,show]=useState(!window.IntersectionObserver)
  const [loaded,store]=useState<{offset:number;items:Hit[]}>()
  const [error,fail]=useState(""),[retry,again]=useState(0)
  const node=useRef<HTMLDivElement>(null)
- const seeded=!offset&&p.items.length===Math.min(group.count,limit)
- const rows=seeded?p.items:loaded?.offset===offset?loaded.items:undefined
+ const seeded=!offset&&p.items.length>=Math.min(group.count,size)
+ const rows=seeded?p.items.slice(0,size):loaded?.offset===offset?loaded.items:undefined
+ const origin=useRef<Origin>()
+ if(rows)origin.current=groupSource(rows,p.query,group.count)
  const request=useRef(p.groupPage)
  request.current=p.groupPage
  useEffect(()=>{
   if(!window.IntersectionObserver)return
-  const observer=new IntersectionObserver(entries=>show(entries.at(-1)!.isIntersecting),{root:node.current?.closest(".results"),rootMargin:"300px 0px"})
+  const observer=new IntersectionObserver(entries=>show(entries.at(-1)!.isIntersecting),{root:node.current?.closest(".results"),rootMargin:"150px 0px"})
   observer.observe(node.current!)
   return ()=>observer.disconnect()
  },[])
@@ -121,23 +133,30 @@ function PagedGroup(p:WithAnchors&{group:Group}){
   if(previous.current!==p.fold){fold(!!p.fold?.closed);previous.current=p.fold}
  },[p.fold])
  useEffect(()=>{
-  if(!near||closed||rows)return
+  if(!near||closed||seeded){store(undefined);return}
+  if(rows)return
   let live=true
   fail("")
-  void request.current!(group.key,offset).then(items=>{
-   if(!items.length)throw Error("来源已变化，请刷新查询")
-   if(live)store({offset,items})
-  }).catch(e=>{if(live)fail(String(e))})
-  return ()=>{live=false}
- },[near,closed,offset,retry,group.key,!!rows])
+  const job=async()=>{
+   try{
+    const items=await request.current!(group.key,offset,size)
+    if(!items.length)throw Error("来源已变化，请刷新查询")
+    if(live)store({offset,items})
+   }catch(e){if(live)fail(String(e))}
+  }
+  queue.add(job)
+  drain()
+  return ()=>{live=false;queue.delete(job)}
+ },[near,closed,offset,retry,group.key,size,seeded,!!rows])
  const title=heading(group,p.query)
- const height=Math.min(group.count-offset,limit)*36+36
+ const height=Math.min(group.count-offset,size)*36+36
  return <div className="paged" ref={node}>
-  {rows&&!closed?<ResultGroup key={offset} {...p} items={rows} pager={{offset,move,collapse:()=>fold(true)}}/>:
+  {near&&rows&&!closed?<ResultGroup key={offset} {...p} items={rows}
+   pager={{offset,size,position:position.current,move:next=>{position.current={x:position.current.x,y:0};move(next)},collapse:()=>fold(true)}}/>:
    <article className="group">
     <header className="line">
      <button className="icon" title={closed?"展开":"折叠"} onClick={()=>fold(!closed)}><ChevronDown className={closed?"closed":""}/></button>
-     <FileSpreadsheet className="accent"/><strong className="clip" title={title}>{title}</strong><small>{num(group.count)} 行</small>
+     <FileSpreadsheet className="accent"/><GroupTitle title={title} source={origin.current}/><small>{num(group.count)} 行</small>
     </header>
     {!closed&&<div className="sheet placeholder line" style={{height}}>
      {error?<><span className="error clip" title={error}>{error}</span><button onClick={()=>again(n=>n+1)}>重试</button></>:<small>正在载入本组数据…</small>}
@@ -147,15 +166,16 @@ function PagedGroup(p:WithAnchors&{group:Group}){
 }
 const status:Record<string,string>={main:"主表",same:"一致",keyOnly:"同键",different:"有差异",empty:"缺主字段",unpaired:"未配对"}
 function ResultGroup(p:WithAnchors&{pager?:Pager}){
- const {items,pref,patch,choice,pick,query,compact,anchors}=p
+ const {items,pref,patch,choice,pick,query,compact,anchors,selected}=p
  const first=items[0],g=first.group||schema(first),key=schema(first)
  const config=pref.columns[key]??{},group=p.page?.groups.find(x=>x.key===g)
- const columns=visible(first,pref.columns),count=group?.count??items.length
+ const columns=useMemo(()=>resultColumns(first,pref,query,group),[first,pref.columns,pref.lookupHideEmpty,query,group])
+ const count=group?.count??items.length
  const [collapse,fold]=useState(false),[dialog,show]=useState<"columns"|{column:string}>()
  const scroller=useRef<HTMLDivElement>(null),drag=useRef<Range>()
  const [range,draw]=useState<Range>()
- const [width,size]=useState(config.width??{})
- const selected=new Set(choice.ids)
+ const [previewWidth,size]=useState<Record<string,number>>()
+ const width=previewWidth??config.width
  const token=p.page?.queryId
  const partial=!!p.allIds&&(count>items.length||p.page?.total===null)
  const cached=useRef<{token?:string;promise:Promise<number[]>}>()
@@ -182,8 +202,45 @@ function ResultGroup(p:WithAnchors&{pager?:Pager}){
  const some=shown>0||partial&&!!ids&&ids.some(id=>selected.has(id))
  const highlight=highlighter(query?.query??"")
  const virtual=useVirtualizer({count:items.length,getScrollElement:()=>scroller.current,estimateSize:()=>36,overscan:6})
+ // For wide sheets bound the DOM in both directions. The fixed leading
+ // columns are covered by horizontal overscan. Gaps preserve scroll width.
+ const wide=!compact&&!p.cards&&columns.length>64
+ const cellWidth=(name:string)=>typeof width?.[name]==="number"?width[name]:wide?168:undefined
+ const horizontal=useVirtualizer({horizontal:true,enabled:wide,count:columns.length,
+  getScrollElement:()=>scroller.current,estimateSize:i=>cellWidth(columns[i])??168,overscan:8})
+ useLayoutEffect(()=>{if(wide)horizontal.measure()},[width,wide,columns])
+ const slice=horizontal.getVirtualItems()
+ const displayed=wide?slice.map(c=>columns[c.index]):columns
+ const leftGap=wide?slice[0]?.start??0:0
+ const rightGap=wide?horizontal.getTotalSize()-(slice.at(-1)?.end??0):0
+ const indexes=useMemo(()=>new Map(first.headers.map((h,i)=>[h,i])),[first.headers])
+ const compactFields=useMemo(()=>compact?new Set(columns):undefined,[compact,columns])
+ function cellIndex(hit:Hit,name:string){
+  const i=indexes.get(name)!
+  return hit.headers[i]===name?i:hit.headers.indexOf(name)
+ }
+ function digest(hit:Hit){
+  // A compact summary is truncated by the cell. Keep all values in the
+  // detail drawer without mounting thousands of invisible spans.
+  const fields=hit.matchedColumns.length?hit.matchedColumns.filter(c=>compactFields?.has(c)):columns
+  const preview=[]
+  for(const name of fields.length?fields:columns){
+   const value=hit.values[cellIndex(hit,name)]
+   if(!value?.trim())continue
+   if(preview.length===8){preview.push("…");break}
+   preview.push(<span key={name}>{name}　{highlight(value)}　</span>)
+  }
+  return preview
+ }
  const virtualRows=virtual.getVirtualItems()
  const top=virtualRows[0]?.start??0,bottom=virtual.getTotalSize()-(virtualRows.at(-1)?.end??0)
+ const position=p.pager?.position
+ useLayoutEffect(()=>{
+  const el=scroller.current
+  if(!position||!el)return
+  el.scrollTo(position.x,position.y)
+  return ()=>{position.x=el.scrollLeft;position.y=el.scrollTop}
+ },[position])
  const close=()=>show(undefined)
  const setWidths=(w:Record<string,number>)=>patch({columns:{...pref.columns,[key]:{...config,width:w}}})
  const exec=(op:()=>Promise<void>)=>{void op().catch(e=>p.problem(String(e)))}
@@ -231,17 +288,18 @@ function ResultGroup(p:WithAnchors&{pager?:Pager}){
  function resize(e:React.MouseEvent,k:string){
   e.preventDefault();e.stopPropagation()
   const start=e.clientX,w=e.currentTarget.parentElement!.getBoundingClientRect().width
-  let next=width
+  let next=width??{}
   function move(ev:MouseEvent){next={...width,[k]:Math.round(Math.max(90,Math.min(880,w+ev.clientX-start)))};size(next)}
-  function end(){window.removeEventListener("mousemove",move);setWidths(next)}
+  function end(){window.removeEventListener("mousemove",move);setWidths(next);size(undefined)}
   window.addEventListener("mousemove",move);window.addEventListener("mouseup",end,{once:true})
  }
- function reorder(e:React.DragEvent,name:string){
-  const from=e.dataTransfer.getData("text/eqs-col")
-  if(!columns.includes(from))return
-  const order=columns.filter(c=>c!==from)
-  order.splice(columns.indexOf(name),0,from)
+ function toStart(){if(scroller.current)scroller.current.scrollLeft=0}
+ function reorder(from:string,to?:string){
+  if(!columns.includes(from)||from===to)return
+  const full=visible(first,pref.columns)
+  const order=moveColumn(full,from,to?full.indexOf(to):0)
   patch({columns:{...pref.columns,[key]:{...config,order}}})
+  if(!to)toStart()
  }
  const source=(h:Hit)=>h.file+" / "+h.sheet+" · "+h.block+" · "+address(h)
  function controls(hit:Hit){
@@ -250,7 +308,7 @@ function ResultGroup(p:WithAnchors&{pager?:Pager}){
    <input type="checkbox" aria-label={"选择 "+address(hit)} checked={selected.has(hit.id)} onChange={e=>{const v=e.target.checked,s=(e.nativeEvent as MouseEvent).shiftKey;exec(()=>selectRow(hit,v,s))}}/>
    {p.remove?<button title="移除快照" className="icon" onClick={()=>p.remove!(hit)}><Trash2/></button>:
    <button title={hit.pinned?"已固定":"固定此行"} className={"icon"+(hit.pinned?" accent":"")} onClick={()=>p.pin(hit)}><Pin fill={hit.pinned?"currentColor":"none"}/></button>}
-   <span className="clip" title={source(hit)}>{address(hit)}</span>
+   <SourceHint item={hit}>{address(hit)}</SourceHint>
    {hit.stale&&<span className="warn" title={hit.state}>旧</span>}
    {(hit.meta?.hidden||hit.meta?.hiddenCols?.length>0)&&<span className="warn" title="原表包含隐藏数据">隐</span>}
   </div>
@@ -267,19 +325,19 @@ function ResultGroup(p:WithAnchors&{pager?:Pager}){
  return <article className="group">
   <header className="line">
    <button className="icon" title={collapse?"展开":"折叠"} onClick={()=>pager?pager.collapse():fold(!collapse)}><ChevronDown className={collapse?"closed":""}/></button>
-   <FileSpreadsheet className="accent"/><strong className="clip" title={groupTitle}>{groupTitle}</strong>
+   <FileSpreadsheet className="accent"/><GroupTitle title={groupTitle} source={groupSource(items,query,count)}/>
    <small>{num(count)} 行</small><div className="grow"/>
-   {pager&&count>limit&&<div className="line pager">
-    <button className="icon" title="本组上一页" disabled={!pager.offset} onClick={()=>pager.move(Math.max(0,pager.offset-limit))}><ChevronLeft/></button>
-    <small>{pager.offset/limit+1} / {Math.ceil(count/limit)}</small>
-    <button className="icon" title="本组下一页" disabled={pager.offset+limit>=count} onClick={()=>pager.move(pager.offset+limit)}><ChevronRight/></button>
+   {pager&&count>pager.size&&<div className="line pager">
+    <button className="icon" title="本组上一页" disabled={!pager.offset} onClick={()=>pager.move(Math.max(0,pager.offset-pager.size))}><ChevronLeft/></button>
+    <small>{pager.offset/pager.size+1} / {Math.ceil(count/pager.size)}</small>
+    <button className="icon" title="本组下一页" disabled={pager.offset+pager.size>=count} onClick={()=>pager.move(pager.offset+pager.size)}><ChevronRight/></button>
    </div>}
    <button className="bare" title="反选本组全部页面" onClick={()=>exec(()=>whole(true))}>反选</button>
    <button className="bare" onClick={()=>show("columns")} title="显示列设置"><Columns3/>{columns.length}/{first.headers.length} 列</button>
   </header>
   {!collapse&&(p.cards?<div className="cards">{items.map(hit=><section key={hit.id} onDragOver={e=>e.preventDefault()} onDrop={e=>drop(e,hit)} onDoubleClick={()=>p.open(hit)}>
     <div className="line">{controls(hit)}<button className="icon" title="查看详情" onClick={()=>p.detail(hit)}><PanelRightOpen/></button></div>
-    <small>{source(hit)}</small>
+    <small><SourceHint item={hit}>{source(hit)}</SourceHint></small>
     {columns.filter(n=>getValue(hit,n)).map(n=><p key={n}>{n}　{getValue(hit,n)}</p>)}
     {hit.note&&<p className="warn">{hit.note}</p>}
   </section>)}</div>:<div ref={scroller} className="sheet">
@@ -288,14 +346,18 @@ function ResultGroup(p:WithAnchors&{pager?:Pager}){
      <th className="lead"><input type="checkbox" aria-label="全选本组所有页面" checked={all} ref={node=>{if(node)node.indeterminate=some&&!all}} onChange={()=>exec(()=>whole())}/>原表位置</th>
      {compare&&<th>对照</th>}
      {sourceCol&&<th>来源文件 / 工作表 · 表块</th>}{batch&&<th>命中关键词</th>}{p.remove&&<th>备注</th>}
-     {compact?<><th>来源文件</th><th>工作表 · 表块</th><th>命中摘要</th></>:columns.map(name=>{
+     {leftGap>0&&<th aria-hidden className="rc-gap" style={{minWidth:leftGap}}/>}
+     {compact?<><th>来源文件</th><th>工作表 · 表块</th><th>命中摘要</th></>:displayed.map(name=>{
       const sorted=query?.sort?.column===name,active=query?.filters?.some(r=>r.column===name&&r.group===g)
-      const w=width[name]??config.width?.[name]
-      return <th key={name} style={{minWidth:w,maxWidth:w}} draggable onDragStart={e=>e.dataTransfer.setData("text/eqs-col",name)} onDragOver={e=>e.preventDefault()} onDrop={e=>reorder(e,name)}>
+      const w=cellWidth(name)
+      return <th key={name} style={{minWidth:w,maxWidth:w}} draggable onDragStart={e=>e.dataTransfer.setData("text/eqs-col",name)} onDragOver={e=>e.preventDefault()} onDrop={e=>reorder(e.dataTransfer.getData("text/eqs-col"),name)}>
        <div className="line">
         <button className="handle icon" title={"选择整列 "+name} onClick={()=>exec(()=>whole(false,name))}><GripVertical/></button>
         {query?.primaryFields?.includes(name)&&<KeyRound className="accent" aria-label="主字段"/>}
-        <span className="clip grow" title={name}>{name}</span>
+        {columns[0]===name?<span className="clip grow" title={name}>{name}</span>:
+         <button className="rc-first grow" title={"移至首列 "+name} onClick={()=>reorder(name)}>
+          <span className="clip">{name}</span><ArrowLeftToLine/>
+         </button>}
         {query&&<><button className={"icon"+(sorted?" accent":"")} title={"排序 "+name} onClick={()=>p.change?.({...query,sort:{column:name,type:query.sort?.type??"auto",desc:sorted?!query.sort?.desc:false}})}>
          {sorted?(query.sort?.desc?<ArrowDown/>:<ArrowUp/>):<ArrowUpDown/>}</button>
         <button title={"筛选 "+name} className={"icon"+(active?" accent":"")} onClick={()=>show({column:name})}><ListFilter/></button></>}
@@ -303,6 +365,7 @@ function ResultGroup(p:WithAnchors&{pager?:Pager}){
        <span className="resizer" onMouseDown={e=>resize(e,name)} onDragStart={e=>e.preventDefault()}/>
       </th>
      })}
+     {rightGap>0&&<th aria-hidden className="rc-gap" style={{minWidth:rightGap}}/>}
      <th className="trail">详情</th>
     </tr></thead>
     <tbody>
@@ -315,16 +378,18 @@ function ResultGroup(p:WithAnchors&{pager?:Pager}){
        {compare&&<td className="compare-cell" onClick={()=>p.detail(hit)}>
         <span className={hit.meta?.primaryMatch} title={hit.meta?.differentColumns?.join("、")||"查看记录详情"}>{status[hit.meta?.primaryMatch]??"—"}</span>
        </td>}
-       {sourceCol&&<td className="origin" title={hit.path+" · "+source(hit)}>{hit.file} / {hit.sheet} · {hit.block}</td>}
+       {sourceCol&&<td className="origin"><SourceHint item={hit}>{hit.file} / {hit.sheet} · {hit.block}</SourceHint></td>}
        {batch&&<td title={hit.matchedKeywords.join("、")}>{hit.matchedKeywords.join("、")}</td>}
        {p.remove&&<td onClick={()=>p.detail(hit)} title="编辑备注">{hit.note||"添加备注"}</td>}
-       {compact?<><td onClick={()=>p.detail(hit)}>{hit.file}</td><td onClick={()=>p.detail(hit)}>{hit.sheet} · {hit.block}</td><td onClick={()=>p.detail(hit)} className="digest">{(hit.matchedColumns.length?hit.matchedColumns:columns).map(c=><span key={c}>{c}　{highlight(getValue(hit,c))}　</span>)}</td></>:
-       columns.map(name=>{
+       {leftGap>0&&<td aria-hidden className="rc-gap"/>}
+       {compact?<><td onClick={()=>p.detail(hit)}><SourceHint item={hit}>{hit.file}</SourceHint></td><td onClick={()=>p.detail(hit)}><SourceHint item={hit}>{hit.sheet} · {hit.block}</SourceHint></td><td onClick={()=>p.detail(hit)} className="digest">{digest(hit)}</td></>:
+       displayed.map(name=>{
         const different=compare&&hit.meta?.differentColumns?.includes(name)
-        const val=getValue(hit,name),marked=cells?.includes(name)||(drawRows.includes(hit.id)&&drawCols.includes(name))
-        const i=hit.headers.indexOf(name),hidden=hit.meta?.hiddenCols?.includes(i),inherited=hit.meta?.inherited?.includes(i),masked=p.area==="collection"&&hit.projection?.length&&!hit.projection.includes(name)
+        const i=cellIndex(hit,name)
+        const val=hit.values[i]??"",marked=cells?.includes(name)||(drawRows.includes(hit.id)&&drawCols.includes(name))
+        const hidden=hit.meta?.hiddenCols?.includes(i),inherited=hit.meta?.inherited?.includes(i),masked=p.area==="collection"&&hit.projection?.length&&!hit.projection.includes(name)
         const tag=hidden?"原表隐藏列　":inherited?"合并单元格继承值　":masked?"未收集此列　":""
-        const w=width[name]??config.width?.[name]
+        const w=cellWidth(name)
         return <td key={name} className={"cell"+(different?" conflict":"")+(marked?" marked":"")+(tag?" annotated":"")+(hit.matchedColumns?.includes(name)?" matched":"")} title={(different?"主表值　"+(hit.meta.primaryValues?.[name]||"（空）")+"\n当前值　":"")+tag+val} style={{minWidth:w,maxWidth:w}}
          onMouseDown={e=>{
           if(e.button!==0)return
@@ -335,6 +400,7 @@ function ResultGroup(p:WithAnchors&{pager?:Pager}){
          onMouseEnter={()=>{if(drag.current){drag.current={...drag.current,to:{id:hit.id,column:name}};draw(drag.current)}}}
         >{highlight(val)}</td>
        })}
+       {rightGap>0&&<td aria-hidden className="rc-gap"/>}
        <td className="trail" onDoubleClick={e=>e.stopPropagation()}>
         <div className="line">
         {p.area==="result"&&<button className="icon" title="加入收集" onClick={()=>p.collect(hit)}><FolderPlus/></button>}
@@ -347,7 +413,7 @@ function ResultGroup(p:WithAnchors&{pager?:Pager}){
     </tbody>
    </table>
   </div>)}
-  {dialog==="columns"&&<ColumnsDialog {...{first,close,pref,patch,group}}/>}
+  {dialog==="columns"&&<ColumnsDialog {...{first,close,pref,patch,group}} ignoreEmpty={!!query?.linkedCell&&pref.lookupHideEmpty} onApply={toStart}/>}
   {dialog&&dialog!=="columns"&&query&&p.change&&<Filter query={query} group={g} column={dialog.column} apply={p.change} close={close}/>}
  </article>
 }

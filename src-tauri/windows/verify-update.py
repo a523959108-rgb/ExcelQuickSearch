@@ -14,9 +14,9 @@ import winreg
 
 ROOT = Path(__file__).resolve().parents[1]
 KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\ExcelQuickSearch"
-PREVIOUS_VERSION = "0.3.0"
+PREVIOUS_VERSION = "0.3.1"
 BASE_URL = f"https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v{PREVIOUS_VERSION}"
-PREVIOUS_SHA = "dfb4e9c7c8f34e1e7f665bc31787ecbe71e751052d11d7df1d82eaea3225b98f"
+PREVIOUS_SHA = "f1e5e8eb4461fefa4ad82bde44af2a98924232baa10ee5ca2e83ad47d57cbaa1"
 
 
 def registered(name):

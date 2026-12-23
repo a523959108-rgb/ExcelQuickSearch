@@ -32,3 +32,7 @@ dialog:has(.pref-layout){width:min(880px,94vw)}
 .health .warn{font-size:12px;line-height:1.5}
 .health .filters{position:sticky;top:-18px;background:var(--slate);padding:8px;border-radius:6px;z-index:1}
 .private-row{display:grid;grid-template-columns:145px minmax(0,1fr)}
+.diag{display:grid;gap:12px;grid-template-columns:minmax(0,1fr)}
+.diag .line{flex-wrap:wrap}
+.diag p{margin:0;font-size:12px;line-height:1.65}
+.diag pre{max-height:min(27vh,236px);min-height:160px;border:1px solid var(--line);border-radius:7px;background:var(--slate);padding:10px;font:12px/1.65 Consolas,monospace;overflow:auto;margin:0;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text}

@@ -1,0 +1,16 @@
+.shortcuts .qc-edit{gap:5px}
+.shortcuts .qc-bar{gap:4px;min-width:64px}
+.shortcuts .qc-bar select{width:64px}
+.shortcuts .qc-bar .quickList{flex-wrap:nowrap;gap:2px}
+.shortcuts .qc-bar .quickList button{outline-offset:-2px}
+dialog.wide:has(.qc-dialog){width:min(94vw,740px)}
+.qc-dialog fieldset{min-width:0;border:0;padding:0}
+.qc-dialog code{border-radius:4px;background:var(--quiet);color:var(--green);padding:2px 4px}
+.qc-dialog .qc-label,.qc-dialog .qc-row{display:grid;grid-template-columns:24% minmax(0,1fr) 92px;align-items:center;gap:10px;padding:4px 2px}
+.qc-dialog .qc-label{font-size:12px;color:var(--muted)}
+.qc-dialog .qc-label small{text-align:center}
+.qc-dialog .qc-list{max-height:min(38vh,365px);overflow:auto;padding:2px}
+.qc-dialog .qc-row .line{gap:3px}
+.qc-dialog .qc-actions{padding:4px 0 14px;border-bottom:1px solid var(--line)}
+.qc-dialog .buttons{margin-top:16px}
+.qc-dialog .buttons small{white-space:normal}

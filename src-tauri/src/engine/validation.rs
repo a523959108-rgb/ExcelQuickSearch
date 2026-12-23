@@ -18,6 +18,43 @@ fn database(root: &Path) -> (tempfile::TempDir, PathBuf) {
 }
 
 #[test]
+fn editable_quick_conditions_are_atomic_and_local_to_the_library() -> Res<()> {
+    let dir = tempfile::tempdir().map_err(err)?;
+    let db = dir.path().join("old.db");
+    init(&db)?;
+    let aliases = json!([{"name":"机会点","columns":["机会点编码","机会点编/名称"]}]);
+    let old = command(&db, "set", json!({"aliases":aliases}))?;
+    assert!(old.get("quickConditions").is_none());
+    let first = json!([{"name":"机会点","query":"机会点:"},{"name":"ID","query":"订单号：＝"}]);
+    command(&db, "set", json!({"quickConditions":first}))?;
+    let edited = json!([{"name":"北区机会","query":"分区:=北区 (机会点:OP | 项目:合同)"},{"name":"ID","query":"订单号:="}]);
+    command(&db, "set", json!({"quickConditions":edited}))?;
+    for invalid in [
+        json!([{"name":" ","query":"客户:"}]),
+        json!([{"name":"客户","query":""}]),
+        json!([{"name":"ID","query":"订单:"},{"name":"ｉｄ","query":"合同:"}]),
+        json!([{"name":"北区","query":"(分区:北区 |"}]),
+        json!([{"name":"客户","query":":="}]),
+    ] {
+        assert!(command(&db, "set", json!({"quickConditions":invalid})).is_err());
+    }
+    let saved = command(&db, "get", json!({}))?;
+    assert_eq!(saved["quickConditions"], edited);
+    assert_eq!(saved["aliases"], aliases);
+    assert_eq!(saved["revision"], old["revision"]);
+    let other = dir.path().join("other.db");
+    init(&other)?;
+    assert!(command(&other, "get", json!({}))?
+        .get("quickConditions")
+        .is_none());
+    for value in [json!([]), Value::Null] {
+        command(&db, "set", json!({"quickConditions":value}))?;
+        assert_eq!(command(&db, "get", json!({}))?["quickConditions"], value);
+    }
+    Ok(())
+}
+
+#[test]
 fn reconcile_and_detail_preserve_order() -> Res<()> {
     let (_dir, db) = database(&sample("01_索引源"));
     let mut a = json!({"entries":["云岚科技有限公司","松潮数码有限公司","星湾工业有限公司","云岚科技有限公司","栖川物流有限公司"],

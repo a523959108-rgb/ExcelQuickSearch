@@ -4,7 +4,7 @@ mod manage;
 mod query;
 mod result;
 mod snapshot;
-mod versions;
+pub mod versions;
 use crate::parser;
 pub use manage::{exclude, load_rules, save_rules};
 use query::Query;
@@ -265,6 +265,14 @@ fn hash(s: &str) -> String {
     format!("{:x}", Sha256::digest(s.as_bytes()))
 }
 
+// Only invalidate that screen's search, including late requests for its groups.
+// A bounded set avoids retaining historical UI state. Exports and sync use separate tickets.
+static STOPPED: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+pub fn cancel_screen(args: &Value) {
+    if let Some(id) = args["screenId"].as_u64().filter(|id| *id != 0) {
+        STOPPED[id as usize % STOPPED.len()].store(id, Ordering::Release);
+    }
+}
 static CANCEL: AtomicU64 = AtomicU64::new(0);
 pub fn cancel_all() {
     CANCEL.fetch_add(1, Ordering::SeqCst);
@@ -334,85 +342,101 @@ fn ingest(
     if same && !force && rules.is_none() {
         return Ok(false);
     }
-    if path
-        .extension()
-        .is_some_and(|s| s.eq_ignore_ascii_case("et"))
-    {
-        return Err("请先通过 WPS 将 .et 文件转换为独立的 XLSX 副本".into());
-    }
-    let saved = load_rules(c, &k)?;
-    let config = rules.unwrap_or(&saved);
-    let blocks = std::panic::catch_unwind(|| parser::parse_with(path, config))
-        .map_err(|_| "解析器无法处理此文件，已保留原索引")??;
-    check(task)?;
-    let tx = c.transaction()?;
-    tx.execute(
-        "DELETE FROM file_versions WHERE file_id=?1 AND state='staging'",
-        [id],
-    )?;
-    tx.execute("UPDATE files SET state='pending' WHERE id=?1", [id])?;
-    tx.execute("INSERT INTO file_versions(file_id,state,mtime_ns,size_bytes,rules_revision,built_ms) VALUES(?1,'staging',?2,?3,2,?4)",params![id,mtime,size,now()])?;
-    let v = tx.last_insert_rowid();
-    bump(&tx)?;
-    tx.commit()?;
-    let mut written = 0usize;
-    for mut b in blocks {
-        if b.headers.is_empty() {
-            continue;
-        }
-        let headers = serde_json::to_string(&b.headers)?;
-        let last = b.last_row.max(b.header_row + b.depth.saturating_sub(1));
-        let keys = serde_json::to_string(&b.key_columns)?;
-        let key_indices = manage::key_indices(&b.headers, &b.key_columns)?;
-        c.execute("INSERT INTO sheets(version_id,sheet_name,block_key,first_column_num,last_column_num,
+    crate::diagnostics::measure(
+        "import",
+        &[("file", id as u64), ("bytes", size as u64)],
+        || {
+            if path
+                .extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case("et"))
+            {
+                return Err("请先通过 WPS 将 .et 文件转换为独立的 XLSX 副本".into());
+            }
+            let saved = load_rules(c, &k)?;
+            let config = rules.unwrap_or(&saved);
+            check(task)?;
+            let tx = c.transaction()?;
+            tx.execute(
+                "DELETE FROM file_versions WHERE file_id=?1 AND state='staging'",
+                [id],
+            )?;
+            tx.execute("UPDATE files SET state='pending' WHERE id=?1", [id])?;
+            tx.execute("INSERT INTO file_versions(file_id,state,mtime_ns,size_bytes,rules_revision,built_ms) VALUES(?1,'staging',?2,?3,2,?4)",params![id,mtime,size,now()])?;
+            let v = tx.last_insert_rowid();
+            bump(&tx)?;
+            tx.commit()?;
+            let mut written = 0usize;
+            let mut last_log = 0usize;
+            let mut sheet = 0;
+            let mut key_indices = Vec::new();
+            let mut receive = |mut b: parser::Block, initial: bool| -> Fallible<()> {
+                check(task)?;
+                if b.headers.is_empty() {
+                    return Ok(());
+                }
+                if initial {
+                    let headers = serde_json::to_string(&b.headers)?;
+                    let last = b.last_row.max(b.header_row + b.depth.saturating_sub(1));
+                    let keys = serde_json::to_string(&b.key_columns)?;
+                    key_indices = manage::key_indices(&b.headers, &b.key_columns)?;
+                    c.execute("INSERT INTO sheets(version_id,sheet_name,block_key,first_column_num,last_column_num,
              header_row_num,header_depth,last_row_num,headers_json,schema_hash,key_columns_json,meta_json)
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
              params![v,b.sheet,b.key,b.first_col,b.first_col+b.headers.len() as u32-1,b.header_row,b.depth,last,
              headers,hash(&headers),keys,serde_json::to_string(&b.meta)?])?;
-        let sheet = c.last_insert_rowid();
-        let mut buffer = Vec::with_capacity(5000);
-        for (row, values) in b.rows {
-            let mut meta = b.row_meta.remove(&row).unwrap_or_else(|| json!({}));
-            if yes(&b.meta["hiddenSheet"]) {
-                meta["hiddenSheet"] = true.into()
-            }
-            if b.meta["hiddenCols"].is_array() && meta["hiddenCols"].is_null() {
-                meta["hiddenCols"] = b.meta["hiddenCols"].clone();
-            }
-            buffer.push((row, values, meta));
-            if buffer.len() == 5000 {
+                    sheet = c.last_insert_rowid();
+                }
+                let mut buffer = Vec::with_capacity(b.rows.len());
+                for (row, values) in b.rows {
+                    let mut meta = b.row_meta.remove(&row).unwrap_or_else(|| json!({}));
+                    if yes(&b.meta["hiddenSheet"]) {
+                        meta["hiddenSheet"] = true.into()
+                    }
+                    if b.meta["hiddenCols"].is_array() && meta["hiddenCols"].is_null() {
+                        meta["hiddenCols"] = b.meta["hiddenCols"].clone();
+                    }
+                    buffer.push((row, values, meta));
+                }
                 written += write_chunk(c, sheet, &key_indices, &mut buffer, task)?;
+                if initial || written - last_log >= 10000 {
+                    crate::diagnostics::progress(id, written);
+                    last_log = written;
+                }
+                Ok(())
+            };
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                parser::stream(path, config, |b, initial| receive(b, initial).map_err(err))
+            }))
+            .map_err(|_| "解析器无法处理此文件，已保留原索引")??;
+            check(task)?;
+            let tx = c.transaction()?;
+            let count:usize=tx.query_row("SELECT coalesce(sum((SELECT count(*) FROM rows WHERE sheet_id=s.id)),0) FROM sheets s WHERE version_id=?1",[v],|r|r.get(0))?;
+            if written != count || signature(path)? != (mtime, size) {
+                return Err("同步期间文件发生变动，请重试".into());
             }
-        }
-        written += write_chunk(c, sheet, &key_indices, &mut buffer, task)?;
-    }
-    check(task)?;
-    let tx = c.transaction()?;
-    let count:usize=tx.query_row("SELECT coalesce(sum((SELECT count(*) FROM rows WHERE sheet_id=s.id)),0) FROM sheets s WHERE version_id=?1",[v],|r|r.get(0))?;
-    if written != count || signature(path)? != (mtime, size) {
-        return Err("同步期间文件发生变动，请重试".into());
-    }
-    if tx.execute("UPDATE file_versions SET state='ready',built_ms=?2 WHERE id=?1 AND state='staging'",params![v,now()])?!=1||
+            if tx.execute("UPDATE file_versions SET state='ready',built_ms=?2 WHERE id=?1 AND state='staging'",params![v,now()])?!=1||
         tx.execute("UPDATE files SET active_version_id=?1,state='ok',error_msg=NULL,missing_since_ms=NULL,last_attempt_ms=?2 WHERE id=?3 AND active_version_id IS ?4",params![v,now(),id,old])?!=1{return Err("来源已更新，请重试".into())}
-    if let Some(prev) = old {
-        if tx.execute(
-            "UPDATE file_versions SET state='retired' WHERE id=?1 AND state='ready'",
-            [prev],
-        )? != 1
-        {
-            return Err("原版本已失效".into());
-        }
-    }
-    if let Some(config) = rules {
-        manage::persist_rules(&tx, &k, config)?;
-    }
-    bump(&tx)?;
-    tx.commit()?;
-    c.execute(
-        "DELETE FROM file_versions WHERE file_id=?1 AND state='retired'",
-        [id],
-    )?;
-    Ok(true)
+            if let Some(prev) = old {
+                if tx.execute(
+                    "UPDATE file_versions SET state='retired' WHERE id=?1 AND state='ready'",
+                    [prev],
+                )? != 1
+                {
+                    return Err("原版本已失效".into());
+                }
+            }
+            if let Some(config) = rules {
+                manage::persist_rules(&tx, &k, config)?;
+            }
+            bump(&tx)?;
+            tx.commit()?;
+            c.execute(
+                "DELETE FROM file_versions WHERE file_id=?1 AND state='retired'",
+                [id],
+            )?;
+            Ok(true)
+        },
+    )
 }
 
 fn write_chunk(
@@ -427,21 +451,53 @@ fn write_chunk(
     }
     check(task)?;
     let len = buffer.len();
+    use rayon::prelude::*;
+    static PREP: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    let pool = PREP.get_or_init(|| {
+        let n = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(4);
+        rayon::ThreadPoolBuilder::new().num_threads(n).build().ok()
+    });
+    let encode = |(row, values, meta): (u32, Vec<String>, Value)| {
+        let data = serde_json::to_string(&values)?;
+        let digest = hash(&data);
+        Ok::<_, serde_json::Error>((
+            row,
+            data,
+            serde_json::to_string(&meta)?,
+            digest,
+            query::tokens(&values, &meta),
+            manage::business_key(&values, keys),
+        ))
+    };
+    let ready = match pool {
+        Some(p) if len >= 256 => p.install(|| {
+            std::mem::take(buffer)
+                .into_par_iter()
+                .map(encode)
+                .collect::<Result<Vec<_>, _>>()
+        })?,
+        _ => buffer
+            .drain(..)
+            .map(encode)
+            .collect::<Result<Vec<_>, _>>()?,
+    };
+    check(task)?;
     let tx = c.transaction()?;
     {
         let mut insert=tx.prepare("INSERT INTO rows(sheet_id,excel_row_num,values_json,cell_meta_json,row_digest,tokens,business_key) VALUES(?1,?2,?3,?4,?5,?6,?7)")?;
-        for (row, values, meta) in buffer.drain(..) {
-            let data = serde_json::to_string(&values)?;
-            let key = manage::business_key(&values, keys);
-            insert.execute(params![
-                sheet,
-                row,
-                data,
-                serde_json::to_string(&meta)?,
-                hash(&data),
-                query::tokens(&values, &meta),
-                key
-            ])?;
+        // Legacy libraries let rows_ai index the stored token string. In the
+        // compact format insert it only into FTS, in this same transaction.
+        let mut fts = crate::database::compact_index(&tx)?
+            .then(|| tx.prepare("INSERT INTO rows_fts(rowid,tokens) VALUES(?1,?2)"))
+            .transpose()?;
+        for (row, data, meta, digest, tokens, key) in ready {
+            let stored = if fts.is_some() { "" } else { tokens.as_str() };
+            let id = insert.insert(params![sheet, row, data, meta, digest, stored, key])?;
+            if let Some(fts) = &mut fts {
+                fts.execute(params![id, tokens])?;
+            }
         }
     }
     tx.commit()?;
@@ -467,6 +523,23 @@ fn fail(c: &mut Connection, id: i64, message: &str) -> Fallible<()> {
 }
 
 fn scan(
+    db: &Path,
+    add: Option<&Path>,
+    force: bool,
+    events: &[std::path::PathBuf],
+    progress: impl Fn(usize, usize, &str),
+) -> Fallible<Stats> {
+    crate::diagnostics::measure(
+        "scan",
+        &[
+            ("add", add.is_some() as u64),
+            ("force", force as u64),
+            ("events", events.len() as u64),
+        ],
+        || scan_inner(db, add, force, events, progress),
+    )
+}
+fn scan_inner(
     db: &Path,
     add: Option<&Path>,
     force: bool,
@@ -675,9 +748,22 @@ pub fn selected(db: &Path, args: Value) -> Res<Vec<Hit>> {
     result::run(&tx, &args, "select").map(|v| v.1).map_err(err)
 }
 pub fn command(db: &Path, op: &str, args: Value) -> Res<Value> {
-    exec(db, op, &args).map_err(err)
+    crate::diagnostics::measure(
+        op,
+        &[
+            ("scope", list(&args["sheetScope"]).len() as u64),
+            ("quick", yes(&args["quick"]) as u64),
+            ("offset", args["offset"].as_u64().unwrap_or(0)),
+            ("limit", args["limit"].as_u64().unwrap_or(0)),
+        ],
+        || exec(db, op, &args).map_err(err),
+    )
 }
 fn exec(db: &Path, op: &str, args: &Value) -> Fallible<Value> {
+    if op == "cancel_screen" {
+        cancel_screen(args);
+        return Ok(Value::Null);
+    }
     if op == "cancel" {
         cancel_all();
         return Ok(Value::Null);
@@ -694,6 +780,10 @@ fn exec(db: &Path, op: &str, args: &Value) -> Fallible<Value> {
     let mut c = open(db)?;
     revision(&c, args)?;
     match op {
+        "align" => {
+            let tx = c.transaction()?;
+            result::align(&tx, args)
+        }
         "version_catalog" | "versions" => {
             let tx = c.transaction()?;
             versions::dispatch(&tx, op, args)

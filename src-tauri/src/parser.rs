@@ -1,5 +1,7 @@
 //! Read-only spreadsheet import. Coordinates are always one-based, including after splitting a sheet.
 mod editor;
+mod private_grid;
+pub(crate) use private_grid::private_blocks;
 mod source;
 mod xlsx;
 use calamine::{open_workbook_auto, Data, Reader, SheetVisible};
@@ -183,6 +185,22 @@ pub fn parse_with(path: &Path, rules: &Value) -> Result<Vec<Block>, String> {
     Ok(result)
 }
 
+// Deliver bounded row batches to the staging version while its workbook is open.
+// Successful publication still swaps every sheet of a file in one transaction.
+pub(crate) fn stream(
+    path: &Path,
+    rules: &Value,
+    mut send: impl FnMut(Block, bool) -> Result<(), String>,
+) -> Result<(), String> {
+    let cfg: Rules = if rules.is_null() {
+        Rules::default()
+    } else {
+        serde_json::from_value(rules.clone()).map_err(|e| format!("解析规则无效，{e}"))?
+    };
+    source::visit(path, &cfg, None, |g| g.emit(&cfg, false, true, &mut send))?;
+    Ok(())
+}
+
 impl Grid {
     // A blank row may simply separate two records. Only split at a plausible new text header.
     fn regions(&self) -> Vec<Rule> {
@@ -266,9 +284,24 @@ impl Grid {
         }
         push(start, width);
     }
-    fn blocks(mut self, cfg: &Rules, preview: bool) -> Result<Vec<Block>, String> {
+    fn blocks(self, cfg: &Rules, preview: bool) -> Result<Vec<Block>, String> {
+        let mut blocks = vec![];
+        self.emit(cfg, preview, false, &mut |b, _| {
+            blocks.push(b);
+            Ok(())
+        })?;
+        Ok(blocks)
+    }
+
+    fn emit(
+        mut self,
+        cfg: &Rules,
+        preview: bool,
+        chunks: bool,
+        send: &mut impl FnMut(Block, bool) -> Result<(), String>,
+    ) -> Result<(), String> {
         if self.data.is_empty() {
-            return Ok(vec![]);
+            return Ok(());
         }
         let mut regions: Vec<_> = cfg
             .blocks
@@ -309,7 +342,7 @@ impl Grid {
                 return Err("同一工作表内的表块名称须非空且不能重复".into());
             }
         }
-        let mut output = vec![];
+        let mut merge_budget = 96usize * 1024 * 1024;
         for (i, reg) in regions.iter().enumerate() {
             if regions[..i].iter().any(|b| b.overlap(reg)) {
                 return Err(format!("{} 与其他表块重叠，请重新划定", reg.block_key));
@@ -320,6 +353,9 @@ impl Grid {
                 [(top - self.top) as usize..=(reg.last_row - self.top) as usize]
                 .iter_mut()
                 .map(|r| {
+                    if left == self.left && r.len() == (reg.last_col - left + 1) as usize {
+                        return std::mem::take(r);
+                    }
                     r[(left - self.left) as usize..=(reg.last_col - self.left) as usize]
                         .iter_mut()
                         .map(std::mem::take)
@@ -357,6 +393,10 @@ impl Grid {
                     for x in c..=end {
                         let target = &mut grid[(y - top) as usize][(x - left) as usize];
                         if target.is_empty() {
+                            merge_budget =
+                                merge_budget.checked_sub(orig.len() + 48).ok_or_else(|| {
+                                    format!("{} 的合并区域展开后过大，请缩小合并范围", self.name)
+                                })?;
                             target.clone_from(&orig);
                             from.insert((y, x), (r, c));
                         }
@@ -404,26 +444,49 @@ impl Grid {
             if !manual && depth == 0 {
                 warnings.push("未能确定表头，已保留全部数据行".into())
             }
-            let mut rows = vec![];
-            let mut row_meta = HashMap::new();
+            let mut initial = true;
+            let make_block = || Block {
+                sheet: self.name.clone(),
+                key: key.clone(),
+                first_col: left,
+                header_row,
+                depth: depth as u32,
+                headers: headers.clone(),
+                rows: vec![],
+                row_meta: HashMap::new(),
+                key_columns: key_columns.clone(),
+                last_row: reg.last_row,
+                meta: json!({"manual":manual,"warnings":warnings,"hiddenSheet":self.hidden,"indexFormula":cfg.index_formula}),
+            };
+            let mut block = make_block();
+            let chunk_size = (50_000 / width.max(1)).clamp(1, 5000);
+            let mut bytes = 0usize;
             for (i, row) in grid.into_iter().enumerate().skip(start + depth) {
                 if row.iter().all(|s| s.trim().is_empty()) {
                     continue;
                 }
+                if chunks && (block.rows.len() >= chunk_size || bytes >= 4 * 1024 * 1024) {
+                    send(block, initial)?;
+                    initial = false;
+                    block = make_block();
+                    bytes = 0;
+                }
+                bytes += row.iter().map(String::len).sum::<usize>();
                 let r = top + i as u32;
                 if !preview {
-                    row_meta.insert(r, self.row_info(r, left, &row, &from, cfg.index_formula));
+                    block
+                        .row_meta
+                        .insert(r, self.row_info(r, left, &row, &from, cfg.index_formula));
                 }
-                rows.push((r, row));
+                block.rows.push((r, row));
             }
-            if rows.is_empty() {
-                warnings.push("表块没有可索引的数据行".into())
+            if block.rows.is_empty() {
+                warnings.push("表块没有可索引的数据行".into());
+                block.meta["warnings"] = json!(warnings);
             }
-            output.push(Block{sheet:self.name.clone(),key,first_col:left,header_row,depth:depth as u32,
-                headers,rows,row_meta,key_columns,last_row:reg.last_row,
-                meta:json!({"manual":manual,"warnings":warnings,"hiddenSheet":self.hidden,"indexFormula":cfg.index_formula})});
+            send(block, initial)?;
         }
-        Ok(output)
+        Ok(())
     }
 }
 fn clean_headers(grid: &[Vec<String>], left: u32, width: usize) -> Vec<String> {

@@ -1,8 +1,12 @@
 //! Version-bound results. Indexes select candidate rows. Cell-level checks precede pagination.
+mod alignment;
 mod layout;
 mod linked;
+#[cfg(test)]
+mod scan_tests;
 mod source_filter;
 use super::*;
+pub(super) use alignment::align;
 pub(super) use linked::linked_targets;
 use source_filter::{Choices, SourceFilter};
 use std::cmp::Ordering as Cmp;
@@ -31,7 +35,7 @@ pub(super) fn fetch(
 }
 fn read(row: &rusqlite::Row<'_>, by_source: bool) -> Fallible<Hit> {
     let get = |i: usize| row.get::<_, String>(i);
-    let meta: Value = serde_json::from_str(&get(9)?)?;
+    let meta: Value = serde_json::from_slice(row.get_ref(9)?.as_bytes()?)?;
     let schema = get(10)?;
     let file_id = row.get(11)?;
     let sheet = get(3)?;
@@ -41,7 +45,7 @@ fn read(row: &rusqlite::Row<'_>, by_source: bool) -> Fallible<Hit> {
     } else {
         get(13)?
     };
-    let headers: Vec<String> = serde_json::from_str(&get(7)?)?;
+    let headers: Vec<String> = serde_json::from_slice(row.get_ref(7)?.as_bytes()?)?;
     let mut types = strings(&meta["types"]);
     types.resize_with(headers.len(), || "text".into());
     Ok(Hit {
@@ -53,7 +57,7 @@ fn read(row: &rusqlite::Row<'_>, by_source: bool) -> Fallible<Hit> {
         row: row.get(5)?,
         first_col: row.get(6)?,
         headers,
-        values: serde_json::from_str(&get(8)?)?,
+        values: serde_json::from_slice(row.get_ref(8)?.as_bytes()?)?,
         types,
         meta,
         group: if by_source {
@@ -66,7 +70,7 @@ fn read(row: &rusqlite::Row<'_>, by_source: bool) -> Fallible<Hit> {
         workspace_id: row.get(12)?,
         stale: state != "ok",
         state,
-        key_columns: serde_json::from_str(&get(15)?)?,
+        key_columns: serde_json::from_slice(row.get_ref(15)?.as_bytes()?)?,
         pinned: row.get(16)?,
         ..Hit::default()
     })
@@ -129,6 +133,14 @@ impl Rank {
 }
 
 type GroupInfo = (Vec<String>, Vec<bool>, usize, String, String);
+
+fn read_values(row: &rusqlite::Row<'_>, hit: &mut Hit) -> Fallible<()> {
+    let mut data = serde_json::Deserializer::from_slice(row.get_ref(8)?.as_bytes()?);
+    Deserialize::deserialize_in_place(&mut data, &mut hit.values)?;
+    data.end()?;
+    Ok(())
+}
+
 #[derive(Default)]
 struct Groups {
     index: HashMap<String, usize>,
@@ -187,6 +199,18 @@ impl Groups {
             }
         }
         *n += 1;
+    }
+    // The first accepted row established the schema and any union mapping.
+    // For adjacent off-page rows only the still-empty columns can change.
+    fn count_adjacent(&mut self, prior: &mut Hit, row: &rusqlite::Row<'_>) -> Fallible<()> {
+        let (_, empty, n, _, _) = &mut self.groups[self.index[&prior.group]];
+        if !empty.contains(&true) {
+            *n += 1;
+            return Ok(());
+        }
+        read_values(row, prior)?;
+        self.push(prior, false);
+        Ok(())
     }
     fn render(self, complete: bool) -> Value {
         Value::Array(
@@ -472,6 +496,66 @@ pub(super) fn run(c: &Connection, a: &Value, op: &str) -> Fallible<(Value, Vec<H
     run_with(c, a, op, None)
 }
 
+// Only an unqualified positive substring can be verified from cell values
+// alone. Keep full query evaluation for every visible row and advanced query.
+fn simple_term(query: &Query) -> Option<&str> {
+    match query {
+        Query::And(items) | Query::Or(items) if items.len() == 1 => simple_term(&items[0]),
+        Query::Term {
+            field,
+            value,
+            exact: false,
+        } if field.is_empty() => Some(value),
+        _ => None,
+    }
+}
+
+fn may_index_formula(row: &rusqlite::Row<'_>) -> Fallible<bool> {
+    let meta = row.get_ref(9)?.as_str()?;
+    // Escaped JSON keys also need the full metadata parser.
+    Ok(meta.contains("indexFormula") || meta.contains('\\'))
+}
+
+fn sheet_scope_sql(sheet_id: &str) -> String {
+    format!(
+        "{sheet_id} IN (SELECT s.id FROM json_each(?) j
+        JOIN files f ON f.id=json_extract(j.value,'$.fileId')
+        JOIN sheets s ON s.version_id=f.active_version_id
+         AND s.sheet_name=json_extract(j.value,'$.sheet'))"
+    )
+}
+
+// ORDER BY on a filtered view can sort every projected row in a temporary
+// B-tree, including repeated headers, values and metadata, even for page 1.
+// Drive the scan with the existing (sheet_id,excel_row_num) covering index
+// in import order, then fetch by rowid through the visibility-checked view.
+// FTS and short ID lists already supply their own ordered rowid streams.
+fn scan_sql(view: &str, restrictions: &[String], fts: bool, by_id: bool) -> String {
+    let (source, order) = if fts {
+        (
+            format!("rows_fts CROSS JOIN {view} a ON rows_fts.rowid=a.row_id"),
+            "rows_fts.rowid",
+        )
+    } else if restrictions.is_empty() {
+        (format!("{view} a"), "a.row_id")
+    } else {
+        (
+            format!("rows seq CROSS JOIN {view} a ON seq.id=a.row_id"),
+            if by_id {
+                "seq.id"
+            } else {
+                "seq.sheet_id,seq.excel_row_num"
+            },
+        )
+    };
+    let mut sql = format!("SELECT {FIELDS} FROM {source}");
+    if !restrictions.is_empty() {
+        sql.push_str(&format!(" WHERE {}", restrictions.join(" AND ")))
+    }
+    sql.push_str(&format!(" ORDER BY {order}"));
+    sql
+}
+
 pub(super) fn run_with(
     c: &Connection,
     a: &Value,
@@ -480,6 +564,19 @@ pub(super) fn run_with(
 ) -> Fallible<(Value, Vec<Hit>)> {
     let started = Instant::now();
     let task = ticket();
+    let screen = if matches!(op, "search" | "batch") {
+        a["screenId"].as_u64().unwrap_or_default()
+    } else {
+        0
+    };
+    let ensure_current = || -> Fallible<()> {
+        if screen != 0 && STOPPED[screen as usize % STOPPED.len()].load(Ordering::Acquire) == screen
+        {
+            return Err("查询已取消".into());
+        }
+        check(task)
+    };
+    ensure_current()?;
     let (db, rev) = revision(c, a)?;
     let pref = manage::prefs(c)?;
     let mut choices = (op == "lookup_values")
@@ -497,7 +594,7 @@ pub(super) fn run_with(
     } else {
         text(&a["query"])
     })?;
-    let extended = batch.is_none() && linked.is_none() && !list(&a["enhancements"]).is_empty();
+    let extended = !matches!(q, Query::All) && !list(&a["enhancements"]).is_empty();
     let by_source = text(&a["groupBy"]) == "sheet";
     let mut layout = layout::Layout::new(a)?;
     let display = matches!(op, "search" | "batch");
@@ -557,27 +654,22 @@ pub(super) fn run_with(
         params.push(g)
     }
     let fts = !params.is_empty();
-    let source = if !fts {
-        format!("{view} a")
-    } else {
-        format!("rows_fts CROSS JOIN {view} a ON rows_fts.rowid=a.row_id")
-    };
-    if !a["fileId"].is_null() && number(&a["fileId"])? != 0 {
-        restrictions.push(format!("a.file_id={}", number(&a["fileId"])?))
+    let sheet_id = if fts { "a.sheet_id" } else { "seq.sheet_id" };
+    let mut source_filters = vec![];
+    for (key, column) in [("fileId", "f.id"), ("workspaceId", "f.workspace_id")] {
+        if !a[key].is_null() && number(&a[key])? != 0 {
+            source_filters.push(format!("{column}=?"));
+            params.push(number(&a[key])?.to_string());
+        }
     }
-    if !a["workspaceId"].is_null() && number(&a["workspaceId"])? != 0 {
-        restrictions.push(format!("a.workspace_id={}", number(&a["workspaceId"])?))
+    for (key, column) in [("sheet", "s.sheet_name"), ("block", "s.block_key")] {
+        if !text(&a[key]).is_empty() {
+            source_filters.push(format!("{column}=?"));
+            params.push(text(&a[key]).to_owned());
+        }
     }
-    if !text(&a["sheet"]).is_empty()
-        && !text(&a["block"]).is_empty()
-        && a["fileId"].as_i64().is_some_and(|n| n > 0)
-    {
-        restrictions.push("a.sheet_id IN (SELECT s.id FROM files f JOIN sheets s ON s.version_id=f.active_version_id WHERE f.id=? AND s.sheet_name=? AND s.block_key=?)".into());
-        params.extend([
-            number(&a["fileId"])?.to_string(),
-            text(&a["sheet"]).to_owned(),
-            text(&a["block"]).to_owned(),
-        ]);
+    if !source_filters.is_empty() {
+        restrictions.push(format!("{sheet_id} IN (SELECT s.id FROM files f JOIN sheets s ON s.version_id=f.active_version_id WHERE {})", source_filters.join(" AND ")));
     }
     if let Some(cell) = &linked {
         cell.restrict(c, &a["sheetScope"], &mut restrictions, &mut params)?;
@@ -585,49 +677,81 @@ pub(super) fn run_with(
     // Resolve file and sheet as a pair. Equal names in different workbooks
     // are distinct even when several files are being searched at once.
     if !list(&a["sheetScope"]).is_empty() {
-        restrictions.push("a.sheet_id IN (SELECT s.id FROM json_each(?) j JOIN files f ON f.id=json_extract(j.value,'$.fileId') JOIN sheets s ON s.version_id=f.active_version_id AND s.sheet_name=json_extract(j.value,'$.sheet'))".into());
+        restrictions.push(sheet_scope_sql(sheet_id));
         params.push(a["sheetScope"].to_string());
     }
     let group = text(&a["group"]);
     if !planned && !layout.union && !group.is_empty() {
         if by_source {
             let parts: Value = serde_json::from_str(group)?;
-            restrictions.push("a.sheet_id IN (SELECT s.id FROM files f JOIN sheets s ON s.version_id=f.active_version_id WHERE f.id=? AND s.sheet_name=? AND s.block_key=?)".into());
+            restrictions.push(format!("{sheet_id} IN (SELECT s.id FROM files f JOIN sheets s ON s.version_id=f.active_version_id WHERE f.id=? AND s.sheet_name=? AND s.block_key=?)"));
             params.extend([
                 number(&parts[0])?.to_string(),
                 text(&parts[1]).to_owned(),
                 text(&parts[2]).to_owned(),
             ]);
         } else {
-            restrictions.push("a.sheet_id IN (SELECT id FROM sheets WHERE schema_hash=?)".into());
+            restrictions.push(format!(
+                "{sheet_id} IN (SELECT id FROM sheets WHERE schema_hash=?)"
+            ));
             params.push(group.to_owned());
         }
     }
     let ids = list(&a["selection"]["ids"]);
-    if !planned
+    let by_id = !planned
         && !display
         && batch.is_none()
         && !yes(&a["selection"]["all"])
         && list(&a["selection"]["ranges"]).is_empty()
         && !ids.is_empty()
-        && ids.len() < 1001
-    {
+        && ids.len() < 1001;
+    if by_id {
         let numbers = ids
             .iter()
             .map(|n| number(n).map(|n| n.to_string()))
             .collect::<Fallible<Vec<_>>>()?;
-        restrictions.push(format!("a.row_id IN ({})", numbers.join(",")));
+        let row_id = if fts { "a.row_id" } else { "seq.id" };
+        restrictions.push(format!("{row_id} IN ({})", numbers.join(",")));
     }
-    let order = if !fts { "a.row_id" } else { "rows_fts.rowid" };
-    let mut sql = format!("SELECT {FIELDS} FROM {source}");
-    if !restrictions.is_empty() {
-        sql.push_str(&format!(" WHERE {}", restrictions.join(" AND ")))
+    // A sequential browse rarely reuses data pages. Bound the private cache
+    // of each concurrent reader. engine::open resets it on every pool checkout.
+    if display && !planned && !sort {
+        c.execute_batch("PRAGMA cache_size=-8192")?;
     }
-    sql.push_str(&format!(" ORDER BY {order}"));
+    let sql = scan_sql(view, &restrictions, fts, by_id);
     let mut stmt = c.prepare(&sql)?;
     let mut rows = stmt.query(rusqlite::params_from_iter(&params))?;
     let mut groups = Groups::default();
     let mut sheet_counts = BTreeMap::<i64, BTreeMap<String, usize>>::new();
+    let mut count_sheet = |h: &Hit| {
+        let counts = sheet_counts.entry(h.file_id).or_default();
+        if let Some(n) = counts.get_mut(&h.sheet) {
+            *n += 1;
+        } else {
+            counts.insert(h.sheet.clone(), 1);
+        }
+    };
+    // Reuse the schema for off-page rows in the same block. A nonempty
+    // query always has to be verified per cell, including FTS candidates.
+    let term = if !extended && !yes(&a["searchFormulas"]) {
+        simple_term(&q)
+    } else {
+        None
+    };
+    // Neither Unicode lowercase nor width folding can map a non-Han
+    // character to a Han character, so those searches need no allocation.
+    let han = term.is_some_and(|v| v.chars().all(|c| ('\u{3400}'..='\u{9fff}').contains(&c)));
+    let browsing = display
+        && !planned
+        && !sort
+        && !special
+        && linked.is_none()
+        && batch.is_none()
+        && (matches!(q, Query::All) || term.is_some())
+        && filters.is_empty()
+        && list(&a["filters"]).is_empty()
+        && !yes(&a["visibleOnly"]);
+    let mut adjacent: Option<(i64, Hit)> = None;
     let mut hits = vec![];
     let mut suggestions = vec![];
     let mut count = 0usize;
@@ -643,28 +767,57 @@ pub(super) fn run_with(
         .then(|| c.prepare(&format!("SELECT {FIELDS} FROM {view} a WHERE a.row_id=?1")))
         .transpose()?;
     loop {
-        check(task)?;
-        let (mut h, sheet_id): (Hit, i64) = if let Some(ref mut ids) = ordered {
-            let Some(id) = Iterator::next(ids) else { break };
-            let mut fetch = lookup.as_mut().ok_or("检索上下文已失效")?.query([id])?;
-            let row = fetch.next()?.ok_or("所选行已更新")?;
-            let mut h = read(row, by_source)?;
-            if display || op == "select" {
-                layout.compare(&mut h);
-            }
-            (h, row.get(17)?)
-        } else if let Some(row) = rows.next()? {
-            (read(row, by_source)?, row.get(17)?)
-        } else if gathering {
-            gathering = false;
-            ordered = Some(layout.finish(&a["sort"]));
-            if batch.is_some() {
-                batch = Some(batch::Batch::new(a)?);
-            }
-            continue;
-        } else {
-            break;
-        };
+        ensure_current()?;
+        let (mut h, sheet_id): (Hit, i64) =
+            if let Some(ref mut ids) = ordered {
+                let Some(id) = Iterator::next(ids) else { break };
+                let mut fetch = lookup.as_mut().ok_or("检索上下文已失效")?.query([id])?;
+                let row = fetch.next()?.ok_or("所选行已更新")?;
+                let mut h = read(row, by_source)?;
+                if display || op == "select" {
+                    layout.compare(&mut h);
+                }
+                (h, row.get(17)?)
+            } else if let Some(row) = rows.next()? {
+                let sheet_id = row.get(17)?;
+                if let Some((prev, h)) = adjacent.as_mut() {
+                    if sheet_id == *prev
+                        && (count < offset || hits.len() >= limit)
+                        && (term.is_none() || !may_index_formula(row)?)
+                    {
+                        if let Some(word) = term {
+                            read_values(row, h)?;
+                            if !h.values.iter().any(|v| {
+                                v.contains(word) || (!han && query::fold(v).contains(word))
+                            }) {
+                                continue;
+                            }
+                        }
+                        if quick && count >= offset.saturating_add(limit) {
+                            complete = false;
+                            break;
+                        }
+                        if term.is_some() {
+                            groups.push(h, false);
+                        } else {
+                            groups.count_adjacent(h, row)?;
+                        }
+                        count_sheet(h);
+                        count += 1;
+                        continue;
+                    }
+                }
+                (read(row, by_source)?, sheet_id)
+            } else if gathering {
+                gathering = false;
+                ordered = Some(layout.finish(&a["sort"]));
+                if batch.is_some() {
+                    batch = Some(batch::Batch::new(a)?);
+                }
+                continue;
+            } else {
+                break;
+            };
         if layout.union {
             h.group = "union".into();
         }
@@ -739,12 +892,7 @@ pub(super) fn run_with(
             layout.align(&mut h, op)?;
         }
         if display {
-            let counts = sheet_counts.entry(h.file_id).or_default();
-            if let Some(n) = counts.get_mut(&h.sheet) {
-                *n += 1;
-            } else {
-                counts.insert(h.sheet.clone(), 1);
-            }
+            count_sheet(&h);
         }
         if rank_only {
             if display {
@@ -792,15 +940,17 @@ pub(super) fn run_with(
         }
         if materialize || (count >= offset && hits.len() < limit) {
             hits.push(h);
+        } else if browsing {
+            adjacent = Some((sheet_id, h));
         }
         count += 1;
     }
     if let Some(options) = choices {
-        check(task)?;
+        ensure_current()?;
         return Ok((options.finish(), vec![]));
     }
     if stream {
-        check(task)?;
+        ensure_current()?;
         return Ok((
             if op == "ids" {
                 Value::Array(result_ids)
@@ -817,7 +967,7 @@ pub(super) fn run_with(
                 c.prepare(&format!("SELECT {FIELDS} FROM {view} a WHERE a.row_id=?1"))?;
             let visit = visitor.take().ok_or("缺少导出目标")?;
             b.visit_detail(a, |id, index, word| {
-                check(task)?;
+                ensure_current()?;
                 let mut rows = page.query([id])?;
                 let mut h = read(rows.next()?.ok_or("明细已更新")?, by_source)?;
                 layout.align(&mut h, op)?;
@@ -847,7 +997,7 @@ pub(super) fn run_with(
                 c.prepare(&format!("SELECT {FIELDS} FROM {view} a WHERE a.row_id=?1"))?;
             let mut recheck = batch::Batch::new(a)?;
             for stub in &mut hits {
-                check(task)?;
+                ensure_current()?;
                 let mut rows = page.query([stub.id])?;
                 let mut h = read(rows.next()?.ok_or("明细已更新")?, by_source)?;
                 recheck.accepts(&mut h, a, &pref, 0);
@@ -862,7 +1012,7 @@ pub(super) fn run_with(
     if rank_only {
         let desc = yes(&a["sort"]["desc"]);
         ranks.sort_unstable_by(|l, r| l.compare(r, desc));
-        check(task)?;
+        ensure_current()?;
         if !display {
             return Ok((
                 Value::Array(ranks.into_iter().map(|r| r.id.into()).collect()),
@@ -877,7 +1027,7 @@ pub(super) fn run_with(
             None
         };
         for item in ranks.into_iter().skip(offset).take(limit) {
-            check(task)?;
+            ensure_current()?;
             let mut rows = page.query([item.id])?;
             let mut h = read(rows.next()?.ok_or("所选行已更新")?, by_source)?;
             if let Some(b) = &mut recheck {
@@ -913,7 +1063,7 @@ pub(super) fn run_with(
             }
             _ => Value::Null,
         };
-        check(task)?;
+        ensure_current()?;
         return Ok((out, hits));
     }
     if materialize {
@@ -946,10 +1096,9 @@ pub(super) fn run_with(
      "groups":groups.render(complete && !detail_page),"suggestions":suggestions,"suggestionCount":n_suggest,
      "warnings":if warnings{vec!["仅在已读取范围内查询，部分来源不可用或正在更新"]}else{vec![]},
      "tookMs":started.elapsed().as_millis()});
-    reply
-        .as_object_mut()
-        .unwrap()
-        .extend(response.as_object().unwrap().clone());
-    check(task)?;
+    if let Value::Object(fields) = response {
+        reply.as_object_mut().unwrap().extend(fields);
+    }
+    ensure_current()?;
     Ok((reply, vec![]))
 }

@@ -1,4 +1,4 @@
-// ExcelQuickSearch v3.1。此文件只定义跨进程消息类型。ID 为不透明字符串，行号从 1 开始。
+// ExcelQuickSearch v3.1。此文件只定义跨进程消息类型。行号从 1 开始。桌面引擎使用数字文件 ID 与修订号。
 // 每个命令只接收一个 req 对象。后端校验路径凭据、修订号、范围、排序和可访问字段。
 export type Id = string
 export type Ticket = string // 原生选择器给出的短期凭据，绑定路径、访问方式、当前窗口
@@ -55,7 +55,7 @@ export type RulePreview = {
 }
 export type Column = { id: Id, header: string, sourceLetter?: string, empty?: boolean }
 export type Group = {
-  groupKey: string, schemaHash: string, title: string, columns: Column[], totalMatched: number | null
+  groupKey: string, schemaHash: string, title: string, columns: Column[], totalMatched: number | null, empty?: string[]
 }
 export type Enhancement = 'pinyin' | 'initials' | 'abbr' | 'subsequence' | 'typo'
 export type MatchReason = {columnId: Id, kind: Enhancement | 'direct' | 'formula', term: string, description: string}
@@ -79,9 +79,11 @@ export type Scope = {
 }
 export type GroupBy = 'schema' | 'sheet' | 'union'
 export type MatchMode = 'contains' | 'exact'
-export type VersionBlock = SheetRef & {block:string}
+export type VersionBlock = {fileId:number, sheet:string, block:string, memoryOnly?:boolean}
+export type VersionOptions = {dbId?:string, revision?:number, session?:string, includeHidden?:boolean}
 export type VersionSource = VersionBlock & {
-  workspaceId: Id, file: string, path: string, rows: number, headers: string[],
+  workspaceId: number, file: string, path: string, rows: number, headers: string[],
+  hidden?: boolean, range?: string, locked?: boolean,
   keyColumns: string[], createdMs: number | null, modifiedMs: number
 }
 type ChangeCounts = {changedCells: number, added: number, removed: number}
@@ -93,6 +95,7 @@ export type VersionPage = {
 }
 export type SourceFilter = {column: string, values: string[]}
 export type SearchReq = Scope & {
+  screenId?: number,
   sourceFilters?: SourceFilter[],
   linkedCell?: {source: SheetRef, column: string, value: string, matchMode: MatchMode, targets?: string[]},
   query: string, groupBy: GroupBy, matchMode?: MatchMode, aliasSet?: string,
@@ -100,6 +103,7 @@ export type SearchReq = Scope & {
   searchFormulas?: boolean
 }
 export type BatchReq = Scope & {
+  screenId?: number,
   entries: string[], groupBy: GroupBy,
   columnFilter?: string, aliasSet?: string, returnColumns?: string[]
 } & (
@@ -172,7 +176,45 @@ export type Preference = {category: PreferenceType, name: string, body: unknown}
 export type JumpTarget = {ref: QueryRef, rowId: Id} | {snapshotId: Id, dbId: Id}
 
 // 设置、建库和本地维护。secretRef 在受控解锁流程获取，不记录口令。
-export interface Commands {
+export type QuickCondition = {name:string, query:string}
+export type DeskPreferences = {
+  quickConditions?:QuickCondition[] | null, lookupHideEmpty?:boolean,
+  masterColumns?:Record<string,{hidden:string[], frozen:string[]}>,
+  columns?:Record<string,{order?:string[], width?:Record<string,number>}>
+}
+export type AlignmentStatus = 'one' | 'many' | 'none' | 'blank'
+export type AlignmentReq = {
+  dbId:string, revision:number, source:VersionBlock & {column:string}, target:VersionBlock & {column:string},
+  query:string, sourceFilters?:SourceFilter[], visibleOnly?:boolean, onlineOnly?:boolean,
+  offset:number, limit:number, hideEmpty:boolean, status:'all' | AlignmentStatus
+}
+export type AlignmentPage = Record<AlignmentStatus,number> & {
+  items:{left:string[], right:string[], sourceRow:number, targetRow:number|null,
+    status:AlignmentStatus, ordinal:number, count:number}[],
+  total:number, empty:string[], revision:number, stale:boolean
+}
+export type StorageInfo = {
+  size:number, main:number, free:number, compactIndex:boolean, warning:string, encrypted:boolean, portable:boolean,
+  settings:{startup:boolean, watch:boolean, minutes:number, backupDir:string|null, backupKeep:number,
+    backupDays:number, hotkey:boolean, shortcut:string, tray:boolean, suite:string}
+}
+// 桌面端 invoke("engine_cmd" | "admin", {op, args}) 中 args 对应下列 req。
+export interface DesktopEngineCommands {
+  align: Cmd<AlignmentReq, AlignmentPage>
+  cancel_screen: Cmd<{screenId:number}, null>
+  set: Cmd<{dbId:string} & DeskPreferences, DeskPreferences & {dbId:string,revision:number}>
+}
+export interface DesktopAdminCommands {
+  version_unlock: Cmd<{dbId:string, revision:number, session:string, id:number}, VersionSource[]>
+  version_clear: Cmd<{session:string}, null>
+  info: Cmd<Empty, StorageInfo>
+  compact: Cmd<Empty, number>
+  diagnostics: Cmd<Empty, string>
+  clear_log: Cmd<Empty, string>
+  export_log: Cmd<Empty, true|null>
+  ui_event: Cmd<{failed:boolean, elapsed:number, scope:number}, null>
+}
+export interface Commands extends DesktopEngineCommands, DesktopAdminCommands {
   get_bootstrap_config: Cmd<Empty, BootstrapConfig>
   update_app_settings: Cmd<Partial<Omit<BootstrapConfig, 'dbPath' | 'isPortable'>>, BootstrapConfig>
   init_database_first_run: Cmd<{
@@ -218,8 +260,8 @@ export interface Commands {
   lookup_values: Cmd<VersionBlock & {column: string, query: string, searchValue: string,
     sourceFilters?: SourceFilter[], revision?: number, onlineOnly?: boolean, visibleOnly?: boolean},
     {items: {key: string, label: string, count: number}[], hasMore: boolean}>
-  version_catalog: Cmd<{revision?: number}, VersionSource[]>
-  versions: Cmd<{revision?: number, sources: VersionBlock[], keys: string[], offset: number,
+  version_catalog: Cmd<VersionOptions, VersionSource[]>
+  versions: Cmd<VersionOptions & {sources: VersionBlock[], keys: string[], offset: number,
     limit: number, filter?: string, changesOnly?: boolean}, VersionPage>
   set_batch_mode: Cmd<{mode: BatchMode}, {lastBatchMode: BatchMode}>
   batch_search: Cmd<BatchReq, BatchResult>

@@ -1,0 +1,140 @@
+import {useEffect,useMemo,useRef,useState} from "react"
+import {useVirtualizer} from "@tanstack/react-virtual"
+import {ArrowRight,ChevronLeft,ChevronRight,Copy,RefreshCw} from "lucide-react"
+import {Modal} from "./Chrome"
+import {Tick} from "./Control"
+import {useMasterColumns,MasterColumnsButton} from "./MasterColumns"
+import {copyTable,distinct,engine,num,visible,type Lookup,type Source,type Patch,type Query,type UI} from "./data"
+import "./Alignment.css"
+
+type State="one"|"many"|"none"|"blank"
+type Pair={left:string[];right:string[];sourceRow:number;targetRow:number|null;status:State;ordinal:number;count:number}
+type Report=Record<State,number>&{items:Pair[];total:number;empty:string[];stale:boolean}
+type Props={source:Source;targets:Source[];lookup:Lookup;query:Query;pref:UI;patch:Patch;revision:number;close:()=>void}
+const title={one:"一对一",many:"多条",none:"未匹配",blank:"主键空"}
+const describe=(s:Source)=>s.file+" / "+s.sheet+" · "+s.block
+const path=(s:Source)=>s.path+"\n工作表　"+s.sheet+"　表块　"+s.block
+const ref=(s:Source,column:string)=>({fileId:s.fileId,sheet:s.sheet,block:s.block,column})
+const colWidth=154
+function Lane({headers,fields,items,left,scroll,frozen}:{headers:string[];fields:string[];items:Pair[];left:boolean;scroll:(n:number)=>void;frozen:string[]}){
+ const lane=useRef<HTMLDivElement>(null)
+ const [width,size]=useState(0)
+ useEffect(()=>{const el=lane.current!;const observer=new ResizeObserver(()=>size(el.clientWidth));observer.observe(el);return ()=>observer.disconnect()},[])
+ const sticky=Math.max(0,Math.min(frozen.length,Math.floor((width-160)/colWidth)))
+ const virtual=useVirtualizer({horizontal:true,count:fields.length-sticky,getScrollElement:()=>lane.current,estimateSize:()=>colWidth,overscan:2})
+ const cols=[...Array.from({length:sticky},(_,i)=>i),...virtual.getVirtualItems().map(v=>v.index+sticky)]
+ const map=new Map(headers.map((name,i)=>[name,i]))
+ const line=(pair?:Pair,i=-1)=><div className={"al-row"+(!pair?" al-head":"")} key={i} data-n={i} style={{width:58+colWidth*fields.length}}>
+  <span className="al-idx">{!pair?"行号":left?pair.sourceRow:pair.targetRow??"—"}</span>
+  {cols.map(idx=>{
+   const name=fields[idx],value=pair?(left?pair.left:pair.right)[map.get(name)!]??"":name
+   return <span className={"clip"+(!idx?" al-key":"")+(idx<sticky?" al-fix":"")} key={name} title={value}
+    style={{width:colWidth,left:58+idx*colWidth}}>{value}</span>
+  })}
+ </div>
+ return <div className="al-lane" ref={lane} onScroll={e=>scroll(e.currentTarget.scrollTop)} tabIndex={0} aria-label={left?"主表明细":"目标表明细"}>
+  {line()}{items.map(line)}
+ </div>
+}
+
+export function Alignment({source,targets,lookup,query,pref,patch,revision,close}:Props){
+ const [column,set]=useState(query.linkedCell?.column??lookup.preferredFields.find(k=>source.headers.includes(k))??source.headers[0])
+ const [index,pick]=useState(()=>Math.max(0,targets.findIndex(t=>t.headers.includes(column))))
+ const target=targets[index]??targets[0]
+ const [destination,choose]=useState("")
+ const [offset,go]=useState(0),[status,filter]=useState("all")
+ const [error,fail]=useState(""),[message,note]=useState("")
+ const [busy,pending]=useState(false),[report,show]=useState<Report>()
+ const [pageSize,resize]=useState(50)
+ const layout=useMasterColumns(source,pref,patch,lookup.preferredFields)
+ const container=useRef<HTMLDivElement>(null)
+ const requestId=useRef(0)
+ const limit=Math.min(pageSize,Math.max(1,Math.floor(20000/(source.headers.length+target.headers.length))))
+ const left=distinct([column,...layout.columns.map(c=>c.name)])
+ const right=distinct([destination,...visible(target,pref.columns)]).filter(name=>name&&(!pref.lookupHideEmpty||!report?.empty.includes(name)))
+ const candidates=useMemo(()=>target.headers,[target])
+ useEffect(()=>{
+  let live=true
+  choose("");show(undefined);fail("");note("");go(0);filter("all")
+  engine<string[]>("linked_targets",{column,names:candidates}).then(names=>{
+   if(live)choose(lookup.mappings[column]?.find(s=>candidates.includes(s))??names.find(s=>s===column)??names[0]??"")
+  }).catch(e=>{if(live)fail(String(e))})
+  return ()=>{live=false}
+ },[column,candidates,lookup.mappings])
+ useEffect(()=>()=>{requestId.current++},[])
+ async function run(start=0,which=status,hideEmpty=!!pref.lookupHideEmpty){
+  if(!destination||busy)return
+  const request=++requestId.current
+  pending(true);fail("");note("")
+  try{
+   const data=await engine<Report>("align",{dbId:pref.dbId,revision,source:ref(source,column),target:ref(target,destination),
+    offset:start,limit,status:which,hideEmpty,query:lookup.filter,visibleOnly:query.visibleOnly,onlineOnly:query.onlineOnly,
+    sourceFilters:lookup.sourceFilters?.map(r=>({column:r.column,values:r.values.map(v=>v.key)}))})
+   if(request!==requestId.current)return
+   show(data);go(start);filter(which);scroll(0)
+  }catch(e){if(request===requestId.current){fail(String(e));show(undefined)}}
+  finally{if(request===requestId.current)pending(false)}
+ }
+ async function copy(){
+  if(!report?.items.length)return
+  const indexes=(s:Source,fields:string[])=>fields.map(n=>s.headers.indexOf(n))
+  const a=indexes(source,left),b=indexes(target,right)
+  try{await copyTable({headers:["主表行号",...left.map(n=>"主表 · "+n),"匹配情况","目标行号",...right.map(n=>"目标 · "+n)],
+    rows:report.items.map(p=>[String(p.sourceRow),...a.map(i=>p.left[i]),title[p.status],String(p.targetRow??""),...b.map(i=>p.right[i]??"")])})
+   note("已复制本页 "+num(report.items.length)+" 行")
+  }catch(e){fail(String(e))}
+ }
+ function scroll(top:number){
+  container.current?.querySelectorAll<HTMLElement>(".al-lane,.al-states").forEach(el=>{if(Math.abs(el.scrollTop-top)>.5)el.scrollTop=top})
+ }
+ const count=report?report.one+report.many+report.none+report.blank:0
+ return <Modal title="批量比对" close={close} wide>
+  <div className="alignment">
+   <div className="al-options">
+    <div><div className="line"><b>主表</b><span className="clip grow" title={path(source)}>{describe(source)}</span><MasterColumnsButton layout={layout}/></div>
+     <label>比对列<select className="grow" aria-label="主表比对列" disabled={busy} value={column} onChange={e=>set(e.target.value)}>{source.headers.map(n=><option key={n}>{n}</option>)}</select></label>
+    </div>
+    <ArrowRight className="accent"/>
+    <div><label><b>目标表</b><select className="grow" aria-label="比对目标表" disabled={busy} value={index} title={path(target)} onChange={e=>pick(+e.target.value)}>
+      {targets.map((s,i)=><option key={i} value={i}>{describe(s)}　{formatDir(s.path)}</option>)}</select></label>
+     <label>对应列<select className="grow" aria-label="目标比对列" value={destination} disabled={busy} onChange={e=>{choose(e.target.value);show(undefined);note("");filter("all")}}>
+      <option value="">选择对应列</option>{target.headers.map(n=><option key={n}>{n}</option>)}</select></label>
+    </div>
+   </div>
+   <div className="line al-actions">
+    <button className="primary" disabled={!destination||busy} onClick={()=>run(0,"all")}>{busy&&<RefreshCw className="spin"/>}{busy?"比对中…":"开始比对"}</button>
+    <Tick label="忽略全空列" v={!!pref.lookupHideEmpty} change={v=>{if(!busy){patch({lookupHideEmpty:v});if(report)void run(offset,status,v)}}}/>
+    <small className="clip grow" title={lookup.filter}>沿用主表{lookup.sourceFilters?.length?" "+lookup.sourceFilters.length+" 列":""}筛选{lookup.filter?"及搜索词「"+lookup.filter+"」":""} · 整格匹配，空值不互配</small>
+    <label>每页<select aria-label="比对每页行数" value={pageSize} disabled={busy} onChange={e=>{resize(+e.target.value);show(undefined);note("")}}>{[10,25,50,100].map(n=><option key={n}>{n}</option>)}</select></label>
+    <button disabled={busy||!report?.items.length} onClick={copy}><Copy/>复制本页</button>
+   </div>
+   {error&&<span role="alert" className="error">{error}</span>}
+   {report?<><div className="line al-summary">
+    <b>主表 {num(count)} 行</b>
+    <button disabled={busy} className={status==="all"?"active":"bare"} onClick={()=>run(0,"all")}>全部</button>
+    {(Object.keys(title) as State[]).map(k=><button key={k} className={status===k?"active":"bare"} disabled={busy||!report[k]} onClick={()=>run(0,k)}>{title[k]} {num(report[k])}</button>)}
+    <div className="grow"/>{report.stale&&<small className="warn">含未同步的旧数据</small>}
+   </div>
+   {report.items.length?<div className="al-grid" ref={container} aria-busy={busy} onMouseMove={e=>{
+     const row=(e.target as HTMLElement).closest<HTMLElement>("[data-n]")
+     if(!row)return
+     container.current?.querySelectorAll(".al-hover").forEach(el=>el.classList.remove("al-hover"))
+     container.current?.querySelectorAll('[data-n="'+row.dataset.n+'"]').forEach(el=>el.classList.add("al-hover"))
+    }}>
+    <Lane headers={source.headers} fields={left} items={report.items} left scroll={scroll} frozen={layout.frozen.length?distinct([column,...layout.frozen]):[]}/>
+    <div className="al-states" onWheel={e=>scroll(e.currentTarget.scrollTop+e.deltaY)}>
+     <b>匹配情况</b>{report.items.map((p,i)=><span key={i} className={"al-"+p.status} data-n={i} title={title[p.status]}>{p.status==="many"?p.ordinal+" / "+p.count:title[p.status]}</span>)}
+    </div>
+    <Lane headers={target.headers} fields={right} items={report.items} left={false} scroll={scroll} frozen={[]}/>
+   </div>:<div className="center">主表筛选范围内没有可比对的行</div>}
+   <div className="line">
+    <small className="grow">{message||"按主表原行号排列，同一行匹配多条时逐条展开。比对列始终显示在前。"}</small>
+    <button className="icon" aria-label="比对上一页" disabled={busy||!offset} onClick={()=>run(Math.max(0,offset-limit))}><ChevronLeft/></button>
+    {report.total?num(offset+1)+"–"+num(offset+report.items.length):"0"} / {num(report.total)} 行
+    <button className="icon" aria-label="比对下一页" disabled={busy||offset+limit>=report.total} onClick={()=>run(offset+limit)}><ChevronRight/></button>
+   </div></>:<div className="center"><h2>{busy?"正在按主表行号对齐…":"选择两列，比对筛选范围内的全部主表行"}</h2>
+    <p>每条明细单独展示，找不到的行保留在原位。可单独查看未匹配、多条和空值。</p></div>}
+  </div>
+ </Modal>
+}
+function formatDir(path:string){return path.replace(/[^/\\]*$/,"")}

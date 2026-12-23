@@ -51,6 +51,39 @@ pub(super) fn excluded(c: &Connection) -> Fallible<HashSet<String>> {
         .optional()?;
     Ok(serde_json::from_str(data.as_deref().unwrap_or("[]"))?)
 }
+fn validate_conditions(value: &Value) -> Res<()> {
+    // Null restores suggestions from aliases. An empty list explicitly hides them.
+    if value.is_null() {
+        return Ok(());
+    }
+    let mut names = HashSet::new();
+    for (i, item) in value
+        .as_array()
+        .ok_or("快捷条件须为列表")?
+        .iter()
+        .enumerate()
+    {
+        let row = i + 1;
+        let name = text(&item["name"]).trim();
+        let query = text(&item["query"]).trim();
+        if name.is_empty() || query.is_empty() || item.as_object().map(|v| v.len()) != Some(2) {
+            return Err(format!("第 {row} 行请填写名称和搜索内容"));
+        }
+        if !names.insert(query::fold(name)) {
+            return Err(format!("第 {row} 行名称重复，请换一个名称"));
+        }
+        // A column prefix is intentionally unfinished. Check it with a sample
+        // value using the same parser as the search box, without running a query.
+        let prefix = query.strip_suffix(['=', '＝']).unwrap_or(query);
+        let result = if prefix.ends_with([':', '：']) {
+            Query::parse(&format!("{query}x"))
+        } else {
+            Query::parse(query)
+        };
+        result.map_err(|e| format!("第 {row} 行搜索内容有误，{e}"))?;
+    }
+    Ok(())
+}
 fn update(c: &mut Connection, args: &Value) -> Fallible<Value> {
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let mut pref = prefs(&tx)?;
@@ -68,6 +101,7 @@ fn update(c: &mut Connection, args: &Value) -> Fallible<Value> {
                 }
                 tx.execute("UPDATE app_meta SET last_batch_mode=?1", [text(val)])?;
             }
+            "quickConditions" => validate_conditions(val)?,
             "aliases" if !val.is_array() => return Err("别名须为数组".into()),
             "pinyin" | "abbr" if !val.is_object() => return Err("词典须为对象".into()),
             "aliases" | "pinyin" | "abbr" => changed |= pref[k] != *val,

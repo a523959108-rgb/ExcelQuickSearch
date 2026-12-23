@@ -6,6 +6,8 @@
 #include <objbase.h>
 #include <oleauto.h>
 #include <wtsapi32.h>
+#include <wincred.h>
+#pragma comment(lib, "credui.lib")
 #include <string>
 #include <vector>
 #include <algorithm>
@@ -180,4 +182,23 @@ extern "C" bool eqs_local(const wchar_t* path) noexcept {
     if(!GetVolumePathNameW(path,root,MAX_PATH))return false;
     auto type=GetDriveTypeW(root);
     return type==DRIVE_FIXED||type==DRIVE_REMOVABLE;
+}
+
+// Prompt for the workbook password in native UI only. It is never an IPC argument,
+// a login to the Windows user account, or a saved password in Credential Manager.
+extern "C" int eqs_workbook_prompt(HWND parent,const wchar_t* message,
+    wchar_t* password,unsigned long size) noexcept {
+    CREDUI_INFOW ui{};
+    ui.cbSize=sizeof(ui);
+    ui.hwndParent=parent;
+    ui.pszCaptionText=L"ExcelQuickSearch · 工作簿打开密码";
+    ui.pszMessageText=message;
+    wchar_t label[CREDUI_MAX_USERNAME_LENGTH+1]=L"ExcelQuickSearch";
+    BOOL save=FALSE;
+    const auto rc=CredUIPromptForCredentialsW(&ui,L"ExcelQuickSearch",nullptr,0,
+        label,_countof(label),password,size,&save,
+        CREDUI_FLAGS_DO_NOT_PERSIST | CREDUI_FLAGS_GENERIC_CREDENTIALS | CREDUI_FLAGS_ALWAYS_SHOW_UI);
+    SecureZeroMemory(label,sizeof(label));
+    if(rc==ERROR_CANCELLED)return 1;
+    return rc==NO_ERROR?0:2;
 }

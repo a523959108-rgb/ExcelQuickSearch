@@ -1,6 +1,21 @@
 //! Preserve absolute coordinates, original values, cached formulas and visible strings.
+mod streamed;
 use super::*;
 use xlsx::{Mask, Pos};
+
+// One byte per cell, instead of a pointer/length pair for each kind.
+#[derive(Copy, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Kind {
+    Empty,
+    Number,
+    Text,
+    Percent,
+    Boolean,
+    Error,
+    Date,
+    Datetime,
+}
 
 #[derive(Default)]
 pub(super) struct Grid {
@@ -13,7 +28,7 @@ pub(super) struct Grid {
     pub warnings: Vec<String>,
     pub physical: Vec<u64>,
     pub csv: bool,
-    kinds: Vec<Vec<&'static str>>,
+    kinds: Vec<Vec<Kind>>,
     raw: HashMap<Pos, String>,
     formulas: HashMap<Pos, String>,
 }
@@ -64,7 +79,7 @@ impl Grid {
                 raw.resize(values.len(), None);
                 raw[i] = Some(original);
             }
-            if kind == "number"
+            if kind == Kind::Number
                 && v.trim_start_matches('-').len() > 15
                 && v.trim_start_matches('-')
                     .bytes()
@@ -175,29 +190,29 @@ fn read_csv(path: &Path, rules: &Rules) -> Result<Grid, String> {
     Ok(sheet)
 }
 
-fn convert(cell: &Data, mask: Option<&Mask>) -> (&'static str, String) {
+fn convert(cell: &Data, mask: Option<&Mask>) -> (Kind, String) {
     let mut s = formatted(cell);
     let kind = match cell {
         Data::Int(_) | Data::Float(_) => match mask {
             Some(Mask::Zero(n)) if s.bytes().all(|c| c.is_ascii_digit()) => {
                 s = format!("{s:0>width$}", width = *n);
-                "text"
+                Kind::Text
             }
             Some(Mask::Percent(n)) => {
                 if let Ok(v) = s.parse::<f64>() {
                     s = format!("{:.*}%", *n, v * 100.0)
                 }
-                "percent"
+                Kind::Percent
             }
-            Some(Mask::Text) => "text",
-            _ => "number",
+            Some(Mask::Text) => Kind::Text,
+            _ => Kind::Number,
         },
-        Data::Bool(_) => "boolean",
-        Data::Empty => "empty",
-        Data::Error(_) => "error",
-        Data::DateTime(_) | Data::DateTimeIso(_) if s.contains(':') => "datetime",
-        Data::DateTime(_) | Data::DateTimeIso(_) => "date",
-        _ => "text",
+        Data::Bool(_) => Kind::Boolean,
+        Data::Empty => Kind::Empty,
+        Data::Error(_) => Kind::Error,
+        Data::DateTime(_) | Data::DateTimeIso(_) if s.contains(':') => Kind::Datetime,
+        Data::DateTime(_) | Data::DateTimeIso(_) => Kind::Date,
+        _ => Kind::Text,
     };
     (kind, s)
 }
@@ -278,6 +293,11 @@ pub(super) fn visit(
                 grid.warnings.push("此格式无法恢复合并范围".into())
             }
         }
+        if let calamine::Sheets::Xlsx(ref mut xlsx) = book {
+            streamed::read(xlsx, &mut grid)?;
+            process(grid)?;
+            continue;
+        }
         let range = book.worksheet_range(name).map_err(workbook_error)?;
         let formulas = if package.is_none() || grid.layout.has_formulas {
             book.worksheet_formula(name).unwrap_or_else(|_| {
@@ -321,7 +341,7 @@ pub(super) fn visit(
                     grid.formulas
                         .insert(pos, format!("={}", f.trim_start_matches('=')));
                     if matches!(cell, Data::Empty) {
-                        kind = "error";
+                        kind = Kind::Error;
                         value = "无保存结果".into()
                     }
                 }

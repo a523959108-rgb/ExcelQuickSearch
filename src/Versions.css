@@ -12,8 +12,6 @@ dialog.versions[open]{width:100vw;height:100dvh;max-width:100vw;max-height:100dv
 .versions .v-tools select{max-width:43%}
 .versions .v-list,.versions .v-order{overflow:auto;min-height:0;border-block:1px solid var(--line)}
 .versions .v-list{flex:1}
-.versions .v-list label{position:absolute;height:58px;inset-inline:0;gap:10px;padding:0 14px;border-bottom:1px solid var(--line)}
-.versions .v-list label:hover{background:var(--hover)}
 .versions .v-list .v-checked{background:var(--soft);color:var(--green)}
 .versions .v-list svg{color:var(--green)}
 .versions .v-list .clip,.versions .v-order small{display:block}
@@ -46,3 +44,23 @@ dialog.versions[open]{width:100vw;height:100dvh;max-width:100vw;max-height:100dv
 .versions .v-ops .txt{border:none;height:32px;width:155px}
 .versions .v-stats strong{color:var(--green);font-size:15px}
 @media(max-height:720px){dialog.versions[open]{gap:8px}.versions .v-head,.versions .v-bottom{padding-block:6px}.versions .v-strip>div{padding:7px 10px}}
+.versions .v-book{position:absolute;height:80px;inset-inline:0;padding:0 12px;border-bottom:1px solid var(--line);display:flex;gap:6px;align-items:center}
+.versions .v-book:hover{background:var(--hover)}
+.versions .v-book label{height:100%;gap:9px;cursor:pointer}
+.versions .v-book .clip{line-height:1.65}
+.versions .v-book svg{flex-shrink:0}
+.versions .v-dir{text-align:left}
+.versions .v-order .clip small{display:inline}
+.versions .v-order .grow{overflow:hidden}
+.versions .v-switch{color:var(--green);max-width:100%;padding:0;height:25px}
+.versions .v-switch:disabled{opacity:1;cursor:default}
+.versions .v-switch[aria-expanded=true] svg{transform:rotate(180deg)}
+.versions .v-blocks{display:flex;flex-wrap:wrap;max-height:170px;overflow:auto;padding:5px 0;gap:5px}
+.versions .v-blocks>small{width:100%}
+.versions .v-blocks button{max-width:100%;height:29px;padding-inline:8px}
+.versions .v-help{padding:10px 12px}
+.versions .v-help:empty{display:none}
+.versions .v-help small{display:block;line-height:1.65;white-space:normal}
+.versions .v-help p,.versions .v-blocks>small{white-space:normal;overflow-wrap:anywhere}
+.versions .v-help label{font-size:12px}
+.versions .v-help label+small,.versions .v-help p{margin-top:6px}

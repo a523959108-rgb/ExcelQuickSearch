@@ -5,11 +5,12 @@ import {invoke} from "@tauri-apps/api/core"
 import {SquareSplitHorizontal,MousePointerClick,GitCompareArrows,PanelLeftOpen,KeyRound,Search,Settings2,X,Plus,History as Clock,SlidersHorizontal,Copy,Pin,Download,CircleHelp,RefreshCw,FolderPlus,ListChecks,Files,ChevronLeft,ChevronRight,Database,Table2,LockKeyhole,TriangleAlert,FileSearch,BookOpenText,Ellipsis,SunMoon,Activity} from "lucide-react"
 import {Brand,Modal,SyntaxHelp} from "./Chrome"
 import {Versions} from "./Versions"
+import {QuickBar,QuickEditor} from "./QuickConditions"
 import {LookupHeading,LookupPane,LookupTools,lookupView} from "./LinkedLookup"
 import {SheetTree} from "./SheetTree"
 import {PrimaryDialog,scopedCatalog} from "./PrimaryDialog"
 import {Results,type Board} from "./Results"
-import {Text,Tick,Pick,SearchOptions,AliasDialog,History,BatchPanel,BatchResults,CustomCopy,KeyDialog,suggestions,scopes} from "./Control"
+import {Text,Tick,Pick,SearchOptions,AliasDialog,History,BatchPanel,BatchResults,CustomCopy,KeyDialog,scopes} from "./Control"
 import {Detail,Snapshots,CheckList,areaLabel,type OpenSource} from "./Snapshots"
 import {ExportDialog} from "./ExportDialog"
 import {SheetEditor} from "./SheetEditor"
@@ -19,7 +20,7 @@ import {address,engine,clearChoice,distinct,localProjection,summary,project,copy
 import "./style.css"
 
 type Feedback={message:string;failure?:boolean;path?:string}
-type Popup="versions"|"primary"|"options"|"history"|"aliases"|"help"|"more"|"main"|"detail"|"missing"|"suggestions"|"stats"|{edit:Hit}|{keys:Hit}
+type Popup={condition:number}|"versions"|"primary"|"options"|"history"|"aliases"|"help"|"more"|"main"|"detail"|"missing"|"suggestions"|"stats"|{edit:Hit}|{keys:Hit}
  |{hit:Hit;area:Area}|{sources:ExportSource[]}|{custom:TableData}|{collect:Choice;expanded?:Hit}
  |{records:Hit[];checks:Compare[];revision:number}|{confirm:string;yes:()=>void;no?:()=>void}
 const useNotice=create<{toast?:Feedback;show:(toast?:Feedback)=>void}>(set=>({show:toast=>set({toast})}))
@@ -315,16 +316,14 @@ function Workbench({library,manage,reload}:{library:string;manage:()=>void;reloa
    <button className={scoped?"active":"bare"} title="搜索范围与匹配方式" onClick={()=>show("options")}><SlidersHorizontal/>范围</button>
    <button className="icon" title="历史与收藏" onClick={()=>show("history")}><Clock/></button>
    </>}
-   <button onClick={()=>show("versions")} disabled={!catalog.length} title="按时间对比多份文件，查看单元格变更"><GitCompareArrows/>多版本对比</button>
+   <button onClick={()=>show("versions")} disabled={!stats.roots.length} title="按时间对比多份文件，查看单元格变更"><GitCompareArrows/>多版本对比</button>
    <button className="icon" title="增量同步" disabled={d.pending||!!d.progress||!stats.roots.length} onClick={()=>action(()=>d.scan())}><RefreshCw className={d.pending||d.progress?"spin":""}/></button>
    <button title="资料库与工作区设置" className="icon" onClick={manage}><Settings2/></button>
   </div>
   <div className="line shortcuts">
    {linked?<LookupTools key={current.id} {...linked}/>:<>
    {pref.treeHidden&&<button className="bare" title="展开工作表导航" onClick={()=>patch({treeHidden:false})}><PanelLeftOpen/>工作表</button>}
-   <div className="line quickList grow"><small>快捷条件</small>
-   {distinct([...pref.aliases.map(a=>a.name),...suggestions.map(s=>s.name)]).slice(0,5).map(s=><button key={s} className="bare" onClick={()=>{singleInput((input.trim()?input.trim()+" ":"")+s+":");search.current?.focus()}}>{s}</button>)}
-   </div>
+   <QuickBar pref={pref} input={input} edit={condition=>show({condition})} apply={s=>{singleInput(s);search.current?.focus()}}/>
    <button className="icon" title="别名与词典" onClick={()=>show("aliases")}><BookOpenText/></button>
    {scoped&&<button className="bare accent" onClick={()=>scopeApply({})}>取消范围<X/></button>}
    </>}
@@ -390,6 +389,7 @@ function Workbench({library,manage,reload}:{library:string;manage:()=>void;reloa
    {(!hasPins||pref.layout!=="full")&&<div className="workspace grow">
     <div className="line resultbar">
      <button className={"bare"+(area==="result"?" accent":"")} onClick={()=>focus("result")}>{lookup?"联查结果":query.query||query.entries?"查询结果":"全部记录"}　{page&&page.total!==null?num(page.total)+" 行":""}</button>
+     {lookup&&<Tick label="忽略全空列" v={!!pref.lookupHideEmpty} change={v=>patch({lookupHideEmpty:v})}/>}
      {running&&<button className="bare" onClick={d.cancel}><RefreshCw className="spin"/>取消</button>}
      {page&&page.suggestionCount>0&&<button className="bare accent" onClick={()=>show("suggestions")}>查看扩展匹配 {page.suggestionCount} 条</button>}
      {query.dedup&&complete&&<small>已折叠 {num(page.duplicates??0)} 行</small>}
@@ -397,13 +397,13 @@ function Workbench({library,manage,reload}:{library:string;manage:()=>void;reloa
      <div className="grow"/>
      {independent?<><small>{num(page.groups.length)} 组</small><button className="bare" onClick={()=>setFold({closed:false})}>展开全部</button><button className="bare" onClick={()=>setFold({closed:true})}>折叠全部</button></>:<>
      {page&&<small>{page.items.length?num(current.offset+1)+"–"+num(current.offset+page.items.length):"0"} / {page.total===null?"统计中":num(page.total)}</small>}
-     <button className="icon" title="上一页" disabled={!current.offset||running} onClick={()=>d.flip(Math.max(0,current.offset-limit))}><ChevronLeft/></button>
-     <button className="icon" title="下一页" disabled={!page?.hasMore||running} onClick={()=>d.flip(current.offset+limit)}><ChevronRight/></button></>}
+     <button className="icon" title="上一页" disabled={!current.offset||running} onClick={()=>d.flip(Math.max(0,current.offset-d.pageLimit))}><ChevronLeft/></button>
+     <button className="icon" title="下一页" disabled={!page?.hasMore||running} onClick={()=>d.flip(current.offset+d.pageLimit)}><ChevronRight/></button></>}
     </div>
     <div className="results" aria-busy={d.waiting} ref={scroll} onMouseDown={()=>focus("result")}>
      {d.error?<div className="center"><TriangleAlert/><h2>本次查询未完成</h2><p className="error">{d.error}</p><button onClick={()=>apply(query,true)}>刷新查询</button></div>:
      page?.items.length?<Results key={current.id} anchors={anchors.current[current.id]} {...board("result")} query={query} page={page} fold={fold}
-      groupPage={independent?async(group,offset)=>(await engine<Page>(query.entries?"batch":"search",{...args,group,offset,limit})).items:undefined}
+      groupPage={independent?async(group,offset,size=limit)=>(await engine<Page>(query.entries?"batch":"search",{...args,group,offset,limit:size,quick:!query.entries,screenId:page?.screenId})).items:undefined}
       compact={view.compact} hideSource={current.hideSource} change={q=>apply(q)} allIds={group=>engine<number[]>("ids",{...args,group})}/>:
      lookup?<div className="center">
       <MousePointerClick/><h2>{!query.linkedCell?"点击左侧单元格开始联查":running?"正在联查…":"未找到相应记录"}</h2>
@@ -468,6 +468,8 @@ function Workbench({library,manage,reload}:{library:string;manage:()=>void;reloa
    count={page.suggestionCount} close={close} confirm={h=>show({collect:remember(h),expanded:h})}/>}
   {(popup==="detail"||popup==="main"||popup==="missing")&&page&&<BatchResults page={page} query={query} close={close} copy={copy} initial={popup} save={()=>output(popup==="detail"?"detail":"main")}/>}
   {popup&&typeof popup==="object"&&<>
+   {"condition" in popup&&<QuickEditor pref={pref} index={popup.condition} input={input} close={close}
+    save={async items=>{await d.saveConditions(items);notify("已保存快捷条件")}}/>}
    {"edit" in popup&&<SheetEditor path={popup.edit.path} sheet={popup.edit.sheet} close={close} onRefresh={d.refresh}/>}
    {"keys" in popup&&<KeyDialog hit={{...popup.keys,headers:popup.keys.meta?.originalHeaders??popup.keys.headers}} close={close} done={d.refresh}/>}
    {"records" in popup&&<CheckList {...popup} {...details} open={open}/>}

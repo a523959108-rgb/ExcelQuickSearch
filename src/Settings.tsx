@@ -1,15 +1,16 @@
 import {useEffect,useState,useRef,type ReactNode} from 'react'
-import {Database,FolderOpen,FolderPlus,HardDriveDownload,LockKeyhole,ShieldCheck,Settings2,RefreshCw,CheckCircle2,RotateCw,TriangleAlert,FileSpreadsheet,Search,ArrowRight,ShieldOff,KeyRound,Trash2} from 'lucide-react'
+import {ScrollText,Database,FolderOpen,FolderPlus,HardDriveDownload,LockKeyhole,ShieldCheck,Settings2,RefreshCw,CheckCircle2,RotateCw,TriangleAlert,FileSpreadsheet,Search,ArrowRight,ShieldOff,KeyRound,Trash2} from 'lucide-react'
 import {invoke} from '@tauri-apps/api/core'
 import {listen} from '@tauri-apps/api/event'
 import {Welcome,Modal} from './Chrome'
 import {SheetEditor} from './SheetEditor'
 import {engine,num,basename} from './data'
+import {Diagnostics} from './Diagnostics'
 import './settings.css'
 
 type Props={library:string|null|undefined,close:()=>void,onLibrary:(path:string|null)=>void,onRefresh:()=>void}
 type Options={startup:boolean,watch:boolean,minutes:number,backupDir:string|null,backupKeep:number,backupDays:number,hotkey:boolean,shortcut:string,tray:boolean,suite:string}
-type Info={settings:Options,encrypted:boolean,portable:boolean,size:number,warning:string}
+type Info={settings:Options,encrypted:boolean,portable:boolean,size:number,main:number,free:number,compactIndex:boolean,warning:string}
 type Folder={id:number,path:string,enabled:boolean,state:string,lastScanMs:number,files:number,rows:number,error:string}
 type Doc={id:number,workspaceId:number,file:string,path:string,state:string,rows:number,lastGoodMs:number,error:string,blocks:{sheet:string,block:string,warnings:string[]}[]}
 type Health={roots:Folder[],files:Doc[]}
@@ -18,10 +19,10 @@ type Opened={path:string,protected?:boolean,name:string}
 type Row=[string,number,string[]]
 const admin=<T,>(op:string,args:object={})=>invoke<T>("admin",{op,args})
 const date=(n:number)=>n?new Date(n).toLocaleString('zh-CN',{hour12:false}):'暂无记录'
-const mb=(n:number)=>(n/1048576).toLocaleString('zh-CN',{maximumFractionDigits:2})+' MB'
+const mb=(n:number)=>(n/1048576).toLocaleString('zh-CN',{maximumFractionDigits:2})+' MiB'
 const statuses:Record<string,string>={ok:'正常',offline:'离线',missing:'已删除',protected:'需密码',error:'读取失败',pending:'等待中',warn:'待复核',locked:'占用'}
 const state=(d:Doc)=>d.state==='ok'&&d.blocks.some(b=>b.warnings?.length)?'warn':d.state==='error'&&/占用|独占/.test(d.error)?'locked':d.state
-const nav=[['资料库',Database],['来源与表头',FolderOpen],['同步与偏好',Settings2]] as const
+const nav=[['资料库',Database],['来源与表头',FolderOpen],['同步与偏好',Settings2],['诊断与日志',ScrollText]] as const
 
 function Secret({mode,title,busy,error,submit,close}:{mode:Mode,title:string,busy:string,error:string,submit:(key:string)=>void,close:()=>void}){
  const [key,set]=useState(''),[again,repeat]=useState(''),[secure,choose]=useState(true)
@@ -58,6 +59,7 @@ export function Settings({library,close,onLibrary,onRefresh}:Props){
  const [busy,wait]=useState(''),[error,fail]=useState(''),[note,tip]=useState(''),[title,name]=useState('')
  const [info,set]=useState<Info>(),[health,list]=useState<Health>({roots:[],files:[]}),[keepHistory,keep]=useState(false)
  const [mode,modeSet]=useState<Mode>(),[source,edit]=useState<Doc>(),[doc,file]=useState(0),[rows,show]=useState<Row[]>()
+ const [diagnostic,showLog]=useState(false)
  const [confirm,ask]=useState<{text:string,yes:()=>void}>()
  const once=useRef(false),session=useRef(0)
  const mounted=typeof library==='string'
@@ -120,7 +122,8 @@ export function Settings({library,close,onLibrary,onRefresh}:Props){
        <p>首次变更后自动备份。每份备份沿用当时的加密方式。</p></>)}
     {line('库维护',<>
        <div className="line"><button onClick={()=>request('迁移前先备份，校验新库后切换。旧库由你确认后自行清理。',()=>choose('migrate'))}>迁移到新位置</button><button onClick={()=>dialog('rekey')}>改密或切换加密</button>
-       <button onClick={()=>perform('正在整理…',async()=>{const n=await admin<number>('compact');await reload();tip('已回收 '+mb(n))})}>整理空间</button></div>
+       <button onClick={()=>request('将优化检索索引并回收空闲空间，无需重导。请先备份，预留至少 '+mb(info.size*1.5)+' 可用空间。整理大库可能需要几分钟，请等到完成再退出。',()=>perform('正在整理索引和回收空间…',async()=>{const n=await admin<number>('compact');await reload();tip('整理完成 · 已回收 '+mb(n))}))}>整理空间</button></div>
+       {info.main!==undefined&&<p><b>{info.compactIndex?'精简索引':'旧版索引 · 整理空间可升级'}</b><br/>主库 {mb(info.main)}，写入日志 WAL {mb(Math.max(0,info.size-info.main))}，库内可复用 {mb(info.free)}。备份另计。</p>}
        <p>迁移和改密请选择新的文件名。剪贴板、源表和导出文件不受索引库密码保护。</p></>)}
   </div>,
   <div className="health">
@@ -162,7 +165,7 @@ export function Settings({library,close,onLibrary,onRefresh}:Props){
  ]
  return <>
  {!mounted?<><Welcome busy={busy} error={mode?'':error} choose={existing=>existing?choose('open'):dialog('new')}/>
-  <div className="start-actions">{library===null&&<button onClick={()=>choose('resume')} disabled={!!busy}>重新打开上次的库</button>}<button onClick={()=>dialog('restore')} disabled={!!busy}>从备份恢复</button></div></>:
+  <div className="start-actions"><button onClick={()=>showLog(true)}>诊断与日志</button>{library===null&&<button onClick={()=>choose('resume')} disabled={!!busy}>重新打开上次的库</button>}<button onClick={()=>dialog('restore')} disabled={!!busy}>从备份恢复</button></div></>:
  <Modal title="资料库设置" close={close} wide>
   <div className="pref-layout">
    <nav>{nav.map(([label,Icon],i)=><button key={i} aria-pressed={tab===i} onClick={()=>pick(i)}><Icon/>{label}</button>)}</nav>
@@ -171,10 +174,11 @@ export function Settings({library,close,onLibrary,onRefresh}:Props){
     {error&&<div className="pref-alert line error" role="alert"><TriangleAlert/>{error}</div>}
     {info?.warning&&<div className="pref-alert warn">{info.warning}</div>}
     {note&&<div className="pref-alert line accent"><CheckCircle2/>{note}</div>}
-    <fieldset disabled={!!busy}>{panes?.[tab]}</fieldset>
+    <fieldset disabled={!!busy&&tab!==3}>{tab===3?<Diagnostics/>:panes?.[tab]}</fieldset>
    </div>
   </div>
  </Modal>}
+ {diagnostic&&<Modal title="诊断与日志" wide close={()=>showLog(false)}><Diagnostics/></Modal>}
  {mode&&<Secret mode={mode} title={title} busy={busy} error={error} submit={key=>choose(mode,key)} close={()=>{modeSet(undefined);fail('')}}/>}
  {source&&<SheetEditor path={source.path} sheet={source.blocks[0]?.sheet||''} close={()=>edit(undefined)} onRefresh={()=>{perform('重新读取规则…',reload);onRefresh()}}/>}
  {rows&&<PrivateView rows={rows} close={()=>show(undefined)}/>}

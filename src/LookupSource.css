@@ -73,3 +73,23 @@ dialog.ls-menu section {padding:10px 12px 12px; display:grid; gap:6px; grid-temp
 .ls-choices label:has(:checked) {color:var(--green); background:var(--soft)}
 .ls-choices>small {display:block; padding:6px}
 .ls-menu .ls-done {padding-top:10px; border-top:1px solid var(--line)}
+
+.lookup-source {container-type:inline-size}
+.lookup-source .ls-notice {padding:0 11px 5px; color:var(--green)}
+.lookup-source .ls-bar small {overflow:hidden; text-overflow:ellipsis}
+.lookup-source .ls-bar .ls-filter {min-width:60px}
+.lookup-source .ls-scroll table {table-layout:fixed}
+.lookup-source .ls-scroll :is(th,td,.ls-column) {max-width:none}
+.lookup-source .ls-scroll th:first-child {width:auto; padding-inline:5px; font-size:12px}
+.lookup-source .ls-scroll .ls-fixed {position:sticky; z-index:1}
+.lookup-source .ls-scroll thead .ls-fixed {z-index:3}
+.lookup-source .ls-fixed .ls-column {gap:3px; padding-inline:5px; justify-content:flex-start}
+.lookup-source .ls-fixed .ls-column .lucide:first-child {color:var(--green); width:12px}
+.lookup-source .ls-fixed .ls-column .lucide:last-child {margin-left:auto}
+.lookup-source .ls-edge {border-right:2px solid var(--green)}
+.lookup-source .ls-scroll .ls-gap {padding:0; border:0}
+@container (max-width:410px) {
+  .lookup-source .ls-bar strong {display:none}
+  .lookup-source .ls-bar button.mc-toggle {padding-inline:5px}
+  .lookup-source .ls-bar .mc-toggle svg {display:none}
+}

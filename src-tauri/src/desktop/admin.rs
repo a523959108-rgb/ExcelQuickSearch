@@ -307,6 +307,7 @@ fn replace(app: &AppHandle, op: &str, key: &str) -> Res<Value> {
     if let Some(ref p) = old {
         database::lock(p)
     }
+    engine::versions::clear_private(None);
     *current = Some(target.clone());
     *lib.lease.lock().unwrap() = Some(guard);
     lib.exports.lock().unwrap().clear();
@@ -329,6 +330,7 @@ pub(super) fn lock(app: &AppHandle) {
         return;
     }
     output::cancel_export();
+    engine::versions::clear_private(None);
     engine::cancel_all();
     lib.generation.fetch_add(1, SeqCst);
     let _ = app.emit("library-locked", ());
@@ -354,11 +356,27 @@ pub(super) async fn admin(app: AppHandle, op: String, args: Option<Value>) -> Re
         let lib=app.state::<Library>();
         let mut args=args.unwrap_or_default();
         let pass=Zeroizing::new(match args.get_mut("password").map(Value::take){Some(Value::String(s))=>s,_=>String::new()});
-        match op.as_str(){
+        diagnostics::measure(&op,&[],|| match op.as_str(){
+            "diagnostics"|"clear_log"=>diagnostics::report(op=="clear_log").map(Value::String),
+            "ui_event"=>{
+                diagnostics::user_interface(args["failed"]==true,args["elapsed"].as_u64().unwrap_or(0),args["scope"].as_u64().unwrap_or(0));
+                Ok(Value::Null)
+            }
+            "export_log"=>{
+                let Some(dest)=save_as(&app,"ExcelQuickSearch-diagnostics.txt","txt",None)? else {return Ok(Value::Null)};
+                check_local(&dest)?;
+                let text=diagnostics::report(false)?;
+                let mut f=fs::OpenOptions::new().create_new(true).write(true).open(dest).map_err(err)?;
+                f.write_all(text.as_bytes()).and_then(|_| f.sync_all()).map_err(err)?;
+                Ok(Value::Bool(true))
+            }
             "lock"=>{lock(&app);Ok(Value::Null)}
             "new"|"open"|"restore"|"bootstrap"|"resume"|"unlock"|"migrate"|"rekey"=>replace(&app,&op,&pass),
-            "info"=>with_db(&app,false,|db|Ok(json!({"settings":*lib.settings.lock().unwrap(),"size":database::size(db),
-                "encrypted":database::encrypted(db),"portable":portable().is_some(),"warning":*lib.warning.lock().unwrap()}))),
+            "info"=>with_db(&app,false,|db|{
+                let c=database::connect(db)?;
+                let free:u64=c.query_row("SELECT freelist_count * page_size FROM pragma_freelist_count, pragma_page_size",[],|r|r.get(0)).map_err(err)?;
+                Ok(json!({"compactIndex":database::compact_index(&c).map_err(err)?,"free":free,"main":fs::metadata(db).map_err(err)?.len(),"settings":*lib.settings.lock().unwrap(),"size":database::size(db),
+                "encrypted":database::encrypted(db),"portable":portable().is_some(),"warning":*lib.warning.lock().unwrap()}))}),
             "options"|"backupDir"=>with_db(&app,true,|db|{
                 let mut s=lib.settings.lock().unwrap().clone();
                 if op=="backupDir"{
@@ -383,10 +401,18 @@ pub(super) async fn admin(app: AppHandle, op: String, args: Option<Value>) -> Re
                 check_local(&dest)?;
                 with_db(&app,true,|db|{database::duplicate(db,&dest,None)?;Ok(json!(dest))})}
             "compact"=>with_db(&app,true,|db|Ok(json!(database::compact(db)?))),
+            "version_clear"=>{
+                engine::versions::clear_private(Some(args["session"].as_str().ok_or("缺少临时会话")?));
+                Ok(Value::Null)
+            }
+            "version_unlock"=>{
+                let db=with_db(&app,false,|db|Ok(db.to_owned()))?;
+                engine::versions::unlock_private(&db,&args,|path|office::version_cells(&app,path))
+            }
             "private"=>with_db(&app,false,|db|office::private(&app,db,args["id"].as_i64().ok_or("请指定文件")?,&pass)),
             "convert"=>with_db(&app,false,|_|office::convert(&app)),
             "clear"=>{lib.warning.lock().unwrap().clear();Ok(Value::Null)}
             _=>Err("无法识别设置操作".into())
-        }
+        })
     }).await
 }

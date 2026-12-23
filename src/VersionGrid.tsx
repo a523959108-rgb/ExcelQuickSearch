@@ -4,7 +4,7 @@ import {History} from "lucide-react"
 import {num, type Source} from "./data"
 import "./VersionGrid.css"
 
-export type VersionSource=Source & {modifiedMs:number;createdMs:number|null}
+export type VersionSource=Source & {modifiedMs:number;createdMs:number|null;range?:string;hidden?:boolean;memoryOnly?:boolean;locked?:boolean}
 type VersionStats={changedCells:number;added:number;removed:number}
 type VersionRow={
   key:string
@@ -31,7 +31,7 @@ const changed=(a:string|null,b:string|null)=>a!==null&&b!==null&&a!==b
 function RowState({row,sources}:{row:VersionRow;sources:VersionSource[]}){
   const i=row.status==="ambiguous"?row.rowNumbers.findIndex(n=>n!==null):-1
   const source=sources[i]
-  return <th scope="row" title={source?source.file+" · "+source.sheet+" · 第 "+row.rowNumbers[i]+" 行":row.key}>
+  return <th scope="row" title={source?source.path+" · "+source.sheet+" · 第 "+row.rowNumbers[i]+" 行":row.key}>
     <span className={"vg-state "+row.status}>{labels[row.status]}</span>
     {source&&<small> V{i+1} · 第 {row.rowNumbers[i]} 行</small>}
   </th>
@@ -110,7 +110,7 @@ function Timeline({page,sources,orderBy,target,id,keep,leave,close}:Omit<Props,"
       <small>按{order}排列 · 本机文件属性（本地时区）<br/>下载时间可能影响日期，实际在线编辑时刻未知</small>
     </div>
     <ol>{steps.map(({s,i,stats})=><li key={i}>
-      <div className="line"><b>V{i} → V{i+1}</b><small>{s.file} · {s.sheet}{cell?" · 第 "+cell.row.rowNumbers[i]+" 行":""}</small></div>
+      <div className="line"><b>V{i} → V{i+1}</b><small title={s.path+" · "+s.sheet+" · "+(s.range||s.block)}>{s.file} · {s.sheet}{cell?" · 第 "+cell.row.rowNumbers[i]+" 行":""}</small></div>
       {values&&cell?<div className="vg-values">
         <span>{valueText(values[i-1])}</span> → <strong>{valueText(values[i])}</strong>
         {values[i]===values[0]&&<small> 已还原</small>}

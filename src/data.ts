@@ -29,7 +29,7 @@ export type Batch={mode:BatchMode;entries:string[];columnFilter?:string;returnCo
 export type GroupBy="sheet"|"schema"|"union"
 export type Query=Scope&Partial<Batch>&{query:string;filters?:Rule[];sort?:Sort;groupBy:GroupBy;dedup?:"row";primaryFields?:string[];primarySource?:SheetRef;linkedCell?:LinkedCell;enhancements?:string[];revision?:number;dbId?:string}
 export type LookupRow={inputRow:number;raw:string;status:"blank"|"none"|"one"|"many";duplicate:boolean;count:number;output:string[]}
-export type Page={items:Hit[];total:number|null;hasMore:boolean;dbId:string;revision:number;queryId:string;groups:Group[];sheetCounts?:(SheetRef&{count:number})[];duplicates?:number;suggestions:Hit[];suggestionCount:number;tookMs:number;matchedKeywords?:string[];unmatchedKeywords?:string[];inputRows?:number;uniqueCount?:number;main?:LookupRow[];detailCount?:number;memoryOnly?:boolean;warnings?:string[]}
+export type Page={screenId?:number;items:Hit[];total:number|null;hasMore:boolean;dbId:string;revision:number;queryId:string;groups:Group[];sheetCounts?:(SheetRef&{count:number})[];duplicates?:number;suggestions:Hit[];suggestionCount:number;tookMs:number;matchedKeywords?:string[];unmatchedKeywords?:string[];inputRows?:number;uniqueCount?:number;main?:LookupRow[];detailCount?:number;memoryOnly?:boolean;warnings?:string[]}
 export type Choice={ids:number[];cells:Record<number,string[]>}
 export const clearChoice=():Choice=>({ids:[],cells:{}})
 export type Totals={rows:number;sources:number;nonEmpty:number;numericCount:number;byUnit:{unit:string;count:number;sum:number;average:number}[]}
@@ -40,9 +40,12 @@ export type ColumnConfig={order?:string[];width?:Record<string,number>}
 export type Layout="top"|"right"|"full"|"fold"
 export type Mode="excel"|"card"|"markdown"|"plain"|"custom"
 export type CopySpec={name:string;pattern:string;separator:string}
+export type QuickCondition={name:string;query:string}
 export type UI={
+ quickConditions?:QuickCondition[]|null
  groupBy?:GroupBy;treeHidden?:boolean;activeView?:number
- lookupSource?:BlockRef;lookupWidth?:number
+ lookupSource?:BlockRef;lookupWidth?:number;lookupHideEmpty?:boolean
+ masterColumns?:Record<string,{hidden:string[];frozen:string[]}>
  dbId:string;revision:number;mode:BatchMode;theme:"light"|"dark"|"system";layout:Layout;pinWidth:number;pinHeight:number
  views:View[];recent:View[];noHistory:boolean;favorites:Saved[];columns:Record<string,ColumnConfig>;aliases:Alias[];pinyin:Record<string,string>;abbr:Record<string,string[]>
  lists:string[];batches:{name:string;entries:string[]}[];templates:CopySpec[];enhancements:string[]
@@ -62,8 +65,17 @@ export function address(row:Hit){
 export const basename=(s:string)=>s.split(/[\\/]/).filter(Boolean).pop()||s
 export const schema=(r:Pick<Hit,"headers">)=>JSON.stringify(r.headers)
 export function visible(r:Pick<Hit,"headers">,columns:UI["columns"]){
- const order=columns[schema(r)]?.order?.filter(c=>r.headers.includes(c))
- return order?.length?order:r.headers
+ const saved=columns[schema(r)]?.order
+ if(!saved?.length)return r.headers
+ const names=new Set(r.headers)
+ const order=saved.filter(c=>names.has(c))
+ return order.length?order:r.headers
+}
+export function resultColumns(first:Pick<Hit,"headers">,pref:UI,query?:Query,group?:Group){
+ const names=visible(first,pref.columns)
+ if(!query?.linkedCell||!pref.lookupHideEmpty||!group?.empty?.length)return names
+ const empty=new Set(group.empty)
+ return names.filter(c=>!empty.has(c))
 }
 export function groups(items:Hit[]){
  const map=new Map<string,Hit[]>()

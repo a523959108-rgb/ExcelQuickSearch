@@ -5,7 +5,7 @@ mod background;
 mod office;
 use admin::Settings;
 use eqs_core::{
-    database,
+    database, diagnostics,
     engine::{self, Res, Stats},
     output, parser,
 };
@@ -161,6 +161,10 @@ async fn remove_root(app: AppHandle, id: i64) -> Res<Stats> {
 }
 #[tauri::command]
 async fn engine_cmd(app: AppHandle, op: String, mut args: Value) -> Res<Value> {
+    if op == "cancel_screen" {
+        engine::cancel_screen(&args);
+        return Ok(Value::Null);
+    }
     if op == "cancel" {
         engine::cancel_all();
         return Ok(Value::Null);
@@ -261,7 +265,9 @@ async fn export_book(app: AppHandle, request: Value) -> Res<Value> {
             if watched {
                 engine::exclude(db, &path)?;
             }
-            let n = output::export_with_ticket(db, &path, request, ticket)?;
+            let n = diagnostics::measure("export", &[], || {
+                output::export_with_ticket(db, &path, request, ticket)
+            })?;
             let mut saved = lib.exports.lock().unwrap();
             saved.push(path.clone());
             if saved.len() > 24 {
@@ -348,6 +354,9 @@ pub fn run() {
         )
         .manage(Library::default())
         .setup(|app| {
+            if let Ok(dir) = app.path().app_local_data_dir() {
+                diagnostics::init(dir.join("diagnostics"));
+            }
             use tauri::{
                 menu::MenuBuilder,
                 tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},

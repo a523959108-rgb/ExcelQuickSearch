@@ -1,4 +1,5 @@
 pub mod database;
+pub mod diagnostics;
 pub mod engine;
 pub mod output;
 pub mod parser;

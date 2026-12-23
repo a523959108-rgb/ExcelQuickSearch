@@ -2,6 +2,7 @@ import {useEffect,useMemo,useState,type PointerEvent} from "react"
 import {ArrowRight,Columns3,FileSpreadsheet,GripVertical,MousePointerClick,PanelLeft,SquareSplitHorizontal,X} from "lucide-react"
 import {Modal} from "./Chrome"
 import {SheetTree} from "./SheetTree"
+import {Alignment} from "./Alignment"
 import {LookupSource} from "./LookupSource"
 import {scopedCatalog} from "./PrimaryDialog"
 import {distinct,engine,getValue,num,type Source,type View,type Query,type UI,type SheetRef,type Lookup,type BlockRef,type Patch,type Hit,type Page} from "./data"
@@ -47,8 +48,9 @@ export function LookupHeading({lookup,query,exit}:{lookup:Lookup;query:Query;exi
  </>
 }
 
-export function LookupTools({lookup,query,catalog,page,change}:Props){
- const [dialog,show]=useState<"targets"|"fields">()
+export function LookupTools({lookup,query,catalog,page,change,pref,patch,revision}:Props){
+ const source=catalog.find(s=>blockId(s)===blockId(lookup.source))
+ const [dialog,show]=useState<"targets"|"fields"|"align">()
  const [draft,setDraft]=useState<Query>(query)
  const [filter,search]=useState("")
  const [chosen,pick]=useState<string[]>([])
@@ -103,6 +105,8 @@ export function LookupTools({lookup,query,catalog,page,change}:Props){
    <option value="exact">整格匹配</option><option value="contains">包含匹配</option>
   </select>
   <small className="clip grow linked-preview" title={description}>{description}</small>
+  <button disabled={!source||!targets.length||revision===undefined} title="按主表筛选范围逐行对齐目标表" onClick={()=>show("align")}><SquareSplitHorizontal/>批量比对</button>
+  {dialog==="align"&&source&&targets.length>0&&revision!==undefined&&<Alignment key={revision} {...{source,targets,lookup,query,pref,patch,revision,close}}/>}
   {dialog==="targets"&&<Modal title="选择联查目标表" close={close}>
    <p>已排除主表「{lookup.source.sheet}」。未勾选时查询其他全部工作表。</p>
    <div className="linked-tree"><SheetTree catalog={others} page={draft.sheetScope===query.sheetScope?page:undefined} query={draft} apply={setDraft} close={close}/></div>
@@ -176,7 +180,7 @@ export function LookupPane({lookup,query,catalog,pref,patch,revision,change}:Pro
      {options.map(({id,label})=><option key={id} value={id}>{label}</option>)}
     </select>
    </div>
-   {current&&revision!==undefined?<LookupSource key={selected} dbId={pref.dbId} source={current} revision={revision} selected={lookup.selected} choose={choose}
+   {current&&revision!==undefined?<LookupSource pref={pref} patch={patch} key={selected} dbId={pref.dbId} source={current} revision={revision} selected={lookup.selected} choose={choose}
     onlineOnly={query.onlineOnly} visibleOnly={query.visibleOnly}
     filter={lookup.filter} sourceFilters={lookup.sourceFilters}
     changeFilter={(filter,sourceFilters)=>change({...query,linkedCell:undefined,filters:undefined,sort:undefined},{...lookup,filter,sourceFilters,selected:undefined})}

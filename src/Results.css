@@ -1,0 +1,28 @@
+.rc-search {height:34px; border:1px solid var(--line); border-radius:7px; padding:0 10px; color:var(--muted)}
+.rc-search:focus-within {border-color:var(--green); box-shadow:0 0 0 2px var(--soft)}
+.rc-search input {height:100%; border:0; background:transparent; color:inherit; outline:none}
+.rc-bulk {margin:6px -6px; gap:2px}
+.rc-bulk button.bare,.rc-list button.bare {gap:4px; padding-inline:6px; font-size:12px; height:26px}
+.rc-list {max-height:min(42vh,360px); min-height:72px; overflow:auto; overscroll-behavior:contain; border-top:1px solid var(--line)}
+.rc-list .prefrow {position:absolute; width:100%; height:36px; gap:4px; cursor:grab}
+.rc-list .prefrow:hover {background:var(--hover)}
+.rc-list .prefrow label {height:100%; cursor:pointer}
+.rc-list .prefrow .lucide {width:14px}
+.rc-list .prefrow .icon {width:24px; height:24px}
+.rc-list .prefrow>small {font-variant-numeric:tabular-nums; min-width:32px; text-align:right; padding-right:3px}
+.rc-list .prefrow>svg,.rc-list .prefrow label:has(input:not(:checked)) {color:var(--muted)}
+.rc-list .prefrow button.bare:enabled {color:var(--green)}
+.group .result-source {display:block; min-width:0}
+.result-tip {
+ position:fixed; z-index:20; width:max-content; max-width:min(400px,90vw); max-height:44vh; overflow:hidden;
+ padding:9px 12px; color:inherit; background:var(--base); border:1px solid var(--line);
+ box-shadow:0 5px 25px #142e2a30; border-radius:7px; pointer-events:none; overflow-wrap:anywhere; font-size:12px;
+}
+.result-tip strong {display:block; color:var(--green); margin-bottom:3px}
+.sheet .rc-gap {padding:0; border-left:none}
+.sheet th .line button.rc-first {
+ justify-content:flex-start; padding:0 4px 0 1px; height:26px; border:0; font:inherit; color:inherit; background:none; gap:2px;
+}
+.sheet th .line button.rc-first:hover {background:var(--soft); color:var(--green)}
+.sheet .rc-first .lucide {display:none; width:13px}
+.sheet .rc-first:is(:focus-visible,:hover) .lucide {display:inline-block}

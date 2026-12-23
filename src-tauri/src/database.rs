@@ -120,10 +120,100 @@ fn room(dir: &Path, bytes: u64) -> Result<()> {
     }
     Ok(())
 }
+/// Schema v4 supports both layouts. Opening a legacy library does not migrate it.
+pub fn compact_index(c: &Connection) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT instr(replace(lower(sql),' ',''),'contentless_delete=1')>0
+         FROM sqlite_schema WHERE type='table' AND name='rows_fts'",
+        [],
+        |r| r.get(0),
+    )
+}
+
+fn optimize_index(c: &mut Connection) -> Result<()> {
+    let tx = c
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(err)?;
+    if !compact_index(&tx).map_err(err)? {
+        // Only rows from 0.3.1 still carry all the tokens. Never repeat this
+        // conversion on a contentless index, even when compacting it again.
+        let mismatched: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM rows r LEFT JOIN rows_fts t ON t.rowid=r.id
+             WHERE t.rowid IS NULL OR r.tokens IS NOT t.tokens)",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(err)?;
+        if mismatched {
+            return Err("原全文索引与数据不一致，已取消整理，请先重建索引".into());
+        }
+        let (_, ddl) = include_str!("schema.sql")
+            .split_once("-- BEGIN COMPACT FTS")
+            .ok_or("缺少精简索引定义")?;
+        let (ddl, _) = ddl
+            .split_once("-- END COMPACT FTS")
+            .ok_or("缺少精简索引定义")?;
+        tx.execute_batch("DROP TRIGGER rows_ai; DROP TABLE rows_fts;")
+            .map_err(err)?;
+        tx.execute_batch(ddl).map_err(err)?;
+        tx.execute_batch("DROP TRIGGER rows_immutable;")
+            .map_err(err)?;
+        // Keep conversion atomic, but bound SQLite's per-statement journals.
+        // The old token column can be several gigabytes on wide sheets.
+        {
+            let mut ids = tx
+                .prepare(
+                    "SELECT max(id) FROM (SELECT id FROM rows WHERE id>?1 ORDER BY id LIMIT 1024)",
+                )
+                .map_err(err)?;
+            let mut insert = tx.prepare("INSERT INTO rows_fts(rowid,tokens) SELECT id,tokens FROM rows WHERE id>?1 AND id<=?2").map_err(err)?;
+            let mut clear = tx
+                .prepare("UPDATE rows SET tokens='' WHERE id>?1 AND id<=?2 AND tokens!=''")
+                .map_err(err)?;
+            let mut last = 0i64;
+            while let Some(next) = ids
+                .query_row([last], |r| r.get::<_, Option<i64>>(0))
+                .map_err(err)?
+            {
+                insert.execute([last, next]).map_err(err)?;
+                clear.execute([last, next]).map_err(err)?;
+                last = next;
+            }
+        }
+        tx.execute_batch(
+            "CREATE TRIGGER rows_immutable BEFORE UPDATE ON rows BEGIN
+                SELECT RAISE(ABORT,'replace file version instead of editing a row');
+            END;",
+        )
+        .map_err(err)?;
+    }
+    tx.execute_batch(
+        "INSERT INTO rows_fts(rows_fts) VALUES('optimize');
+        INSERT INTO rows_fts(rows_fts,rank) VALUES('integrity-check',1);",
+    )
+    .map_err(err)?;
+    let complete: bool = tx
+        .query_row(
+            "SELECT (SELECT count(*) FROM rows)=(SELECT count(*) FROM rows_fts)",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(err)?;
+    if !complete {
+        return Err("全文索引校验失败，已取消整理".into());
+    }
+    tx.commit().map_err(err)
+}
+
 pub fn compact(path: &Path) -> Result<u64> {
     let before = size(path);
     room(path.parent().ok_or("请检查目录")?, before)?;
-    let c = connect(path)?;
+    let mut c = connect(path)?;
+    validate(&c)?;
+    c.execute_batch("PRAGMA cache_size=-8192; PRAGMA wal_checkpoint(TRUNCATE);")
+        .map_err(err)?;
+    optimize_index(&mut c)?;
     c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")
         .map_err(err)?;
     Ok(before.saturating_sub(size(path)))
@@ -202,6 +292,66 @@ pub fn follow_key(from: &Path, to: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_index_compacts_once_without_rescanning_or_losing_rows() -> Result<()> {
+        use crate::engine;
+        let t = tempfile::tempdir().map_err(err)?;
+        let db = t.path().join("旧库.db");
+        let root = t.path().join("原表");
+        fs::create_dir(&root).map_err(err)?;
+        let csv = root.join("大区.csv");
+        fs::write(&csv, "编号,区域\n001,北区\n002,东区\n").map_err(err)?;
+        engine::init(&db)?;
+        let c = connect(&db)?;
+        c.execute_batch(
+            "DROP TRIGGER rows_ai; DROP TABLE rows_fts;
+             CREATE VIRTUAL TABLE rows_fts USING fts5(tokens,tokenize='unicode61');
+             CREATE TRIGGER rows_ai AFTER INSERT ON rows BEGIN
+             INSERT INTO rows_fts(rowid,tokens) VALUES(NEW.id,NEW.tokens); END;",
+        )
+        .map_err(err)?;
+        assert_eq!(engine::sync(&db, Some(&root), |_, _, _| {})?.rows, 2);
+        let original = engine::search(&db, "北区", 0, 1)?.items[0].id;
+        engine::pin(&db, original)?;
+        fs::remove_file(&csv).map_err(err)?;
+        engine::init(&db)?;
+        assert!(!compact_index(&c).map_err(err)?);
+        // Failure after replacing the virtual table must roll back the DDL too.
+        c.execute_batch(
+            "CREATE TRIGGER stop_conversion BEFORE UPDATE OF tokens ON rows
+            BEGIN SELECT RAISE(ABORT,'stop'); END;",
+        )
+        .map_err(err)?;
+        assert!(compact(&db).is_err());
+        assert!(!compact_index(&c).map_err(err)?);
+        assert_eq!(engine::search(&db, "北区", 0, 1)?.items[0].id, original);
+        c.execute_batch("DROP TRIGGER stop_conversion;")
+            .map_err(err)?;
+        for _ in 0..2 {
+            compact(&db)?;
+            assert!(compact_index(&c).map_err(err)?);
+            assert_eq!(engine::search(&db, "北区", 0, 1)?.items[0].id, original);
+            assert_eq!(engine::pins(&db)?.len(), 1);
+            assert_eq!(
+                c.query_row("SELECT count(*) FROM rows WHERE tokens=''", [], |r| r
+                    .get::<_, usize>(0))
+                    .map_err(err)?,
+                2
+            );
+            assert!(c.execute("UPDATE rows SET tokens='bad'", []).is_err());
+        }
+        let copy = t.path().join("副本.db");
+        duplicate(&db, &copy, None)?;
+        assert_eq!(engine::search(&copy, "北区", 0, 1)?.items[0].id, original);
+        fs::write(&csv, "编号,区域\n003,西区\n").map_err(err)?;
+        assert_eq!(engine::sync(&db, None, |_, _, _| {})?.rows, 1);
+        assert!(engine::search(&db, "北区", 0, 1)?.items.is_empty());
+        assert_eq!(engine::search(&db, "西区", 0, 1)?.items.len(), 1);
+        assert_eq!(engine::pins(&db)?.len(), 1);
+        Ok(())
+    }
+
     #[test]
     fn password_backup_restore_and_change() {
         let t = tempfile::tempdir().unwrap();

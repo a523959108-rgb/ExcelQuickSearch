@@ -2,6 +2,8 @@
 //! intermediate, retired, unavailable or stale file version for a comparison.
 use super::*;
 use std::sync::Mutex;
+mod private;
+pub use private::{clear_private, unlock_private};
 
 static COMPARISON: Mutex<()> = Mutex::new(());
 const MAX_ROWS: usize = 500_000;
@@ -13,13 +15,22 @@ const PUBLISHED: &str = "FROM files f JOIN workspaces w ON w.id=f.workspace_id
     JOIN sheets s ON s.version_id=v.id
     WHERE w.enabled=1 AND w.state='online' AND f.state='ok' AND v.state='ready'";
 
-fn catalog(c: &Connection, task: u64) -> Fallible<Value> {
+fn block_range(left: u32, top: u32, right: u32, bottom: u32) -> String {
+    format!(
+        "{}{top}:{}{bottom}",
+        parser::letters(left),
+        parser::letters(right)
+    )
+}
+fn catalog(c: &Connection, task: u64, a: &Value) -> Fallible<Value> {
     let mut query = c.prepare(&format!("SELECT f.id,w.id,f.file_name,f.file_path,s.sheet_name,
         s.block_key,s.headers_json,s.key_columns_json,(SELECT count(*) FROM rows WHERE sheet_id=s.id),
-        v.mtime_ns/1000000 {PUBLISHED} ORDER BY v.mtime_ns,f.file_path,s.id"))?;
+        v.mtime_ns/1000000,s.first_column_num,s.header_row_num,s.last_column_num,s.last_row_num,
+        coalesce(json_extract(s.meta_json,'$.hiddenSheet'),0) {PUBLISHED}
+        AND (?1 OR NOT coalesce(json_extract(s.meta_json,'$.hiddenSheet'),0)) ORDER BY v.mtime_ns,f.file_path,s.id"))?;
     let mut blocks = Vec::new();
     let mut created = HashMap::new();
-    let mut rows = query.query([])?;
+    let mut rows = query.query([yes(&a["includeHidden"])])?;
     while let Some(row) = rows.next()? {
         check(task)?;
         let get = |i| row.get::<_, String>(i);
@@ -39,16 +50,23 @@ fn catalog(c: &Connection, task: u64) -> Fallible<Value> {
         blocks.push(json!({
             "fileId":file_id, "workspaceId":row.get::<_,i64>(1)?,
             "file":get(2)?, "path":path, "sheet":get(4)?, "block":get(5)?,
+            "range":block_range(row.get(10)?,row.get(11)?,row.get(12)?,row.get(13)?),
+            "hidden":row.get::<_,bool>(14)?,
             "headers":serde_json::from_str::<Value>(&get(6)?)?,
             "keyColumns":serde_json::from_str::<Value>(&get(7)?)?,
             "rows":row.get::<_,usize>(8)?, "modifiedMs":row.get::<_,i64>(9)?, "createdMs":created_ms
         }));
     }
+    private::begin(c, a, &mut blocks)?;
     Ok(Value::Array(blocks))
 }
 
+enum Origin {
+    Published(i64),
+    Unlocked(private::Rows),
+}
 struct Source {
-    id: i64,
+    origin: Origin,
     width: usize,
     // Index in the actual source row for each field in the union.
     columns: Vec<Option<usize>>,
@@ -73,28 +91,36 @@ fn sources(c: &Connection, a: &Value) -> Fallible<(Vec<Source>, Vec<String>)> {
     }
     let mut q = c.prepare(&format!(
         "SELECT s.id,s.headers_json {PUBLISHED}
-        AND f.id=?1 AND s.sheet_name=?2 AND s.block_key=?3"
+        AND f.id=?1 AND s.sheet_name=?2 AND s.block_key=?3
+        AND (?4 OR NOT coalesce(json_extract(s.meta_json,'$.hiddenSheet'),0))"
     ))?;
     let mut distinct = HashSet::new();
     let mut union = vec![];
     let mut known = HashSet::new();
     let mut blocks = vec![];
     for spec in requested {
-        let (id, raw): (i64, String) = q
-            .query_row(
-                params![
-                    number(&spec["fileId"])?,
-                    text(&spec["sheet"]),
-                    text(&spec["block"])
-                ],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?
-            .ok_or("所选版本或表块已不可用，请刷新后重新选择")?;
-        if !distinct.insert(id) {
-            return Err("不能重复选择同一个表块".into());
+        let file_id = number(&spec["fileId"])?;
+        if !distinct.insert(file_id) {
+            return Err("同一工作簿只能作为一个版本，请选择不同的文件".into());
         }
-        let headers: Vec<String> = serde_json::from_str(&raw)?;
+        let (origin, headers) = if yes(&spec["memoryOnly"]) {
+            let (rows, headers) = private::source(c, a, spec)?;
+            (Origin::Unlocked(rows), headers)
+        } else {
+            let (id, raw): (i64, String) = q
+                .query_row(
+                    params![
+                        file_id,
+                        text(&spec["sheet"]),
+                        text(&spec["block"]),
+                        yes(&a["includeHidden"])
+                    ],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?
+                .ok_or("所选版本或表块已不可用，请刷新后重新选择")?;
+            (Origin::Published(id), serde_json::from_str(&raw)?)
+        };
         let mut positions = HashMap::new();
         for (pos, name) in headers.into_iter().enumerate() {
             if known.insert(name.clone()) {
@@ -102,13 +128,13 @@ fn sources(c: &Connection, a: &Value) -> Fallible<(Vec<Source>, Vec<String>)> {
             }
             positions.insert(name, pos);
         }
-        blocks.push((id, positions));
+        blocks.push((origin, positions));
     }
     if keys.iter().any(|k| !known.contains(k)) {
         return Err("主字段已失效，请重新选择".into());
     }
     let mut sources: Vec<Source> = vec![];
-    for (id, positions) in blocks {
+    for (origin, positions) in blocks {
         let columns: Vec<_> = union.iter().map(|k| positions.get(k).copied()).collect();
         let mut shared = vec![];
         let mut schema_changed = false;
@@ -122,7 +148,7 @@ fn sources(c: &Connection, a: &Value) -> Fallible<(Vec<Source>, Vec<String>)> {
             }
         }
         sources.push(Source {
-            id,
+            origin,
             width: positions.len(),
             columns,
             keys: keys.iter().map(|k| positions.get(k).copied()).collect(),
@@ -133,10 +159,31 @@ fn sources(c: &Connection, a: &Value) -> Fallible<(Vec<Source>, Vec<String>)> {
     Ok((sources, union))
 }
 
+// Pack ordinary rows into bounded chunks. Avoid up to 500,000 individual
+// heap strings, and refer to unlocked cells in place instead of copying them.
+#[derive(Default)]
+struct TextPool(Vec<String>);
+impl TextPool {
+    fn put(&mut self, text: &str) -> (u32, u32, u32) {
+        if self
+            .0
+            .last()
+            .is_none_or(|s| s.capacity() - s.len() < text.len())
+        {
+            self.0
+                .push(String::with_capacity(text.len().max(256 * 1024)));
+        }
+        let index = self.0.len() - 1;
+        let s = &mut self.0[index];
+        let start = s.len();
+        s.push_str(text);
+        (index as u32, start as u32, s.len() as u32)
+    }
+}
 struct Row {
     version: usize,
     number: u32,
-    raw: Box<str>,
+    location: (u32, u32, u32),
 }
 
 struct Group {
@@ -152,7 +199,12 @@ fn key_parts<'a>(source: &Source, values: &'a [String]) -> Vec<&'a str> {
         .collect()
 }
 
-fn groups(c: &Connection, sources: &[Source], task: u64) -> Fallible<Vec<Group>> {
+fn groups(
+    c: &Connection,
+    sources: &[Source],
+    task: u64,
+    pool: &mut TextPool,
+) -> Fallible<Vec<Group>> {
     // Retain one compact JSON string per row, not a rectangular matrix of
     // all versions. Decode only the keys and then one group at a time.
     let mut groups: Vec<Group> = vec![];
@@ -163,18 +215,15 @@ fn groups(c: &Connection, sources: &[Source], task: u64) -> Fallible<Vec<Group>>
         "SELECT excel_row_num,values_json FROM rows WHERE sheet_id=?1 ORDER BY excel_row_num",
     )?;
     for (version, source) in sources.iter().enumerate() {
-        let mut input = statement.query([source.id])?;
-        while let Some(record) = input.next()? {
+        let mut add = |number: u32, raw: &str, private_index: Option<u32>| -> Fallible<()> {
             check(task)?;
-            let number = record.get::<_, u32>(0)?;
-            let raw = record.get_ref(1)?.as_str()?;
             count += 1;
             size += raw.len();
             if count > MAX_ROWS || size > MAX_BYTES {
                 return Err(TOO_LARGE.into());
             }
             let identity = if source.keys.is_empty() {
-                Some(number.to_string())
+                Some(number.to_string().into_boxed_str())
             } else {
                 let values: Vec<String> = serde_json::from_str(raw)?;
                 let parts = key_parts(source, &values);
@@ -183,7 +232,7 @@ fn groups(c: &Connection, sources: &[Source], task: u64) -> Fallible<Vec<Group>>
                 if parts.contains(&"") {
                     None
                 } else {
-                    Some(serde_json::to_string(&parts)?)
+                    Some(serde_json::to_string(&parts)?.into_boxed_str())
                 }
             };
             let missing = identity.is_none();
@@ -193,12 +242,14 @@ fn groups(c: &Connection, sources: &[Source], task: u64) -> Fallible<Vec<Group>>
             let row = Row {
                 version,
                 number,
-                raw: raw.into(),
+                location: private_index.map_or_else(|| pool.put(raw), |i| (i, 0, 0)),
             };
             if index == groups.len() {
+                let mut rows = Vec::with_capacity(2);
+                rows.push(row);
                 groups.push(Group {
                     ambiguous: missing,
-                    rows: vec![row],
+                    rows,
                 });
             } else {
                 let group = &mut groups[index];
@@ -206,6 +257,20 @@ fn groups(c: &Connection, sources: &[Source], task: u64) -> Fallible<Vec<Group>>
                 // the entire timeline. Never pick an arbitrary representative.
                 group.ambiguous |= group.rows.last().is_some_and(|r| r.version == version);
                 group.rows.push(row);
+            }
+            Ok(())
+        };
+        match &source.origin {
+            Origin::Published(id) => {
+                let mut input = statement.query([id])?;
+                while let Some(record) = input.next()? {
+                    add(record.get(0)?, record.get_ref(1)?.as_str()?, None)?;
+                }
+            }
+            Origin::Unlocked(rows) => {
+                for (i, (number, raw)) in rows.iter().enumerate() {
+                    add(*number, raw, Some(i as u32))?;
+                }
             }
         }
     }
@@ -243,12 +308,17 @@ struct Page<'a> {
 }
 
 impl Page<'_> {
-    fn ingest(&mut self, group: &[Row], ambiguous: bool) -> Fallible<()> {
+    fn ingest(&mut self, group: &[Row], ambiguous: bool, pool: &TextPool) -> Fallible<()> {
         let mut values: Vec<Option<Vec<String>>> = vec![None; self.sources.len()];
         let mut numbers = vec![None; self.sources.len()];
         for row in group {
             numbers[row.version] = Some(row.number);
-            let data: Vec<String> = serde_json::from_str(&row.raw)?;
+            let (index, start, end) = row.location;
+            let raw: &str = match &self.sources[row.version].origin {
+                Origin::Published(_) => &pool.0[index as usize][start as usize..end as usize],
+                Origin::Unlocked(rows) => &rows[index as usize].1,
+            };
+            let data: Vec<String> = serde_json::from_str(raw)?;
             if data.len() != self.sources[row.version].width {
                 return Err("表格列数与索引中的表头不一致，请重新索引后再对比".into());
             }
@@ -349,7 +419,7 @@ pub(super) fn dispatch(c: &Connection, op: &str, a: &Value) -> Fallible<Value> {
     let task = ticket();
     if op == "version_catalog" {
         revision(c, a)?;
-        return catalog(c, task);
+        return catalog(c, task, a);
     }
     // A page needs the entire comparison to compute row matches and totals.
     // Serialize these loads before the first read in this deferred transaction,
@@ -371,16 +441,23 @@ pub(super) fn dispatch(c: &Connection, op: &str, a: &Value) -> Fallible<Value> {
         rows: vec![],
         total: 0,
     };
-    for group in groups(c, &sources, task)? {
+    let mut pool = TextPool::default();
+    for group in groups(c, &sources, task, &mut pool)? {
         check(task)?;
         if group.ambiguous {
             for row in group.rows {
                 check(task)?;
-                page.ingest(&[row], true)?;
+                page.ingest(&[row], true, &pool)?;
             }
         } else {
-            page.ingest(&group.rows, false)?;
+            page.ingest(&group.rows, false, &pool)?;
         }
+    }
+    if sources
+        .iter()
+        .any(|s| matches!(s.origin, Origin::Unlocked(_)))
+    {
+        private::ensure_active(c, a)?;
     }
     let mut reply =
         json!({"revision":revision,"headers":headers,"total":page.total,"stats":page.stats});
@@ -546,6 +623,116 @@ mod tests {
             args["sources"] = bad;
             assert!(command(&db, "versions", args.clone()).is_err());
         }
+        Ok(())
+    }
+    #[test]
+    fn hidden_is_opt_in_and_same_file_cannot_be_two_versions() -> Res<()> {
+        let (dir, db, _) = fixture(&["编号,金额\nA,10\n"])?;
+        let root = dir.path().join("source");
+        let mut wb = rust_xlsxwriter::Workbook::new();
+        for name in ["明细", "备份", "隐藏"] {
+            let ws = wb.add_worksheet();
+            ws.set_name(name).unwrap().set_hidden(name == "隐藏");
+            ws.write_string(1, 1, "编号")
+                .unwrap()
+                .write_string(1, 2, "金额")
+                .unwrap();
+            ws.write_string(2, 1, "A")
+                .unwrap()
+                .write_string(2, 2, "15")
+                .unwrap();
+        }
+        wb.save(root.join("台账.xlsx")).map_err(err)?;
+        sync(&db, None, |_, _, _| {})?;
+        let file_key: String = open(&db)
+            .map_err(err)?
+            .query_row(
+                "SELECT path_key FROM files WHERE file_name='台账.xlsx'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(err)?;
+        save_rules(&db, &file_key, &json!({"includeHidden":true,"blocks":[]}))?;
+        let catalog = command(&db, "version_catalog", json!({}))?;
+        assert_eq!(list(&catalog).len(), 3);
+        assert!(!list(&catalog).iter().any(|s| s["hidden"] == true));
+        let full = command(&db, "version_catalog", json!({"includeHidden":true}))?;
+        let books: Vec<_> = list(&full)
+            .iter()
+            .filter(|s| s["file"] == "台账.xlsx")
+            .collect();
+        assert_eq!(books.len(), 3);
+        assert_eq!(books[0]["range"], "B2:C3");
+        assert!(command(&db, "versions", json!({"sources":[books[0],books[1]]})).is_err());
+        let hidden = books.iter().find(|s| s["hidden"] == true).unwrap();
+        let ordinary = list(&catalog)
+            .iter()
+            .find(|s| s["file"] == "0.csv")
+            .unwrap();
+        let mut args = json!({"sources":[ordinary,hidden],"keys":["编号"]});
+        assert!(command(&db, "versions", args.clone()).is_err());
+        args["includeHidden"] = true.into();
+        assert_eq!(command(&db, "versions", args)?["stats"]["changes"], 1);
+        Ok(())
+    }
+
+    #[test]
+    fn protected_workbook_is_scoped_to_the_dialog_and_never_indexed() -> Res<()> {
+        let (dir, db, ordinary) = fixture(&["编号,金额\nA,10\n"])?;
+        let file = dir.path().join("source").join("加密.xlsx");
+        fs::write(&file, [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]).map_err(err)?;
+        sync(&db, None, |_, _, _| {})?;
+        let mut args = json!({"session":"dialog-one"});
+        let catalog = command(&db, "version_catalog", args.clone())?;
+        let locked = list(&catalog).iter().find(|s| s["locked"] == true).unwrap();
+        args["id"] = locked["fileId"].clone();
+        assert!(unlock_private(&db, &args, |_| Err("已取消".into())).is_err());
+        let read = |path: &str| {
+            assert_eq!(
+                Path::new(path).canonicalize().unwrap(),
+                file.canonicalize().unwrap()
+            );
+            let cells = [
+                (1, 1, "编号"),
+                (1, 2, "金额"),
+                (2, 1, "A"),
+                (2, 2, "更改后"),
+            ];
+            Ok(Vec::from(
+                cells.map(|(r, c, t)| ("明细".to_owned(), r, c, t.to_owned())),
+            ))
+        };
+        let ephemeral = unlock_private(&db, &args, read)?;
+        assert_eq!(ephemeral[0]["memoryOnly"], true);
+        assert_eq!(ephemeral[0]["range"], "A1:B2");
+        assert!(!ephemeral.to_string().contains("更改后"));
+        let compare =
+            json!({"session":"dialog-one","sources":[ordinary[0],ephemeral[0]],"keys":["编号"]});
+        let result = command(&db, "versions", compare.clone())?;
+        assert_eq!(
+            result["rows"][0]["cells"][1]["values"],
+            json!(["10", "更改后"])
+        );
+        assert_eq!(list(&command(&db, "version_catalog", json!({}))?).len(), 1);
+        assert!(search(&db, "更改后", 0, 10)?.items.is_empty());
+        let mut wrong = compare.clone();
+        wrong["session"] = "another-dialog".into();
+        assert!(command(&db, "versions", wrong).is_err());
+        clear_private(Some("another-dialog"));
+        assert!(command(&db, "versions", compare.clone()).is_ok());
+        clear_private(Some("dialog-one"));
+        assert!(command(&db, "versions", compare.clone()).is_err());
+        command(&db, "version_catalog", args.clone())?;
+        assert!(unlock_private(&db, &args, |p| {
+            clear_private(None);
+            read(p)
+        })
+        .is_err());
+        command(&db, "version_catalog", args.clone())?;
+        unlock_private(&db, &args, read)?;
+        fs::write(&file, b"changed").map_err(err)?;
+        assert!(command(&db, "versions", compare).is_err());
+        clear_private(None);
         Ok(())
     }
 }

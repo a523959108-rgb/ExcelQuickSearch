@@ -43,7 +43,8 @@ class ContractTests(unittest.TestCase):
     def check_integrity(self):
         self.assertFalse(self.sql("PRAGMA foreign_key_check").fetchall())
         self.assertEqual(self.one("PRAGMA integrity_check"), "ok")
-        self.sql("INSERT INTO rows_fts(rows_fts) VALUES('integrity-check')")
+        self.sql("INSERT INTO rows_fts(rows_fts,rank) VALUES('integrity-check',1)")
+        self.assertEqual(self.one("SELECT count(*) FROM rows"), self.one("SELECT count(*) FROM rows_fts"))
         self.c.commit()
 
     def stage(self, token):
@@ -83,6 +84,22 @@ class ContractTests(unittest.TestCase):
                         SELECT ?,'分组','k',path_key,file_path,sheet_name,block_key,excel_row_num,
                         first_column_num,key_columns_json,business_key,row_digest,schema_hash,headers_json,
                         values_json,'["云","云岚"]',1,1 FROM active_rows""", kind)
+
+    def test_compact_index_does_not_store_token_text(self):
+        version = self.stage("旧写入方")
+        with self.c:
+            row = self.sql("""INSERT INTO rows(sheet_id,excel_row_num,values_json,row_digest,tokens)
+                              VALUES(1,6,'["002","江河"]','second','')""").lastrowid
+            self.sql("INSERT INTO rows_fts(rowid,tokens) VALUES(?,?)", row, "002 江河 江 河")
+        self.publish(version)
+        self.assertEqual(self.search("旧写入方"), 1)
+        self.assertEqual(self.search("002 AND 江河"), 1)
+        self.assertEqual(self.one("SELECT tokens FROM rows WHERE id=?", row), "")
+        self.assertIsNone(self.one("SELECT tokens FROM rows_fts WHERE rowid=?", row))
+        self.assertEqual(self.one("SELECT count(*) FROM sqlite_schema WHERE name='rows_fts_content'"), 0)
+        self.sql("DELETE FROM workspaces")
+        self.assertEqual(self.one("SELECT count(*) FROM rows_fts WHERE rows_fts MATCH '江河'"), 0)
+        self.check_integrity()
 
     def test_publish_isolation_and_recovery(self):
         a = self.stage("云岚")
@@ -207,4 +224,6 @@ class ContractTests(unittest.TestCase):
 
 if __name__ == "__main__":
     print("SQLite", sqlite3.sqlite_version)
+    if sqlite3.sqlite_version_info < (3, 43, 0):
+        raise SystemExit("Schema verification requires SQLite 3.43+ with FTS5 contentless_delete")
     unittest.main(verbosity=2)

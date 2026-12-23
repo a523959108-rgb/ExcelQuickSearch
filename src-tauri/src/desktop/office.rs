@@ -15,6 +15,12 @@ extern "C" {
         push: Callback,
         ctx: *mut c_void,
     ) -> i32;
+    fn eqs_workbook_prompt(
+        parent: *mut c_void,
+        message: *const u16,
+        password: *mut u16,
+        size: u32,
+    ) -> i32;
     fn eqs_local(path: *const u16) -> bool;
     fn eqs_inactive() -> bool;
 }
@@ -43,9 +49,10 @@ unsafe fn read(p: *const u16) -> String {
     }
     String::from_utf16_lossy(std::slice::from_raw_parts(p, n))
 }
+type Cell = (String, u32, u32, String);
 #[derive(Default)]
 struct Cells {
-    rows: Vec<(String, i32, Vec<String>)>,
+    entries: Vec<Cell>,
     bytes: usize,
 }
 extern "C" fn push(ctx: *mut c_void, sheet: *const u16, r: i32, c: i32, text: *const u16) -> bool {
@@ -57,18 +64,10 @@ extern "C" fn push(ctx: *mut c_void, sheet: *const u16, r: i32, c: i32, text: *c
         if data.bytes > 16_000_000 {
             return false;
         }
-        if !data
-            .rows
-            .last()
-            .is_some_and(|(s, row, _)| *row == r && s == &name)
-        {
-            data.rows.push((name, r, vec![]));
+        if r < 1 || c < 1 || data.entries.len() >= 100_000 {
+            return false;
         }
-        data.rows
-            .last_mut()
-            .unwrap()
-            .2
-            .push(format!("{}  {}", address(c, r), txt));
+        data.entries.push((name, r as u32, c as u32, txt));
     }
     true
 }
@@ -137,7 +136,63 @@ pub fn private(app: &AppHandle, db: &Path, id: i64, password: &str) -> Res<Value
     if status != 0 || inactive() {
         return Err("无法临时读取。请检查密码、Excel / WPS 可用性及文件规模，或手动打开".into());
     }
-    Ok(json!(cells.rows))
+    let mut rows: Vec<(String, u32, Vec<String>)> = Vec::new();
+    for (name, r, c, text) in cells.entries {
+        if !rows
+            .last()
+            .is_some_and(|(s, row, _)| *row == r && s == &name)
+        {
+            rows.push((name, r, vec![]));
+        }
+        rows.last_mut()
+            .unwrap()
+            .2
+            .push(format!("{}  {}", address(c as i32, r as i32), text));
+    }
+    Ok(json!(rows))
+}
+pub(super) fn version_cells(app: &AppHandle, file: &str) -> Res<Vec<Cell>> {
+    let path = Path::new(file);
+    if !path.is_absolute() || !local(path) || file.contains('\0') {
+        return Err("临时对比仅支持本机的 XLSX 工作簿".into());
+    }
+    let window = app.get_webview_window("main").ok_or("请先打开主窗口")?;
+    let hwnd = window.hwnd().map_err(err)?;
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let message = wide(&format!(
+        "请输入此 Excel 文件的打开密码，用户名无需更改。请勿输入 Windows 登录密码。\n{name}"
+    ));
+    let mut buffer = Zeroizing::new([0u16; 256]);
+    match unsafe {
+        eqs_workbook_prompt(
+            hwnd.0 as *mut c_void,
+            message.as_ptr(),
+            buffer.as_mut_ptr(),
+            buffer.len() as u32,
+        )
+    } {
+        0 => {}
+        1 => return Err("已取消解锁".into()),
+        _ => return Err("无法显示工作簿密码输入框".into()),
+    }
+    let n = buffer.iter().position(|v| *v == 0).ok_or("密码无效")?;
+    if n == 0 || inactive() {
+        return Err("请在本机输入本次打开密码".into());
+    }
+    let pass = Zeroizing::new(String::from_utf16(&buffer[..n]).map_err(|_| "密码含无效字符")?);
+    drop(buffer);
+    let suite = app
+        .state::<Library>()
+        .settings
+        .lock()
+        .unwrap()
+        .suite
+        .clone();
+    let (status, cells) = call(1, &suite, file, "", "", 1, &pass, "")?;
+    if status != 0 || inactive() {
+        return Err("无法临时读取，请检查工作簿密码、Excel / WPS 和文件规模。每份文件最多 10 万个可见工作表单元格、16 MB 文本。".into());
+    }
+    Ok(cells.entries)
 }
 pub fn convert(app: &AppHandle) -> Res<Value> {
     let Some(f) = app
