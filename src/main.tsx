@@ -99,7 +99,7 @@ function App() {
       if(popup||!library||!e.ctrlKey)return
       const k=e.key.toLowerCase()
       if(k==="k"||k==="f") {e.preventDefault();field.current?.focus();field.current?.select()}
-      if(k==="c"&&count&&!window.getSelection()?.toString()&&!["INPUT","TEXTAREA"].includes((e.target as HTMLElement).tagName)){
+      if(k==="c"&&count&&!window.getSelection()?.toString()&&!(e.target instanceof HTMLElement&&e.target.matches('input:not([type="checkbox"]),textarea,[contenteditable="true"]'))){
         e.preventDefault();copy()
       }
     }
