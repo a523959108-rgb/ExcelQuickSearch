@@ -1,11 +1,12 @@
 import {useState,useEffect,useRef} from "react"
 import {useVirtualizer} from "@tanstack/react-virtual"
-import {ArrowUpDown,ArrowDown,ArrowUp,ChevronDown,Columns3,FileSpreadsheet,ListFilter,Pin,PanelRightOpen,GripVertical,PanelBottom,Trash2,FolderPlus} from "lucide-react"
-import {address,groups,visible,schema,num,distinct,getValue,type Group,type Page,type Query,type Hit,type Patch,type UI,type Choice,type Area,type Sort,type Rule} from "./data"
+import {ChevronLeft,ChevronRight,KeyRound,ArrowUpDown,ArrowDown,ArrowUp,ChevronDown,Columns3,FileSpreadsheet,ListFilter,Pin,PanelRightOpen,GripVertical,PanelBottom,Trash2,FolderPlus} from "lucide-react"
+import {address,limit,groups,visible,schema,num,distinct,getValue,type Group,type Page,type Query,type Hit,type Patch,type UI,type Choice,type Area,type Sort,type Rule} from "./data"
 import {Modal} from "./Chrome"
 import {Tick,Text} from "./Control"
 
 export interface Board{
+ fold?:{closed:boolean};groupPage?:(group:string,offset:number)=>Promise<Hit[]>
  anchors?:Record<string,Anchor>
  area:Area;pref:UI;patch:Patch;items:Hit[];choice:Choice;pick:(sel:Choice)=>void
  query?:Query;change?:(q:Query)=>void;page?:Page;compact?:boolean;cards?:boolean;hideSource?:boolean
@@ -77,11 +78,75 @@ function highlighter(query:string){
  const re=tokens.length?new RegExp("("+tokens.join("|")+")","gi"):null
  return (s:string)=>re&&s.length<5500?s.split(re).map((p,i)=>i%2?<mark key={i}>{p}</mark>:p):s
 }
+function heading(group:Group,query?:Query){
+ if(query?.groupBy==="union")return "合并总表"
+ if(query?.groupBy==="sheet")return group.title
+ return group.headers.slice(0,3).join(" · ")+(group.headers.length>3?" …":"")
+}
+type WithAnchors=Board&{anchors:Record<string,Anchor>}
+type Pager={offset:number;move:(next:number)=>void;collapse:()=>void}
 export function Results(props:Board){
  const anchors=useRef<Record<string,Anchor>>({})
- return <>{groups(props.items).map(([key,list])=><ResultGroup key={key} {...props} items={list} anchors={props.anchors??anchors.current}/>)}</>
+ const shared={...props,anchors:props.anchors??anchors.current}
+ const lists=groups(props.items)
+ if(props.groupPage&&props.page){
+  const seed=new Map(lists)
+  return <>{props.page.groups.map(group=><PagedGroup key={props.page!.queryId+":"+group.key}
+   {...shared} group={group} items={seed.get(group.key)??[]}/>)}</>
+ }
+ return <>{lists.map(([key,list])=><ResultGroup key={key} {...shared} items={list}/>)}</>
 }
-function ResultGroup(p:Board&{anchors:Record<string,Anchor>}){
+
+// Render every group heading, including sheets beyond the first global page.
+// Only nearby tables request data. Page changes never reset other groups.
+function PagedGroup(p:WithAnchors&{group:Group}){
+ const {group}=p
+ const [offset,move]=useState(0),[closed,fold]=useState(false)
+ const [near,show]=useState(!window.IntersectionObserver)
+ const [loaded,store]=useState<{offset:number;items:Hit[]}>()
+ const [error,fail]=useState(""),[retry,again]=useState(0)
+ const node=useRef<HTMLDivElement>(null)
+ const seeded=!offset&&p.items.length===Math.min(group.count,limit)
+ const rows=seeded?p.items:loaded?.offset===offset?loaded.items:undefined
+ const request=useRef(p.groupPage)
+ request.current=p.groupPage
+ useEffect(()=>{
+  if(!window.IntersectionObserver)return
+  const observer=new IntersectionObserver(entries=>show(entries.at(-1)!.isIntersecting),{root:node.current?.closest(".results"),rootMargin:"300px 0px"})
+  observer.observe(node.current!)
+  return ()=>observer.disconnect()
+ },[])
+ const previous=useRef(p.fold)
+ useEffect(()=>{
+  if(previous.current!==p.fold){fold(!!p.fold?.closed);previous.current=p.fold}
+ },[p.fold])
+ useEffect(()=>{
+  if(!near||closed||rows)return
+  let live=true
+  fail("")
+  void request.current!(group.key,offset).then(items=>{
+   if(!items.length)throw Error("来源已变化，请刷新查询")
+   if(live)store({offset,items})
+  }).catch(e=>{if(live)fail(String(e))})
+  return ()=>{live=false}
+ },[near,closed,offset,retry,group.key,!!rows])
+ const title=heading(group,p.query)
+ const height=Math.min(group.count-offset,limit)*36+36
+ return <div className="paged" ref={node}>
+  {rows&&!closed?<ResultGroup key={offset} {...p} items={rows} pager={{offset,move,collapse:()=>fold(true)}}/>:
+   <article className="group">
+    <header className="line">
+     <button className="icon" title={closed?"展开":"折叠"} onClick={()=>fold(!closed)}><ChevronDown className={closed?"closed":""}/></button>
+     <FileSpreadsheet className="accent"/><strong className="clip" title={title}>{title}</strong><small>{num(group.count)} 行</small>
+    </header>
+    {!closed&&<div className="sheet placeholder line" style={{height}}>
+     {error?<><span className="error clip" title={error}>{error}</span><button onClick={()=>again(n=>n+1)}>重试</button></>:<small>正在载入本组数据…</small>}
+    </div>}
+   </article>}
+ </div>
+}
+const status:Record<string,string>={main:"主表",same:"一致",keyOnly:"同键",different:"有差异",empty:"缺主字段",unpaired:"未配对"}
+function ResultGroup(p:WithAnchors&{pager?:Pager}){
  const {items,pref,patch,choice,pick,query,compact,anchors}=p
  const first=items[0],g=first.group||schema(first),key=schema(first)
  const config=pref.columns[key]??{},group=p.page?.groups.find(x=>x.key===g)
@@ -194,14 +259,21 @@ function ResultGroup(p:Board&{anchors:Record<string,Anchor>}){
   const from=p.items.find(item=>item.id===Number(e.dataTransfer.getData("text/eqs-row")))
   if(from&&from!==h)p.drop?.(from,h)
  }
- const groupTitle=query?.groupBy==="sheet"?source(first).split(" · ").slice(0,-1).join(" · "):group?.title||first.headers.slice(0,3).join(" · ")
+ const groupTitle=group?heading(group,query):first.headers.slice(0,3).join(" · ")
+ const compare=!!(query?.primarySource&&query?.primaryFields?.length)
+ const pager=p.pager
  const sourceCol=!p.hideSource&&!compact
  const batch=!!query?.entries
  return <article className="group">
   <header className="line">
-   <button className="icon" title={collapse?"展开":"折叠"} onClick={()=>fold(!collapse)}><ChevronDown className={collapse?"closed":""}/></button>
+   <button className="icon" title={collapse?"展开":"折叠"} onClick={()=>pager?pager.collapse():fold(!collapse)}><ChevronDown className={collapse?"closed":""}/></button>
    <FileSpreadsheet className="accent"/><strong className="clip" title={groupTitle}>{groupTitle}</strong>
    <small>{num(count)} 行</small><div className="grow"/>
+   {pager&&count>limit&&<div className="line pager">
+    <button className="icon" title="本组上一页" disabled={!pager.offset} onClick={()=>pager.move(Math.max(0,pager.offset-limit))}><ChevronLeft/></button>
+    <small>{pager.offset/limit+1} / {Math.ceil(count/limit)}</small>
+    <button className="icon" title="本组下一页" disabled={pager.offset+limit>=count} onClick={()=>pager.move(pager.offset+limit)}><ChevronRight/></button>
+   </div>}
    <button className="bare" title="反选本组全部页面" onClick={()=>exec(()=>whole(true))}>反选</button>
    <button className="bare" onClick={()=>show("columns")} title="显示列设置"><Columns3/>{columns.length}/{first.headers.length} 列</button>
   </header>
@@ -214,6 +286,7 @@ function ResultGroup(p:Board&{anchors:Record<string,Anchor>}){
    <table>
     <thead><tr>
      <th className="lead"><input type="checkbox" aria-label="全选本组所有页面" checked={all} ref={node=>{if(node)node.indeterminate=some&&!all}} onChange={()=>exec(()=>whole())}/>原表位置</th>
+     {compare&&<th>对照</th>}
      {sourceCol&&<th>来源文件 / 工作表 · 表块</th>}{batch&&<th>命中关键词</th>}{p.remove&&<th>备注</th>}
      {compact?<><th>来源文件</th><th>工作表 · 表块</th><th>命中摘要</th></>:columns.map(name=>{
       const sorted=query?.sort?.column===name,active=query?.filters?.some(r=>r.column===name&&r.group===g)
@@ -221,6 +294,7 @@ function ResultGroup(p:Board&{anchors:Record<string,Anchor>}){
       return <th key={name} style={{minWidth:w,maxWidth:w}} draggable onDragStart={e=>e.dataTransfer.setData("text/eqs-col",name)} onDragOver={e=>e.preventDefault()} onDrop={e=>reorder(e,name)}>
        <div className="line">
         <button className="handle icon" title={"选择整列 "+name} onClick={()=>exec(()=>whole(false,name))}><GripVertical/></button>
+        {query?.primaryFields?.includes(name)&&<KeyRound className="accent" aria-label="主字段"/>}
         <span className="clip grow" title={name}>{name}</span>
         {query&&<><button className={"icon"+(sorted?" accent":"")} title={"排序 "+name} onClick={()=>p.change?.({...query,sort:{column:name,type:query.sort?.type??"auto",desc:sorted?!query.sort?.desc:false}})}>
          {sorted?(query.sort?.desc?<ArrowDown/>:<ArrowUp/>):<ArrowUpDown/>}</button>
@@ -238,16 +312,20 @@ function ResultGroup(p:Board&{anchors:Record<string,Anchor>}){
       return <tr key={hit.id} data-index={v.index} onDoubleClick={()=>p.open(hit)} onDragOver={e=>e.preventDefault()} onDrop={e=>drop(e,hit)}
        className={selected.has(hit.id)&&!cells?"picked":""}>
        <td className="lead" onDoubleClick={e=>e.stopPropagation()}>{controls(hit)}</td>
+       {compare&&<td className="compare-cell" onClick={()=>p.detail(hit)}>
+        <span className={hit.meta?.primaryMatch} title={hit.meta?.differentColumns?.join("、")||"查看记录详情"}>{status[hit.meta?.primaryMatch]??"—"}</span>
+       </td>}
        {sourceCol&&<td className="origin" title={hit.path+" · "+source(hit)}>{hit.file} / {hit.sheet} · {hit.block}</td>}
        {batch&&<td title={hit.matchedKeywords.join("、")}>{hit.matchedKeywords.join("、")}</td>}
        {p.remove&&<td onClick={()=>p.detail(hit)} title="编辑备注">{hit.note||"添加备注"}</td>}
        {compact?<><td onClick={()=>p.detail(hit)}>{hit.file}</td><td onClick={()=>p.detail(hit)}>{hit.sheet} · {hit.block}</td><td onClick={()=>p.detail(hit)} className="digest">{(hit.matchedColumns.length?hit.matchedColumns:columns).map(c=><span key={c}>{c}　{highlight(getValue(hit,c))}　</span>)}</td></>:
        columns.map(name=>{
+        const different=compare&&hit.meta?.differentColumns?.includes(name)
         const val=getValue(hit,name),marked=cells?.includes(name)||(drawRows.includes(hit.id)&&drawCols.includes(name))
         const i=hit.headers.indexOf(name),hidden=hit.meta?.hiddenCols?.includes(i),inherited=hit.meta?.inherited?.includes(i),masked=p.area==="collection"&&hit.projection?.length&&!hit.projection.includes(name)
         const tag=hidden?"原表隐藏列　":inherited?"合并单元格继承值　":masked?"未收集此列　":""
         const w=width[name]??config.width?.[name]
-        return <td key={name} className={"cell"+(marked?" marked":"")+(tag?" annotated":"")+(hit.matchedColumns?.includes(name)?" matched":"")} title={tag+val} style={{minWidth:w,maxWidth:w}}
+        return <td key={name} className={"cell"+(different?" conflict":"")+(marked?" marked":"")+(tag?" annotated":"")+(hit.matchedColumns?.includes(name)?" matched":"")} title={(different?"主表值　"+(hit.meta.primaryValues?.[name]||"（空）")+"\n当前值　":"")+tag+val} style={{minWidth:w,maxWidth:w}}
          onMouseDown={e=>{
           if(e.button!==0)return
           e.preventDefault();(document.activeElement as HTMLElement)?.blur()

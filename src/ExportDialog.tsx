@@ -138,6 +138,8 @@ export function ExportDialog({sources,source,close,onSaved}:Props) {
  }
  const cancel=()=>{void api('export_cancel').catch(e=>setError(String(e)))}
  const csv=s.format==='csv'
+ const grouping=(src?.args as {groupBy?:string}|undefined)?.groupBy
+ const splitLabel=grouping==='union'?'按当前合并列导出':(grouping==='sheet'?'按来源':'按表头')+(csv?'分文件':'分工作表')
  const existing=templates.some(t=>t.name===name.trim())
  return <Modal title="下载为新表格" close={()=>{if(busy)cancel();close()}}>
  <div className="eqs-export">
@@ -149,7 +151,7 @@ export function ExportDialog({sources,source,close,onSaved}:Props) {
       <option value="xlsx">Excel 工作簿 (.xlsx)</option><option value="csv">CSV (.csv)</option>
     </select></label>
     <select aria-label="多表合并方式" value={s.merged?'merge':'split'} onChange={e=>patch({merged:e.target.value==='merge'})}>
-      <option value="split">{csv?'按表头分文件':'按表头分工作表'}</option><option value="merge">按列名合并总表</option>
+      <option value="split">{splitLabel}</option><option value="merge">按列名合并总表</option>
     </select>
     <span className="grow"/>{p&&<b className="accent">共 {num(p.total)} 行</b>}
    </div>

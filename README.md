@@ -2,11 +2,17 @@
 
 Windows 本地表格检索、批量对账、图钉对照和带列头导出。数据保存在本机，日常搜索和导出无需安装办公软件。以 Windows 11 x64 为主，支持调用 Excel 和 WPS 表格。
 
-## 试用 0.2.0
+## 试用 0.3.0
 
-- [便携包（含模拟样表）](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.2.0/ExcelQuickSearch-0.2.0-x64-portable.zip) · [安装包](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.2.0/ExcelQuickSearch-0.2.0-x64-setup.exe) · [发布记录和校验值](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.2.0)
+- [便携包（含模拟样表）](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.3.0/ExcelQuickSearch-0.3.0-x64-portable.zip) · [安装包](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.3.0/ExcelQuickSearch-0.3.0-x64-setup.exe) · [发布记录和校验值](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.3.0)
 - 解压到本机可写目录，运行 `ExcelQuickSearch.exe`，新建索引库，添加 `samples/01_索引源`。搜索「云岚」应有 5 行。试着钉住合同 HT-001，然后换词查询。
 - 当前程序未签名。便携版需 WebView2，安装版可在线补装。升级前备份旧库。请先用合成样本验证本机 Excel、WPS 的复制、跳转与文件重开。详见 [Windows 使用说明](docs/Windows-guide.txt)。
+
+### 用客户编码对照两张表
+
+在便携包中添加 `samples/05_主字段对照`。左侧展开文件，只勾选「客户名录」和「合同明细」，搜索 `C001`。点击「主字段对照」，选「客户编码」和主表「客户名录」，应用后先看到一行名录，下面是三份合同。HT-003 的名称与名录不同，点击「有差异」可看两个原值。按名称搜索可能只命中一边，核对名称时建议搜编码。
+
+可随时切换「按来源独立展示」「相同表头合并」「全部合并展示」，程序记住上次选择。各组独立翻页。合并展示会按同名列对齐，保留原表行。整行去重默认关闭，主动打开后仅折叠全部字段和值相同的记录。主字段对照和去重需要处理完整命中集，命中量大时建议先限定工作表或关键词。
 
 ### 工作流程
 

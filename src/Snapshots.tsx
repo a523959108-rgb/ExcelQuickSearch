@@ -44,10 +44,13 @@ export function Detail({hit,area,close,open,pin,collect,edit,keys,problem,notify
    <button disabled={!group.trim()} onClick={save}>保存备注和分组</button>
   </div>}
   {error&&<p className="error">{error}</p>}
+  {metadata.primaryLocation&&<p>对照主表　{metadata.primaryLocation}</p>}
+  {!!metadata.differentColumns?.length&&<p className="warn">与主表不同的字段　{metadata.differentColumns.join("、")}</p>}
   <dl className="details">{hit.headers.map((key,i)=><div key={i} className="line">
    <div className="grow">
-    <dt>{key}　{metadata.hiddenCols?.includes(i)&&"隐藏列"} {metadata.inherited?.includes(i)&&"合并继承"}</dt>
+    <dt className={metadata.differentColumns?.includes(key)?"warn":""}>{key}　{metadata.hiddenCols?.includes(i)&&"隐藏列"} {metadata.inherited?.includes(i)&&"合并继承"}</dt>
     <dd>{hit.values[i]||"—"}</dd>
+    {metadata.differentColumns?.includes(key)&&<dd className="warn">主表值　{metadata.primaryValues?.[key]||"（空）"}</dd>}
     {metadata.raw?.[i]!=null&&metadata.raw[i]!==hit.values[i]&&<p>原始值　{String(metadata.raw[i])}</p>}
     {metadata.formulas?.[i]&&<p>公式　{metadata.formulas[i]}</p>}
    </div>

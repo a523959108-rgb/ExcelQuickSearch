@@ -60,6 +60,8 @@ export type Group = {
 export type Enhancement = 'pinyin' | 'initials' | 'abbr' | 'subsequence' | 'typo'
 export type MatchReason = {columnId: Id, kind: Enhancement | 'direct' | 'formula', term: string, description: string}
 export type Row = {
+  primaryMatch?: 'main' | 'same' | 'different' | 'unpaired' | 'empty' | 'keyOnly',
+  differentColumns?: string[], primaryValues?: Record<string,string>, primaryLocation?: string,
   id: Id, source: Origin, sourceRef?: Source, values: string[], matchedColumns: Id[],
   matchedKeywords: string[], reasons?: MatchReason[], hiddenColumns?: Id[], warnings?: string[],
   note?: string, snapshotGroup?: string, updatedAt?: IsoTime, capturedAt?: IsoTime,
@@ -68,12 +70,14 @@ export type Row = {
 }
 export type PageReq = { cursor?: string, limit?: number }
 export type Page<T> = { items: T[], nextCursor?: string, total: number | null }
+export type SheetRef = { fileId: Id, sheet: string }
 export type Scope = {
+  sheetScope?: SheetRef[], primaryFields?: string[], primarySource?: SheetRef, dedup?: 'row',
   workspaceIds?: Id[], fileIds?: Id[], fileFilter?: string, sheetFilter?: string,
   blocks?: Source[], readSessionIds?: Id[],
   includeMissing?: boolean, includeStale?: boolean, visibleSourceOnly?: boolean
 }
-export type GroupBy = 'schema' | 'sheet'
+export type GroupBy = 'schema' | 'sheet' | 'union'
 export type MatchMode = 'contains' | 'exact'
 export type SearchReq = Scope & {
   query: string, groupBy: GroupBy, matchMode?: MatchMode, aliasSet?: string,
@@ -88,6 +92,7 @@ export type BatchReq = Scope & {
   | { mode: 'reconcile', matchMode: 'exact' }
 )
 export type Result = QueryRef & {
+  sheetCounts?: (SheetRef & {count: number})[], duplicates?: number,
   totalMatchedRows: number | null, groups: Page<Group>, firstPage?: { groupKey: string, rows: Page<Row> },
   tookMs: number, warnings: string[], memoryOnly: boolean, suggestions?: {ref: QueryRef, count: number | null}
 }

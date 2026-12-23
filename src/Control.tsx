@@ -23,7 +23,7 @@ export function ScopeInput({catalog,stats,scope,apply}:Catalog&{scope:Scope;appl
   <select aria-label="工作区" value={scope.workspaceId||""} onChange={e=>apply({workspaceId:+e.target.value||undefined})}>
    <option value="">全部工作区</option>{stats.roots.map(r=><option key={r.id} value={r.id}>{r.path}</option>)}
   </select>
-  <select aria-label="来源文件" value={scope.fileId||""} onChange={e=>apply({...scope,fileId:+e.target.value||undefined,sheet:undefined,block:undefined})}>
+  <select aria-label="来源文件" value={scope.fileId||""} onChange={e=>apply({...scope,fileId:+e.target.value||undefined,sheet:undefined,block:undefined,sheetScope:undefined})}>
    <option value="">全部文件</option>{[...new Map(files.map(x=>[x.fileId,x.path]))].map(([id,path])=><option value={id} key={id}>{path}</option>)}
   </select>
   <Pick label="全部工作表" values={distinct(sources.map(s=>s.sheet))} value={scope.sheet} set={s=>apply({...scope,sheet:s||undefined,block:undefined})}/>
@@ -36,6 +36,7 @@ const extLabels=[["subsequence","不连续匹配"],["pinyin","全拼"],["initial
 export function SearchOptions({catalog,stats,pref,patch,close,scope,apply}:Catalog&PrefProps&{scope:Scope;apply:(s:Scope)=>void}){
  const [source,set]=useState(scope), [ext,change]=useState(pref.enhancements)
  return <Modal title="搜索范围与匹配方式" close={close}>
+  {!!source.sheetScope?.length&&<p>左侧已选 {source.sheetScope.length} 张工作表。选择单个文件可替换此范围。<button className="bare" onClick={()=>set({...source,sheetScope:undefined})}>清除多选</button></p>}
   <ScopeInput {...{catalog,stats,scope:source,apply:set}}/>
   <div className="wrap pad">
    {([["onlineOnly","仅在线数据"],["history","包含历史数据"],["visibleOnly","仅原表可见区域"],["searchFormulas","检索公式文字"]] as const).map(([key,label])=>

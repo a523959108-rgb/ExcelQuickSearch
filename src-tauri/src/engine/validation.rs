@@ -595,3 +595,211 @@ fn large_workbook_while_searching() -> Res<()> {
     assert_eq!(hits.items[0].row, 500_001);
     Ok(())
 }
+
+// Two header layouts, six sheets with 100 matching rows each. The first two
+// intentionally duplicate every row. Another workbook reuses a sheet name.
+fn stores() -> Res<(tempfile::TempDir, PathBuf, i64)> {
+    let dir = tempfile::tempdir().map_err(err)?;
+    let root = dir.path().join("来源");
+    fs::create_dir(&root).map_err(err)?;
+    let mut book = rust_xlsxwriter::Workbook::new();
+    for (i, city) in ["北京", "北京", "大连", "昆明", "重庆", "杭州"]
+        .into_iter()
+        .enumerate()
+    {
+        let ws = book.add_worksheet();
+        ws.set_name(format!("门店{}", i + 1)).map_err(err)?;
+        if i < 3 {
+            ws.write_row(0, 0, ["国家", "城市", "编号"]).map_err(err)?;
+        } else {
+            ws.write_row(0, 0, ["编号", "国家", "负责人", "城市"])
+                .map_err(err)?;
+        }
+        for row in 1..=100 {
+            let id = format!("{row:05}");
+            if i < 3 {
+                ws.write_row(row, 0, ["中国", city, &id]).map_err(err)?;
+            } else {
+                ws.write_row(row, 0, [&id[..], "中国", "小乔", city])
+                    .map_err(err)?;
+            }
+        }
+    }
+    book.save(root.join("门店.xlsx")).map_err(err)?;
+    let mut other = rust_xlsxwriter::Workbook::new();
+    other
+        .add_worksheet()
+        .set_name("门店1")
+        .map_err(err)?
+        .write_row(0, 0, ["国家", "城市", "编号"])
+        .map_err(err)?
+        .write_row(1, 0, ["中国", "广州", "00001"])
+        .map_err(err)?;
+    other.save(root.join("其他.xlsx")).map_err(err)?;
+    let db = dir.path().join("业务.db");
+    init(&db)?;
+    assert_eq!(sync(&db, Some(&root), noop)?.rows, 601);
+    let catalog = command(&db, "catalog", json!({}))?;
+    let main: Vec<_> = list(&catalog)
+        .iter()
+        .filter(|s| s["file"] == "门店.xlsx")
+        .collect();
+    assert_eq!(main.len(), 6);
+    assert!(main.iter().all(|s| s["rows"] == 100));
+    let file_id = main[0]["fileId"].as_i64().unwrap();
+    Ok((dir, db, file_id))
+}
+
+fn round_trip(db: &Path, path: &Path, args: &Value, expected: usize) -> Res<Vec<parser::Block>> {
+    let preview = crate::output::command(db, "export_preview", json!({"args":args}))?;
+    assert_eq!(preview["total"], expected);
+    let count = crate::output::export_book(
+        db,
+        path,
+        json!({
+            "args":args,"stamp":preview["stamp"],"format":"xlsx",
+            "settings":{"format":"xlsx","extras":["工作表"]}
+        }),
+    )?;
+    assert_eq!(count, expected);
+    parser::parse(path)
+}
+
+#[test]
+fn sheet_counts_scope_and_split_export_span_all_pages() -> Res<()> {
+    let (dir, db, file_id) = stores()?;
+    let mut args = json!({"query":"中国","fileId":file_id,"limit":200,"groupBy":"sheet"});
+    let page = command(&db, "search", args.clone())?;
+    assert_eq!(page["total"], 600);
+    assert_eq!(list(&page["items"]).len(), 200);
+    assert_eq!(list(&page["groups"]).len(), 6);
+    let counts = list(&page["sheetCounts"]);
+    assert_eq!(counts.len(), 6);
+    assert!(counts
+        .iter()
+        .all(|s| s["count"] == 100 && s["fileId"] == file_id));
+    let sixth = list(&page["groups"])
+        .iter()
+        .find(|g| text(&g["title"]).contains("门店6"))
+        .unwrap();
+    let mut last = args.clone();
+    last["group"] = sixth["key"].clone();
+    last["offset"] = 90.into();
+    let tail = command(&db, "search", last)?;
+    assert_eq!(tail["total"], 100);
+    assert_eq!(list(&tail["items"]).len(), 10);
+    assert_eq!(tail["items"][9]["sheet"], "门店6");
+    assert_eq!(tail["items"][9]["row"], 101);
+    let sheets = round_trip(&db, &dir.path().join("分工作表.xlsx"), &args, 600)?;
+    assert_eq!(sheets.len(), 6);
+    assert!(sheets
+        .iter()
+        .all(|s| s.rows.len() == 100 && s.rows.iter().all(|(_, r)| r.last() == Some(&s.sheet))));
+    args["groupBy"] = "schema".into();
+    let grouped = command(&db, "search", args)?;
+    assert_eq!(list(&grouped["groups"]).len(), 2);
+    assert_eq!(grouped["total"], 600);
+    let scope = json!([{"fileId":file_id,"sheet":"门店1"},{"fileId":file_id,"sheet":"门店6"}]);
+    let batch = command(
+        &db,
+        "batch",
+        json!({"entries":["中国","未找到"],"matchMode":"exact","sheetScope":scope}),
+    )?;
+    assert_eq!(batch["total"], 200);
+    assert_eq!(batch["unmatchedKeywords"], json!(["未找到"]));
+    assert!(list(&batch["items"]).iter().all(|h| h["fileId"] == file_id));
+    Ok(())
+}
+
+#[test]
+fn union_primary_comparison_dedup_export_and_pin_preserve_source() -> Res<()> {
+    let (dir, db, file_id) = stores()?;
+    let mut args = json!({"query":"中国","groupBy":"union","limit":1,
+        "sheetScope":[{"fileId":file_id,"sheet":"门店1"},{"fileId":file_id,"sheet":"门店2"},{"fileId":file_id,"sheet":"门店6"}],
+        "primaryFields":["编号"],"primarySource":{"fileId":file_id,"sheet":"门店6"}});
+    let page = command(&db, "search", args.clone())?;
+    assert_eq!(page["total"], 300);
+    assert_eq!(page["duplicates"], 0);
+    assert_eq!(list(&page["groups"]).len(), 1);
+    assert_eq!(page["groups"][0]["key"], "union");
+    assert_eq!(page["items"][0]["sheet"], "门店6");
+    assert_eq!(page["items"][0]["headers"][0], "编号");
+    args["selection"] = json!({"columns":{"union":["城市","编号","负责人"]}});
+    let rows = selected(&db, args.clone())?;
+    assert_eq!(rows.len(), 300);
+    for chunk in rows.chunks_exact(3) {
+        assert_eq!(chunk[0].sheet, "门店6");
+        assert_eq!(chunk[0].values[0], "杭州");
+        assert_eq!(chunk[0].values[2], "小乔");
+        for other in &chunk[1..] {
+            assert_eq!(other.values, ["北京", &chunk[0].values[1], ""]);
+            assert_eq!(other.meta["primaryMatch"], "different");
+            assert!(list(&other.meta["differentColumns"]).contains(&json!("城市")));
+        }
+    }
+    args["dedup"] = "row".into();
+    let unique = command(&db, "search", args.clone())?;
+    assert_eq!(unique["total"], 200);
+    assert_eq!(unique["duplicates"], 100);
+    assert_eq!(command(&db, "summarize", args.clone())?["rows"], 200);
+    let sheets = round_trip(&db, &dir.path().join("主字段对照.xlsx"), &args, 200)?;
+    assert_eq!(sheets.len(), 1);
+    assert_eq!(sheets[0].headers, ["城市", "编号", "负责人", "工作表"]);
+    let saved = &sheets[0].rows;
+    assert_eq!(saved.len(), 200);
+    assert_eq!(saved[0].1, ["杭州", "00001", "小乔", "门店6"]);
+    assert_eq!(&saved[199].1[..3], ["北京", "00100", ""]);
+    let ids = command(&db, "ids", args.clone())?;
+    assert_eq!(list(&ids).len(), 200);
+    args["selection"]["ids"] = json!([ids[199]]);
+    let last = selected(&db, args.clone())?;
+    assert_eq!(last.len(), 1);
+    assert_eq!(last[0].values, ["北京", "00100", ""]);
+    assert_eq!(last[0].meta["primaryMatch"], "different");
+    assert_eq!(last[0].meta["differentColumns"], json!(["城市"]));
+    args["kind"] = "pin".into();
+    assert_eq!(command(&db, "add", args)?["added"], 1);
+    let pin = &pins(&db)?[0];
+    assert_eq!(pin.sheet, last[0].sheet);
+    assert_eq!(pin.headers, ["国家", "城市", "编号"]);
+    assert_eq!(pin.values, ["中国", "北京", "00100"]);
+    assert_eq!(pin.row, 101);
+    assert!(!pin.stale);
+    Ok(())
+}
+
+#[test]
+fn sheet_dedup_respects_primary_source_and_preserves_incomplete_keys() -> Res<()> {
+    let (_dir, db, file_id) = stores()?;
+    let mut args = json!({"query":"中国","groupBy":"sheet","fileId":file_id,
+        "primaryFields":["国家","编号"],"primarySource":{"fileId":file_id,"sheet":"门店2"}});
+    let page = command(&db, "search", args.clone())?;
+    assert_eq!(page["total"], 600);
+    let first = list(&page["items"])
+        .iter()
+        .find(|h| h["sheet"] == "门店1")
+        .unwrap();
+    assert_eq!(first["meta"]["primaryMatch"], "same");
+    // Filtering by group or row after the fact must not revive a hidden duplicate.
+    args["dedup"] = "row".into();
+    let mut group_page = args.clone();
+    group_page["group"] = first["group"].clone();
+    assert_eq!(command(&db, "search", group_page)?["total"], 0);
+    let mut selection = args.clone();
+    selection["selection"] = json!({"ids":[first["id"]]});
+    assert!(selected(&db, selection)?.is_empty());
+    let unique = command(&db, "search", args.clone())?;
+    assert_eq!(unique["total"], 500);
+    assert_eq!(unique["duplicates"], 100);
+    assert_eq!(unique["items"][0]["sheet"], "门店2");
+    args["dedup"] = "off".into();
+    // Only the last three sheets have 负责人. The other 300 rows have no
+    // complete key and must all survive, including otherwise identical rows.
+    args["primaryFields"] = json!(["负责人", "编号"]);
+    args["offset"] = 300.into();
+    let incomplete = command(&db, "search", args)?;
+    assert_eq!(incomplete["total"], 600);
+    assert_eq!(incomplete["duplicates"], 0);
+    assert_eq!(incomplete["items"][0]["meta"]["primaryMatch"], "empty");
+    Ok(())
+}

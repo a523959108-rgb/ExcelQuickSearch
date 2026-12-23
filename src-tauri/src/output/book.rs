@@ -157,6 +157,7 @@ impl Data {
         };
         let i = *index.entry(id.clone()).or_insert_with(|| {
             let name = match id.as_str() {
+                "union" => "查询总表".to_string(),
                 "reconcile-main" => "回填主表".to_string(),
                 "reconcile-detail" => "回填明细".to_string(),
                 _ if !r.sheet.is_empty() => r.sheet.clone(),

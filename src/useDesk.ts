@@ -45,14 +45,15 @@ export function useDesk(problem:(s:string)=>void,notify:(s:string)=>void){
   activate(t.id);type(t.view.query.query);composing(false);display(undefined)
   if(t.dirty)setTabs(ts=>ts.map(v=>v.id===t.id?{...v,dirty:false}:v))
  }
- function create(v=standard){
+ function newView():View{return {...standard,query:{query:"",groupBy:pref.groupBy??query.groupBy}}}
+ function create(v=newView()){
   const t=tab(v);setTabs(ts=>[...ts,t]);navigate(t)
  }
  function restore(){if(closed){create(closed.view);keep(undefined)}}
  function remove(t:Tab){
   keep(t)
   const next=tabs.filter(x=>x!==t)
-  if(!next.length)next.push(tab())
+  if(!next.length)next.push(tab(newView()))
   setTabs(next);if(current===t)navigate(next[Math.max(0,tabs.indexOf(t)-1)])
  }
  function revise(){
@@ -87,9 +88,13 @@ export function useDesk(problem:(s:string)=>void,notify:(s:string)=>void){
  },[input,ime,current.id,waiting])
  useEffect(()=>{
   if(!loaded)return
-  const views=tabs.map(t=>t.view).filter(v=>!v.query.entries)
-  if(JSON.stringify(views)!==JSON.stringify(pref.views))patch({views})
- },[tabs,loaded])
+  const saved=tabs.filter(t=>!t.view.query.entries)
+  const views=saved.map(t=>t.view)
+  // Don't persist batch inputs. Restore their display mode in a fresh view.
+  const activeView=saved.indexOf(current)
+  if(JSON.stringify(views)!==JSON.stringify(pref.views)||activeView!==pref.activeView||query.groupBy!==pref.groupBy)
+   patch({views,activeView,groupBy:query.groupBy})
+ },[tabs,active,loaded])
  async function refreshShots(){
   const id=++seqSnap.current
   const [pin,collection]=await Promise.all((["pin","collection"] as const).map(kind=>engine<Hit[]>("snapshots",{kind})))
@@ -118,7 +123,9 @@ export function useDesk(problem:(s:string)=>void,notify:(s:string)=>void){
    if(!live)return
    const p={...defaults,...saved};setPref(p)
    const list=p.views.filter(v=>v?.query&&!v.query.entries).map(v=>tab(v))
-   if(list.length){setTabs(list);navigate(list[0])}
+   if(p.activeView===-1)list.push(tab({...standard,query:{query:"",groupBy:p.groupBy??"schema"}}))
+   if(list.length){setTabs(list);navigate(list.at(p.activeView??0)??list[0])}
+   else if(p.groupBy)update({view:{...standard,query:{query:"",groupBy:p.groupBy}}})
    refreshData();action(refreshShots);ready(true)
   }).catch(e=>stop(String(e)))
   return ()=>{live=false}

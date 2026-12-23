@@ -229,6 +229,9 @@ button.active,button.active:hover:enabled{background:var(--soft);color:var(--gre
 .group header>small{background:var(--quiet)}
 .group header .bare{font-size:12px}
 .sheet{max-height:min(49vh,490px);min-height:40px;overscroll-behavior-x:contain}
+.results>.group:only-child{display:flex;flex-direction:column;max-height:100%}
+.results>.group:only-child>header{flex:none}
+.results>.group:only-child .sheet{max-height:none}
 .sheet table{user-select:none}
 .sheet td,.sheet th{border-color:var(--line);padding:0 10px;height:36px;max-width:300px}
 .sheet td{background:var(--base)}
@@ -363,3 +366,32 @@ td.diff{background:#fff0cf;color:#6a4200}
 .stage .snap:is(.dock-top,.dock-full,.collected) .snaphead{min-height:34px}
 .toast:not(.failure){pointer-events:none}
 .toast button{pointer-events:auto}
+
+/* Worksheet navigation and comparison */
+.desk>.workarea{flex:1 1 0;min-height:0;display:flex;overflow:hidden}
+.workarea>.stage{flex:1;min-width:0}
+.shortcuts .quickList{flex-wrap:wrap;gap:2px;height:28px;overflow:hidden}
+.shortcuts .quickList small{margin:5px 6px 5px 0}
+.shortcuts select{height:28px;font-size:12px;padding-inline:7px}
+.shortcuts label{font-size:12px;margin:0 5px;gap:5px}
+.paged+.paged{margin-top:10px}
+.group header .pager{flex:none;gap:2px}
+.group header .pager button{width:24px;height:24px}
+.group header .pager small{font-size:12px}
+.sheet.placeholder{justify-content:center;padding-inline:14px;background:var(--wash)}
+.resultbar .main-source{min-width:60px;max-width:190px;flex-shrink:1}
+.resultbar{overflow-x:auto;scrollbar-width:thin}
+.compare-settings .field-options{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));overflow:auto;max-height:23vh;gap:1px;border:1px solid var(--line);border-radius:6px;padding:4px}
+.field-options label{padding:6px;border-radius:4px}
+.field-options label:hover{background:var(--hover)}
+.field-options label:has(:checked){background:var(--soft);color:var(--green)}
+.compare-settings .wrap button{height:28px;max-width:100%;overflow:hidden}
+.compare-settings .wrap svg{height:14px}
+.compare-settings select{max-width:100%;width:100%;text-overflow:ellipsis}
+.sheet .compare-cell{cursor:pointer;font-size:12px;color:var(--muted)}
+.compare-cell .main,.compare-cell .same{color:var(--green);font-weight:600}
+.compare-cell .main{padding:2px 7px;background:var(--soft);border-radius:4px}
+.compare-cell .different,.resultbar .main-source.warn{color:#995508}
+.sheet tbody tr td.conflict:not(.marked){background:#fff1c6;color:#744407;box-shadow:inset 3px 0 #e8aa34}
+:root[data-theme=dark] .sheet tbody tr td.conflict:not(.marked){background:#543d1a;color:#ffdf94}
+:root[data-theme=dark] :is(.compare-cell .different,.resultbar .main-source.warn){color:#ffd68c}

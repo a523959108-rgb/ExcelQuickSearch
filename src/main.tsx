@@ -1,21 +1,23 @@
-import {useState,useRef,useEffect} from "react"
+import {useState,useRef,useEffect,useMemo} from "react"
 import {createRoot} from "react-dom/client"
 import {create} from "zustand"
 import {invoke} from "@tauri-apps/api/core"
-import {Search,Settings2,X,Plus,History as Clock,SlidersHorizontal,Copy,Pin,Download,CircleHelp,RefreshCw,FolderPlus,ListChecks,Files,ChevronLeft,ChevronRight,Database,Table2,LockKeyhole,TriangleAlert,FileSearch,BookOpenText,Ellipsis,SunMoon,Activity} from "lucide-react"
+import {PanelLeftOpen,KeyRound,Search,Settings2,X,Plus,History as Clock,SlidersHorizontal,Copy,Pin,Download,CircleHelp,RefreshCw,FolderPlus,ListChecks,Files,ChevronLeft,ChevronRight,Database,Table2,LockKeyhole,TriangleAlert,FileSearch,BookOpenText,Ellipsis,SunMoon,Activity} from "lucide-react"
 import {Brand,Modal,SyntaxHelp} from "./Chrome"
+import {SheetTree} from "./SheetTree"
+import {PrimaryDialog,scopedCatalog} from "./PrimaryDialog"
 import {Results,type Board} from "./Results"
 import {Text,Tick,Pick,SearchOptions,AliasDialog,History,BatchPanel,BatchResults,CustomCopy,KeyDialog,suggestions,scopes} from "./Control"
 import {Detail,Snapshots,CheckList,areaLabel,type OpenSource} from "./Snapshots"
 import {ExportDialog} from "./ExportDialog"
 import {SheetEditor} from "./SheetEditor"
 import {Settings} from "./Settings"
-import {useDesk,useEvent} from "./useDesk"
-import {address,engine,clearChoice,distinct,localProjection,summary,project,copyTable,num,basename,limit,getValue,type UI,type Kind,type Choice,type Hit,type ExportSource,type Area,type TableData,type Compare,type Totals,type Mode,type Query,type Scope} from "./data"
+import {single,useDesk,useEvent} from "./useDesk"
+import {address,engine,clearChoice,distinct,localProjection,summary,project,copyTable,num,basename,limit,getValue,type UI,type Kind,type Choice,type Hit,type ExportSource,type Area,type TableData,type Compare,type Totals,type Mode,type Query,type Scope,type Page,type GroupBy} from "./data"
 import "./style.css"
 
 type Feedback={message:string;failure?:boolean;path?:string}
-type Popup="options"|"history"|"aliases"|"help"|"more"|"main"|"detail"|"missing"|"suggestions"|"stats"|{edit:Hit}|{keys:Hit}
+type Popup="primary"|"options"|"history"|"aliases"|"help"|"more"|"main"|"detail"|"missing"|"suggestions"|"stats"|{edit:Hit}|{keys:Hit}
  |{hit:Hit;area:Area}|{sources:ExportSource[]}|{custom:TableData}|{collect:Choice;expanded?:Hit}
  |{records:Hit[];checks:Compare[];revision:number}|{confirm:string;yes:()=>void;no?:()=>void}
 const useNotice=create<{toast?:Feedback;show:(toast?:Feedback)=>void}>(set=>({show:toast=>set({toast})}))
@@ -56,6 +58,7 @@ function Workbench({library,manage,reload}:{library:string;manage:()=>void;reloa
  const d=useDesk(problem,notify)
  reload.current=d.refresh
  const {current,view,pref,patch,stats,catalog,query,input,page,args,apply,update,snapshots,resnap,action}=d
+ const [fold,setFold]=useState({closed:false})
  const [popup,show]=useState<Popup>()
  const [mode,format]=useState<Mode>("excel"),[header,head]=useState(true),[source,origin]=useState(false)
  const [collection,collect]=useState(false),[area,focus]=useState<Area>("result")
@@ -78,12 +81,19 @@ function Workbench({library,manage,reload}:{library:string;manage:()=>void;reloa
  const live=!!page&&!d.waiting&&!d.error
  const complete=live&&page.total!==null
  const enabled=area!=="result"||live
- const scope:Scope={...scopes(query),history:query.history,onlineOnly:query.onlineOnly,visibleOnly:query.visibleOnly,searchFormulas:query.searchFormulas}
+ const scope:Scope={...scopes(query),sheetScope:query.sheetScope,history:query.history,onlineOnly:query.onlineOnly,visibleOnly:query.visibleOnly,searchFormulas:query.searchFormulas}
  const scoped=Object.values(scope).some(Boolean)
  function scopeApply(next:Scope){
-  apply({...query,workspaceId:undefined,fileId:undefined,sheet:undefined,block:undefined,history:undefined,onlineOnly:undefined,visibleOnly:undefined,searchFormulas:undefined,...next},true)
+  apply({...query,workspaceId:undefined,fileId:undefined,sheet:undefined,sheetScope:undefined,block:undefined,history:undefined,onlineOnly:undefined,visibleOnly:undefined,searchFormulas:undefined,...next},true)
  }
- const invalidSource=!!(query.workspaceId&&!stats.roots.some(r=>r.id===query.workspaceId)||query.fileId&&!catalog.some(c=>c.fileId===query.fileId&&(!query.sheet||c.sheet===query.sheet)&&(!query.block||c.block===query.block)))
+ const independent=!!page&&page.total!==null&&page.groups.length>1&&query.groupBy!=="union"
+ const scopedSources=useMemo(()=>scopedCatalog(catalog,query),[catalog,query])
+ const invalidSource=!!(query.workspaceId&&!stats.roots.some(r=>r.id===query.workspaceId)||query.fileId&&!scopedSources.length||query.sheetScope?.length&&new Set(scopedSources.map(s=>JSON.stringify([s.fileId,s.sheet]))).size<query.sheetScope.length)
+ const outsideMain=query.primarySource&&!scopedSources.some(c=>c.fileId===query.primarySource!.fileId&&c.sheet===query.primarySource!.sheet&&query.primaryFields?.every(f=>c.headers.includes(f)))
+ const fieldName=query.primaryFields?.join(" + ")
+ function displayMode(groupBy:GroupBy){
+  apply({...query,groupBy,filters:[]})
+ }
  const filtered=(kind:Kind)=>{
   const z=zones[kind],needle=z.filter.trim().toLowerCase()
   return snapshots[kind].filter(h=>(!z.group||h.groupName===z.group)&&(!needle||[h.file,h.sheet,h.note,...h.values].some(v=>v?.toLowerCase().includes(needle))))
@@ -288,18 +298,23 @@ function Workbench({library,manage,reload}:{library:string;manage:()=>void;reloa
    <button title="资料库与工作区设置" className="icon" onClick={manage}><Settings2/></button>
   </div>
   <div className="line shortcuts">
-   <small>快捷条件</small>
+   {pref.treeHidden&&<button className="bare" title="展开工作表导航" onClick={()=>patch({treeHidden:false})}><PanelLeftOpen/>工作表</button>}
+   <div className="line quickList grow"><small>快捷条件</small>
    {distinct([...pref.aliases.map(a=>a.name),...suggestions.map(s=>s.name)]).slice(0,5).map(s=><button key={s} className="bare" onClick={()=>{singleInput((input.trim()?input.trim()+" ":"")+s+":");search.current?.focus()}}>{s}</button>)}
+   </div>
    <button className="icon" title="别名与词典" onClick={()=>show("aliases")}><BookOpenText/></button>
-   <div className="grow"/>
    {scoped&&<button className="bare accent" onClick={()=>scopeApply({})}>取消范围<X/></button>}
    {!!(query.filters?.length||query.sort)&&<button className="bare accent" onClick={()=>apply({...query,filters:[],sort:undefined})}>清除筛选与排序<X/></button>}
-   <button className="bare" title="切换分组依据" onClick={()=>apply({...query,groupBy:query.groupBy==="schema"?"sheet":"schema",filters:[]})}>{query.groupBy==="schema"?"按表头分组":"按来源分组"}</button>
+   <select aria-label="展示方式" title="切换展示方式会清除原分组的列筛选" value={query.groupBy} onChange={e=>displayMode(e.target.value as GroupBy)}>
+    <option value="sheet">按来源独立展示</option><option value="schema">相同表头合并</option><option value="union">全部合并展示</option>
+   </select>
+   <button className={fieldName?"active":"bare"} title={"主字段对照"+(fieldName?" · "+fieldName:"")+(query.primarySource?" · 主表 "+query.primarySource.sheet:"")} onClick={()=>show("primary")}><KeyRound/><span className="clip">{fieldName||"主字段对照"}</span></button>
+   <span title="只折叠所有字段和值都相同的记录，保留主表行。隐藏列也参与判断。"><Tick label="整行去重" v={query.dedup==="row"} change={v=>apply({...query,dedup:v?"row":undefined},true)}/></span>
    <button className="bare" onClick={()=>update({view:{...view,compact:!view.compact}})}><Table2/>{view.compact?"分组表格":"紧凑摘要"}</button>
    <button className="icon" title="更多操作" onClick={openMore}><Ellipsis/></button>
   </div>
   {batch&&<BatchPanel key={current.id} {...common} close={()=>expand(false)} initial={query.entries?query:undefined} run={b=>{
-   apply({...scope,...b,query:"",groupBy:query.groupBy},true);expand(false);focus("result")
+   apply({...single(query,""),...b},true);expand(false);focus("result")
    if(pref.layout==="full")patch({layout:"top"})
   }}/>}
   <div className="line tabs">
@@ -344,6 +359,8 @@ function Workbench({library,manage,reload}:{library:string;manage:()=>void;reloa
    <button className="bare accent" onClick={()=>show("detail")}>逐项明细 {page.detailCount} 行</button>
    <div className="grow"/><button className="icon" title="退出批量结果" onClick={reset}><X/></button>
   </div>}
+  <div className="workarea">
+   {!pref.treeHidden&&!!stats.roots.length&&!(hasPins&&pref.layout==="full")&&<SheetTree {...{catalog,page,query}} apply={q=>{apply(q,true);focus("result")}} close={()=>patch({treeHidden:true})}/>}
   <div className={"stage"+(hasPins&&pref.layout==="right"?" side":"")} style={{"--pin-pane":pref.pinWidth+"%"} as React.CSSProperties}>
    {hasPins&&dock("pin")}
    {(!hasPins||pref.layout!=="full")&&<div className="workspace grow">
@@ -351,14 +368,19 @@ function Workbench({library,manage,reload}:{library:string;manage:()=>void;reloa
      <button className={"bare"+(area==="result"?" accent":"")} onClick={()=>focus("result")}>{query.query||query.entries?"查询结果":"全部记录"}　{page&&page.total!==null?num(page.total)+" 行":""}</button>
      {running&&<button className="bare" onClick={d.cancel}><RefreshCw className="spin"/>取消</button>}
      {page&&page.suggestionCount>0&&<button className="bare accent" onClick={()=>show("suggestions")}>查看扩展匹配 {page.suggestionCount} 条</button>}
+     {query.dedup&&complete&&<small>已折叠 {num(page.duplicates??0)} 行</small>}
+     {query.primarySource&&<button className={"bare main-source"+(outsideMain?" warn":"")} title="调整主表与主字段" onClick={()=>show("primary")}><span className="clip">{outsideMain?"主表不在当前范围":"主表 · "+query.primarySource.sheet}</span></button>}
      <div className="grow"/>
+     {independent?<><small>{num(page.groups.length)} 组</small><button className="bare" onClick={()=>setFold({closed:false})}>展开全部</button><button className="bare" onClick={()=>setFold({closed:true})}>折叠全部</button></>:<>
      {page&&<small>{page.items.length?num(current.offset+1)+"–"+num(current.offset+page.items.length):"0"} / {page.total===null?"统计中":num(page.total)}</small>}
      <button className="icon" title="上一页" disabled={!current.offset||running} onClick={()=>d.flip(Math.max(0,current.offset-limit))}><ChevronLeft/></button>
-     <button className="icon" title="下一页" disabled={!page?.hasMore||running} onClick={()=>d.flip(current.offset+limit)}><ChevronRight/></button>
+     <button className="icon" title="下一页" disabled={!page?.hasMore||running} onClick={()=>d.flip(current.offset+limit)}><ChevronRight/></button></>}
     </div>
     <div className="results" aria-busy={d.waiting} ref={scroll} onMouseDown={()=>focus("result")}>
      {d.error?<div className="center"><TriangleAlert/><h2>本次查询未完成</h2><p className="error">{d.error}</p><button onClick={()=>apply(query,true)}>刷新查询</button></div>:
-     page?.items.length?<Results key={current.id} anchors={anchors.current[current.id]} {...board("result")} query={query} page={page} compact={view.compact} hideSource={current.hideSource} change={q=>apply(q)} allIds={group=>engine<number[]>("ids",{...args,group})}/>:
+     page?.items.length?<Results key={current.id} anchors={anchors.current[current.id]} {...board("result")} query={query} page={page} fold={fold}
+      groupPage={independent?async(group,offset)=>(await engine<Page>(query.entries?"batch":"search",{...args,group,offset,limit})).items:undefined}
+      compact={view.compact} hideSource={current.hideSource} change={q=>apply(q)} allIds={group=>engine<number[]>("ids",{...args,group})}/>:
      !stats.roots.length&&!running&&!d.progress?<div className="center">
       <FolderPlus/><h2>添加表格文件夹</h2>
       <p>选择本机的 Excel 或 CSV 文件夹，索引完成后即可查找和对照。<br/>下次打开会直接使用本地索引，原表保持只读。</p>
@@ -366,11 +388,12 @@ function Workbench({library,manage,reload}:{library:string;manage:()=>void;reloa
      </div>:<div className="center">
       <FileSearch/><h2>{running||d.waiting?"正在检索…":d.progress?"正在读取表格…":"没有匹配的记录"}</h2>
       {!running&&!d.waiting&&!d.progress&&<><p>检查所选来源、列内条件和关键词，或尝试扩大搜索范围。</p>
-       <div className="line"><button onClick={()=>show("options")}>调整范围</button><button onClick={()=>apply({query:"",groupBy:"schema"},true)}>清空条件</button></div></>}
+       <div className="line"><button onClick={()=>show("options")}>调整范围</button><button onClick={()=>apply({query:"",groupBy:query.groupBy},true)}>清空条件</button></div></>}
      </div>}
     </div>
    </div>}
    {collection&&dock("collection")}
+  </div>
   </div>
   <div className="line totalsBar">
    <button className={"bare"+(collection?" active":"")} title="展开或收起收集区" onClick={switchCollection}><FolderPlus/>收集清单　{num(lists.length)}</button>
@@ -393,6 +416,7 @@ function Workbench({library,manage,reload}:{library:string;manage:()=>void;reloa
    <button className="icon" title="锁定资料库" onClick={()=>action(()=>invoke("admin",{op:"lock",args:{}}))}><LockKeyhole/></button>
   </footer>
   {popup==="help"&&<Modal title="搜索语法与快捷键" close={close}><SyntaxHelp/></Modal>}
+  {popup==="primary"&&<PrimaryDialog {...{query,catalog,close}} apply={q=>{apply(q,true);close();focus("result");if(pref.layout==="full")patch({layout:"top"})}}/>}
   {popup==="options"&&<SearchOptions {...common} {...{stats,catalog,scope,apply:scopeApply}}/>}
   {popup==="aliases"&&<AliasDialog {...common} {...{stats,catalog}}/>}
   {popup==="history"&&<History {...common} current={query.entries?undefined:view} replay={v=>{d.create(v);expand(false)}}/>}
@@ -416,7 +440,7 @@ function Workbench({library,manage,reload}:{library:string;manage:()=>void;reloa
   {(popup==="detail"||popup==="main"||popup==="missing")&&page&&<BatchResults page={page} query={query} close={close} copy={copy} initial={popup} save={()=>output(popup==="detail"?"detail":"main")}/>}
   {popup&&typeof popup==="object"&&<>
    {"edit" in popup&&<SheetEditor path={popup.edit.path} sheet={popup.edit.sheet} close={close} onRefresh={d.refresh}/>}
-   {"keys" in popup&&<KeyDialog hit={popup.keys} close={close} done={d.refresh}/>}
+   {"keys" in popup&&<KeyDialog hit={{...popup.keys,headers:popup.keys.meta?.originalHeaders??popup.keys.headers}} close={close} done={d.refresh}/>}
    {"records" in popup&&<CheckList {...popup} {...details} open={open}/>}
    {"hit" in popup&&<Detail {...details} {...popup} open={open} pin={()=>pin(popup.hit)} collect={()=>show({collect:remember(popup.hit)})} edit={()=>show({edit:popup.hit})} keys={()=>show({keys:popup.hit})}/>}
    {"sources" in popup&&<ExportDialog {...popup} source={source} columns={pref.columns} close={close} onSaved={exportDone}/>}

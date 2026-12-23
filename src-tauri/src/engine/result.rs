@@ -1,4 +1,5 @@
 //! Version-bound results. Indexes select candidate rows. Cell-level checks precede pagination.
+mod layout;
 use super::*;
 use std::cmp::Ordering as Cmp;
 use std::rc::Rc;
@@ -128,6 +129,7 @@ type GroupInfo = (Vec<String>, Vec<bool>, usize, String, String);
 struct Groups {
     index: HashMap<String, usize>,
     groups: Vec<GroupInfo>,
+    union_indices: HashMap<String, Vec<usize>>,
 }
 impl Groups {
     fn push(&mut self, h: &Hit, source: bool) {
@@ -136,7 +138,9 @@ impl Groups {
             None => {
                 let i = self.groups.len();
                 self.index.insert(h.group.clone(), i);
-                let title = if source {
+                let title = if h.group == "union" {
+                    "全部合并".into()
+                } else if source {
                     format!("{} · {} · {}", h.file, h.sheet, h.block)
                 } else {
                     h.sheet.clone()
@@ -151,9 +155,32 @@ impl Groups {
                 i
             }
         };
-        let (_, empty, n, _, _) = &mut self.groups[i];
-        for (flag, v) in empty.iter_mut().zip(&h.values) {
-            *flag &= v.trim().is_empty()
+        let (headers, empty, n, _, _) = &mut self.groups[i];
+        if h.group == "union" {
+            // Track the union by field name in a single streaming pass. Only
+            // the visible page needs to materialize the rectangular rows.
+            let indices = self
+                .union_indices
+                .entry(h.schema.clone())
+                .or_insert_with(|| {
+                    h.headers
+                        .iter()
+                        .map(|col| {
+                            headers.iter().position(|k| k == col).unwrap_or_else(|| {
+                                headers.push(col.clone());
+                                empty.push(true);
+                                headers.len() - 1
+                            })
+                        })
+                        .collect()
+                });
+            for (&idx, v) in indices.iter().zip(&h.values) {
+                empty[idx] &= v.trim().is_empty();
+            }
+        } else {
+            for (flag, v) in empty.iter_mut().zip(&h.values) {
+                *flag &= v.trim().is_empty()
+            }
         }
         *n += 1;
     }
@@ -176,37 +203,72 @@ impl Groups {
 }
 
 fn project(h: &mut Hit, columns: &[String]) -> Fallible<()> {
+    if h.headers == columns {
+        return Ok(());
+    }
+    reindex(h, columns, false)
+}
+
+// Move the cell metadata together with each displayed field. A missing field
+// in a union is a blank cell, never an alias for another source column.
+fn reindex(h: &mut Hit, columns: &[String], fill_missing: bool) -> Fallible<()> {
+    let by_name = h
+        .headers
+        .iter()
+        .enumerate()
+        .map(|(i, k)| (k, i))
+        .collect::<HashMap<_, _>>();
     let ids = columns
         .iter()
         .map(|s| {
-            h.headers
-                .iter()
-                .position(|k| k == s)
-                .ok_or_else(|| format!("选择的列「{s}」已失效"))
+            let id = by_name.get(s).copied();
+            if !fill_missing && id.is_none() {
+                return Err(format!("选择的列「{s}」已失效"));
+            }
+            Ok(id)
         })
         .collect::<Res<Vec<_>>>()?;
-    for name in ["raw", "types", "formulas", "units"] {
-        if h.meta[name].is_array() {
-            h.meta[name] = Value::Array(ids.iter().map(|&i| h.meta[name][i].clone()).collect())
+    for (name, blank) in [
+        ("raw", Value::Null),
+        ("types", json!("empty")),
+        ("formulas", json!("")),
+        ("units", json!("")),
+    ] {
+        if let Some(values) = h.meta[name].as_array() {
+            h.meta[name] = Value::Array(
+                ids.iter()
+                    .map(|id| id.and_then(|i| values.get(i)).unwrap_or(&blank).clone())
+                    .collect(),
+            )
         }
     }
     for name in ["hiddenCols", "inherited"] {
         if h.meta[name].is_array() {
+            let marked = numbers(&h.meta[name]);
             h.meta[name] = json!(ids
                 .iter()
                 .enumerate()
-                .filter(|(_, old)| list(&h.meta[name])
-                    .iter()
-                    .any(|v| v.as_u64() == Some(**old as u64)))
+                .filter(|(_, old)| old.is_some_and(|i| marked.contains(&(i as i64))))
                 .map(|(i, _)| i)
                 .collect::<Vec<_>>())
         }
     }
     h.types = ids
         .iter()
-        .map(|&i| h.types.get(i).cloned().unwrap_or_default())
+        .map(|id| {
+            id.and_then(|i| h.types.get(i))
+                .cloned()
+                .unwrap_or_else(|| "empty".into())
+        })
         .collect();
-    h.values = ids.iter().map(|&i| h.values[i].clone()).collect();
+    h.values = ids
+        .iter()
+        .map(|id| {
+            id.and_then(|i| h.values.get(i))
+                .cloned()
+                .unwrap_or_default()
+        })
+        .collect();
     h.headers = columns.to_vec();
     Ok(())
 }
@@ -281,8 +343,16 @@ impl<'a> Selection<'a> {
             h.headers.clone()
         }
     }
-    fn finish(&mut self, hits: &mut Vec<Hit>, mode: &str) -> Fallible<()> {
+    fn finish(&mut self, hits: &mut Vec<Hit>, mode: &str, pin: bool) -> Fallible<()> {
         hits.retain_mut(|h| self.includes(h));
+        if mode == "add" {
+            for hit in hits.iter_mut() {
+                hit.projection.retain(|name| hit.headers.contains(name));
+                if pin && hit.projection.is_empty() && hit.group == "union" {
+                    hit.projection.clone_from(&hit.headers);
+                }
+            }
+        }
         if mode == "add" && hits.is_empty() {
             return Err("原行已更新或未选中任何行，请重新查询".into());
         }
@@ -420,10 +490,14 @@ pub(super) fn run_with(
     })?;
     let extended = batch.is_none() && !list(&a["enhancements"]).is_empty();
     let by_source = text(&a["groupBy"]) == "sheet";
-    let sort = !text(&a["sort"]["column"]).is_empty();
+    let mut layout = layout::Layout::new(a)?;
     let display = matches!(op, "search" | "batch");
-    let quick = display && yes(&a["quick"]) && !sort && batch.is_none() && !extended;
     let special = matches!(text(&a["part"]), "main" | "detail");
+    let simple_union =
+        layout.union && !special && !layout.needs_order() && (display || op == "ids");
+    let planned = layout.needs_order() || (layout.union && !simple_union);
+    let sort = !planned && !text(&a["sort"]["column"]).is_empty();
+    let quick = display && !planned && yes(&a["quick"]) && !sort && batch.is_none() && !extended;
     let rectangles = a["selection"]["cells"]
         .as_object()
         .is_some_and(|v| !v.is_empty())
@@ -471,7 +545,8 @@ pub(super) fn run_with(
         restrictions.push("rows_fts MATCH ?1".to_string());
         params.push(g)
     }
-    let source = if params.is_empty() {
+    let fts = !params.is_empty();
+    let source = if !fts {
         format!("{view} a")
     } else {
         format!("rows_fts CROSS JOIN {view} a ON rows_fts.rowid=a.row_id")
@@ -482,8 +557,30 @@ pub(super) fn run_with(
     if !a["workspaceId"].is_null() && number(&a["workspaceId"])? != 0 {
         restrictions.push(format!("a.workspace_id={}", number(&a["workspaceId"])?))
     }
+    // Resolve file and sheet as a pair. Equal names in different workbooks
+    // are distinct even when several files are being searched at once.
+    if !list(&a["sheetScope"]).is_empty() {
+        restrictions.push("a.sheet_id IN (SELECT s.id FROM json_each(?) j JOIN files f ON f.id=json_extract(j.value,'$.fileId') JOIN sheets s ON s.version_id=f.active_version_id AND s.sheet_name=json_extract(j.value,'$.sheet'))".into());
+        params.push(a["sheetScope"].to_string());
+    }
+    let group = text(&a["group"]);
+    if !planned && !layout.union && !group.is_empty() {
+        if by_source {
+            let parts: Value = serde_json::from_str(group)?;
+            restrictions.push("a.sheet_id IN (SELECT s.id FROM files f JOIN sheets s ON s.version_id=f.active_version_id WHERE f.id=? AND s.sheet_name=? AND s.block_key=?)".into());
+            params.extend([
+                number(&parts[0])?.to_string(),
+                text(&parts[1]).to_owned(),
+                text(&parts[2]).to_owned(),
+            ]);
+        } else {
+            restrictions.push("a.sheet_id IN (SELECT id FROM sheets WHERE schema_hash=?)".into());
+            params.push(group.to_owned());
+        }
+    }
     let ids = list(&a["selection"]["ids"]);
-    if !display
+    if !planned
+        && !display
         && batch.is_none()
         && !yes(&a["selection"]["all"])
         && list(&a["selection"]["ranges"]).is_empty()
@@ -496,11 +593,7 @@ pub(super) fn run_with(
             .collect::<Fallible<Vec<_>>>()?;
         restrictions.push(format!("a.row_id IN ({})", numbers.join(",")));
     }
-    let order = if params.is_empty() {
-        "a.row_id"
-    } else {
-        "rows_fts.rowid"
-    };
+    let order = if !fts { "a.row_id" } else { "rows_fts.rowid" };
     let mut sql = format!("SELECT {FIELDS} FROM {source}");
     if !restrictions.is_empty() {
         sql.push_str(&format!(" WHERE {}", restrictions.join(" AND ")))
@@ -509,39 +602,77 @@ pub(super) fn run_with(
     let mut stmt = c.prepare(&sql)?;
     let mut rows = stmt.query(rusqlite::params_from_iter(&params))?;
     let mut groups = Groups::default();
+    let mut sheet_counts = BTreeMap::<i64, BTreeMap<String, usize>>::new();
     let mut hits = vec![];
     let mut suggestions = vec![];
     let mut count = 0usize;
     let mut n_suggest = 0usize;
     let mut complete = true;
     let approved = numbers(&a["confirmedSuggestionIds"]);
-    while let Some(row) = rows.next()? {
+    // Ordinary searches preserve the original fast streaming path. Global
+    // alignment, comparison, and de-duplication need the entire matched set
+    // before taking an offset, a selection, or an individual group's page.
+    let mut gathering = planned;
+    let mut ordered = None;
+    let mut lookup = planned
+        .then(|| c.prepare(&format!("SELECT {FIELDS} FROM {view} a WHERE a.row_id=?1")))
+        .transpose()?;
+    loop {
         check(task)?;
-        let mut h = read(row, by_source)?;
-        if !query::in_scope(&h, a)
-            || (!text(&a["group"]).is_empty() && text(&a["group"]) != h.group)
-            || (h.stale && yes(&a["onlineOnly"]))
-            || (yes(&a["visibleOnly"]) && (yes(&h.meta["hidden"]) || yes(&h.meta["hiddenSheet"])))
-        {
+        let (mut h, sheet_id): (Hit, i64) = if let Some(ref mut ids) = ordered {
+            let Some(id) = Iterator::next(ids) else { break };
+            let mut fetch = lookup.as_mut().ok_or("检索上下文已失效")?.query([id])?;
+            let row = fetch.next()?.ok_or("所选行已更新")?;
+            let mut h = read(row, by_source)?;
+            if display || op == "select" {
+                layout.compare(&mut h);
+            }
+            (h, row.get(17)?)
+        } else if let Some(row) = rows.next()? {
+            (read(row, by_source)?, row.get(17)?)
+        } else if gathering {
+            gathering = false;
+            ordered = Some(layout.finish(&a["sort"]));
+            if batch.is_some() {
+                batch = Some(batch::Batch::new(a)?);
+            }
+            continue;
+        } else {
+            break;
+        };
+        if layout.union {
+            h.group = "union".into();
+        }
+        if !gathering && !group.is_empty() && group != h.group {
             continue;
         }
-        if !list(&a["filters"]).iter().all(|r| {
-            if !text(&r["group"]).is_empty() && text(&r["group"]) != h.group {
-                return true;
+        if ordered.is_none() {
+            if !query::in_scope(&h, a)
+                || (h.stale && yes(&a["onlineOnly"]))
+                || (yes(&a["visibleOnly"])
+                    && (yes(&h.meta["hidden"]) || yes(&h.meta["hiddenSheet"])))
+            {
+                continue;
             }
-            let val = query::fold(value(&h, text(&r["column"])));
-            let filter = query::fold(text(&r["value"]));
-            if yes(&r["exact"]) {
-                val.trim() == filter.trim()
-            } else {
-                val.contains(&filter)
+            if !list(&a["filters"]).iter().all(|r| {
+                if !text(&r["group"]).is_empty() && text(&r["group"]) != h.group {
+                    return true;
+                }
+                let val = query::fold(value(&h, text(&r["column"])));
+                let filter = query::fold(text(&r["value"]));
+                if yes(&r["exact"]) {
+                    val.trim() == filter.trim()
+                } else {
+                    val.contains(&filter)
+                }
+            }) {
+                continue;
             }
-        }) {
-            continue;
         }
         if let Some(b) = &mut batch {
             let reference = if detail_page { h.id as usize } else { count };
-            if !b.accepts(&mut h, a, &pref, reference) || detail_page || only_main {
+            if !b.accepts(&mut h, a, &pref, reference) || (!gathering && (detail_page || only_main))
+            {
                 continue;
             }
         } else if !q.accepts(&mut h, &pref, a, false) {
@@ -550,7 +681,9 @@ pub(super) fn run_with(
             if !extended || !q.accepts(&mut h, &pref, a, true) {
                 continue;
             }
-            if !(op == "add" && text(&a["kind"]) == "collection" && approved.contains(&h.id)) {
+            if ordered.is_none()
+                && !(op == "add" && text(&a["kind"]) == "collection" && approved.contains(&h.id))
+            {
                 if n_suggest >= offset && suggestions.len() < limit {
                     suggestions.push(h);
                 }
@@ -558,16 +691,31 @@ pub(super) fn run_with(
                 continue;
             }
         }
+        if gathering {
+            layout.collect(&h, sheet_id, &a["sort"]);
+            continue;
+        }
         if quick && count >= offset.saturating_add(limit) {
             complete = false;
             break;
+        }
+        if !simple_union {
+            layout.align(&mut h, op)?;
+        }
+        if display {
+            let counts = sheet_counts.entry(h.file_id).or_default();
+            if let Some(n) = counts.get_mut(&h.sheet) {
+                *n += 1;
+            } else {
+                counts.insert(h.sheet.clone(), 1);
+            }
         }
         if rank_only {
             if display {
                 groups.push(&h, by_source);
             }
             let source = sources
-                .entry(row.get(17)?)
+                .entry(sheet_id)
                 .or_insert_with(|| Rc::new((h.path.clone(), h.sheet.clone(), h.block.clone())));
             ranks.push(Rank::new(&h, &a["sort"], source.clone()));
             count += 1;
@@ -632,6 +780,7 @@ pub(super) fn run_with(
                 check(task)?;
                 let mut rows = page.query([id])?;
                 let mut h = read(rows.next()?.ok_or("明细已更新")?, by_source)?;
+                layout.align(&mut h, op)?;
                 h.input_row = Some(index);
                 h.matched_keywords = vec![word.to_owned()];
                 if selection.includes(&mut h) {
@@ -662,6 +811,7 @@ pub(super) fn run_with(
                 let mut rows = page.query([stub.id])?;
                 let mut h = read(rows.next()?.ok_or("明细已更新")?, by_source)?;
                 recheck.accepts(&mut h, a, &pref, 0);
+                layout.align(&mut h, op)?;
                 h.input_row = stub.input_row;
                 h.matched_keywords = std::mem::take(&mut stub.matched_keywords);
                 groups.push(&h, by_source);
@@ -710,7 +860,7 @@ pub(super) fn run_with(
         hits = indexed.into_iter().map(|(_, h)| h).collect();
     }
     if !display {
-        selection.finish(&mut hits, op)?;
+        selection.finish(&mut hits, op, text(&a["kind"]) == "pin")?;
         let out = match op {
             "ids" => json!(hits.iter().map(|h| h.id).collect::<Vec<_>>()),
             "summarize" => {
@@ -731,9 +881,25 @@ pub(super) fn run_with(
         }
         hits = hits.into_iter().skip(offset).take(limit).collect();
     }
+    if simple_union {
+        if let Some((headers, ..)) = groups.groups.first() {
+            layout.set_columns(headers);
+            for h in &mut hits {
+                layout.align(h, op)?;
+            }
+        }
+    }
     let warnings=c.query_row("SELECT EXISTS(SELECT 1 FROM workspaces w LEFT JOIN files f ON w.id=f.workspace_id WHERE w.enabled=1 AND (w.state!='online' OR f.state NOT IN ('ok','missing')))",[],|r|r.get::<_,bool>(0))?;
     let total = complete.then_some(count);
-    let response = json!({"items":hits,"total":total,"hasMore":!complete||count>offset.saturating_add(limit),
+    let sheet_counts: Vec<_> = sheet_counts
+        .into_iter()
+        .flat_map(|(file, counts)| {
+            counts
+                .into_iter()
+                .map(move |(sheet, n)| json!({"fileId":file,"sheet":sheet,"count":n}))
+        })
+        .collect();
+    let response = json!({"sheetCounts":sheet_counts,"duplicates":layout.duplicates,"items":hits,"total":total,"hasMore":!complete||count>offset.saturating_add(limit),
      "revision":rev,"dbId":db,"queryId":format!("{db}-{rev}-{}",REQUEST.fetch_add(1,Ordering::Relaxed)),
      "groups":groups.render(complete && !detail_page),"suggestions":suggestions,"suggestionCount":n_suggest,
      "warnings":if warnings{vec!["仅在已读取范围内查询，部分来源不可用或正在更新"]}else{vec![]},

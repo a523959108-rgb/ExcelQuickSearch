@@ -5,7 +5,8 @@ export interface Stats { roots:Root[];files:number;rows:number;issues:string[];s
 export interface Progress {done:number;total:number;file:string}
 export type Kind="pin"|"collection"
 export type Area=Kind|"result"
-export interface Source {fileId:number;workspaceId:number;file:string;sheet:string;block:string;headers:string[];path:string;keyColumns:string[]}
+export type SheetRef={fileId:number;sheet:string}
+export interface Source extends SheetRef {workspaceId:number;file:string;block:string;headers:string[];path:string;keyColumns:string[];rows?:number}
 export interface Hit extends Source {
   id:number;row:number;firstCol:number;values:string[];pinned:boolean;stale:boolean
   group:string;schema:string;types:string[];meta:any;matchedKeywords:string[];reasons:string[];matchedColumns:string[];inputRow?:number
@@ -13,14 +14,15 @@ export interface Hit extends Source {
 }
 export type Alias={name:string;columns:string[];workspaceId?:number;fileId?:number;sheet?:string;block?:string}
 export type Group={key:string;headers:string[];empty:string[];count:number;title:string}
-export type Scope={workspaceId?:number;fileId?:number;sheet?:string;block?:string;onlineOnly?:boolean;history?:boolean;visibleOnly?:boolean;searchFormulas?:boolean}
+export type Scope={workspaceId?:number;fileId?:number;sheet?:string;sheetScope?:SheetRef[];block?:string;onlineOnly?:boolean;history?:boolean;visibleOnly?:boolean;searchFormulas?:boolean}
 export type Rule={column:string;value:string;exact?:boolean;group?:string}
 export type Sort={column:string;desc:boolean;type:"auto"|"text"|"date"|"number"}
 export type BatchMode="lookup"|"reconcile"
 export type Batch={mode:BatchMode;entries:string[];columnFilter?:string;returnColumns?:string[];matchMode:"contains"|"exact";part?:"main"|"detail"}
-export type Query=Scope&Partial<Batch>&{query:string;filters?:Rule[];sort?:Sort;groupBy:"sheet"|"schema";enhancements?:string[];revision?:number;dbId?:string}
+export type GroupBy="sheet"|"schema"|"union"
+export type Query=Scope&Partial<Batch>&{query:string;filters?:Rule[];sort?:Sort;groupBy:GroupBy;dedup?:"row";primaryFields?:string[];primarySource?:SheetRef;enhancements?:string[];revision?:number;dbId?:string}
 export type LookupRow={inputRow:number;raw:string;status:"blank"|"none"|"one"|"many";duplicate:boolean;count:number;output:string[]}
-export type Page={items:Hit[];total:number|null;hasMore:boolean;dbId:string;revision:number;queryId:string;groups:Group[];suggestions:Hit[];suggestionCount:number;tookMs:number;matchedKeywords?:string[];unmatchedKeywords?:string[];inputRows?:number;uniqueCount?:number;main?:LookupRow[];detailCount?:number;memoryOnly?:boolean;warnings?:string[]}
+export type Page={items:Hit[];total:number|null;hasMore:boolean;dbId:string;revision:number;queryId:string;groups:Group[];sheetCounts?:(SheetRef&{count:number})[];duplicates?:number;suggestions:Hit[];suggestionCount:number;tookMs:number;matchedKeywords?:string[];unmatchedKeywords?:string[];inputRows?:number;uniqueCount?:number;main?:LookupRow[];detailCount?:number;memoryOnly?:boolean;warnings?:string[]}
 export type Choice={ids:number[];cells:Record<number,string[]>}
 export const clearChoice=():Choice=>({ids:[],cells:{}})
 export type Totals={rows:number;sources:number;nonEmpty:number;numericCount:number;byUnit:{unit:string;count:number;sum:number;average:number}[]}
@@ -32,6 +34,7 @@ export type Layout="top"|"right"|"full"|"fold"
 export type Mode="excel"|"card"|"markdown"|"plain"|"custom"
 export type CopySpec={name:string;pattern:string;separator:string}
 export type UI={
+ groupBy?:GroupBy;treeHidden?:boolean;activeView?:number
  dbId:string;revision:number;mode:BatchMode;theme:"light"|"dark"|"system";layout:Layout;pinWidth:number;pinHeight:number
  views:View[];recent:View[];noHistory:boolean;favorites:Saved[];columns:Record<string,ColumnConfig>;aliases:Alias[];pinyin:Record<string,string>;abbr:Record<string,string[]>
  lists:string[];batches:{name:string;entries:string[]}[];templates:CopySpec[];enhancements:string[]

@@ -227,7 +227,7 @@ fn workspaces(c: &Connection, catalog: bool) -> Fallible<Value> {
                 let count = s.get::<_, usize>(10)?;
                 n += count;
                 if catalog && enabled && state != "missing" {
-                    flat.push(json!({"fileId":id,"workspaceId":wid,"file":name,"sheet":sheet,"block":block,"headers":headers,"path":path,"keyColumns":keys}));
+                    flat.push(json!({"fileId":id,"workspaceId":wid,"file":name,"sheet":sheet,"block":block,"headers":headers,"rows":count,"path":path,"keyColumns":keys}));
                 }
                 blocks.push(json!({"sheet":sheet,"block":block,"headers":headers,"firstCol":s.get::<_,u32>(3)?,"lastCol":s.get::<_,u32>(4)?,"lastRow":s.get::<_,u32>(5)?,"headerRow":s.get::<_,u32>(6)?,"depth":s.get::<_,u32>(7)?,"keyColumns":keys,"warnings":strings(&meta["warnings"]),"rows":count}));
             }
