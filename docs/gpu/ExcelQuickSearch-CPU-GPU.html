@@ -1,0 +1,330 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; worker-src blob:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>批量比对测速 · ExcelQuickSearch</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6f9;color:#142d37;font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1030px;padding:30px 28px;margin:auto}header,.line,.inputs,footer,.brand{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header{justify-content:space-between;padding-bottom:18px;border-bottom:1px solid #dce3e8}.brand{font-size:17px;font-weight:650}.brand small{color:#546975;font-weight:400;border-left:1px solid #c7d5dd;padding-left:12px}
+small,.sub,footer{font-size:13px;color:#506671}.local{color:#147060}.local:before{content:"";display:inline-block;width:7px;height:7px;margin:0 8px 2px;background:#18856e;border-radius:50%}
+h1{font-size:29px;line-height:1.28;margin:25px 0 7px}p{margin:4px 0 10px}h2{font-size:16px;margin:0}
+section{background:white;border:1px solid #dae2e7;border-radius:12px;padding:20px 24px;margin:18px 0;box-shadow:0 1px 2px #15345106}
+.line{justify-content:space-between}.inputs{gap:24px}.inputs label{display:grid;gap:5px;color:#435c66;font-size:13px}
+button,select{border:1px solid #c9d5db;background:white;border-radius:7px;font:inherit;font-size:14px;color:#193641;cursor:pointer;padding:8px 14px}
+select{padding-left:10px;min-width:135px}button:hover,select:hover{border-color:#0c7660}button:disabled{opacity:.55;cursor:default}button:focus-visible,select:focus-visible{outline:3px solid #97cfc9}
+#run{background:#006c58;color:white;font-weight:600;min-width:124px;border-color:#006c58;align-self:end}#run:hover{background:#00594a}
+#status{color:#146250;overflow-wrap:anywhere;padding-top:12px}#status[data-state=fail]{color:#a33226}
+.track{height:4px;border-radius:2px;background:#e7efef;margin-top:14px;overflow:hidden}.track i{display:block;background:#138a72;height:100%;width:0;transition:width .12s}
+.scroll{overflow:auto}table{border-collapse:collapse;width:100%;min-width:540px;margin:14px 0}th,td{text-align:right;padding:12px 8px;border-bottom:1px solid #e4eaee}
+thead th{font-weight:500;color:#526574;font-size:13px;background:#f6f8fa}th:first-child{text-align:left;padding-left:12px}td{font-weight:550}
+tbody th:before{content:"";display:inline-block;width:8px;height:8px;border-radius:2px;background:#496887;margin:0 9px 1px 0}
+tbody tr:nth-child(2) th:before{background:#7588b7}tbody tr:last-child th:before{background:#00866f}.best{color:#016651;background:#ecf8f4}
+#outcome{font-weight:600;color:#0a584b}details{margin:13px 0 0}summary{cursor:pointer;color:#3c5865}pre{white-space:pre-wrap;word-break:break-word;user-select:text;background:#f5f8fa;padding:12px;font:13px/1.65 Consolas,monospace}
+footer{justify-content:space-between}footer button{padding:5px 13px}.actions{display:flex;gap:8px}#copyState{font-weight:500}
+@media(max-width:640px){main{padding:16px}section{padding:16px}h1{font-size:24px}.inputs{gap:12px}select{min-width:116px}}
+</style>
+<main>
+<header><div class="brand"><svg width="29" height="29" viewBox="0 0 30 30" aria-hidden="true"><rect width="30" height="30" rx="7" fill="#006c58"/><path d="M7 8h16M7 14h9M7 20h6" stroke="white" stroke-width="2.4"/><circle cx="20" cy="19" r="4" fill="none" stroke="white" stroke-width="2"/><path d="m23 22 3 3" stroke="white" stroke-width="2"/></svg>ExcelQuickSearch<small>独立测试工具</small></div><span class="local">本机运行 · 仅使用合成数据</span></header>
+<h1>CPU 与 GPU 批量比对测速</h1>
+<p class="sub">模拟按一列编号反复查询同一张表。首次包含准备时间，后续复用索引。数值越小越快。</p>
+<section>
+<div class="line" style="align-items:end">
+<div class="inputs">
+<label>目标表行数<select id="rows"><option value="10000">1 万行</option><option value="100000" selected>10 万行</option><option value="500000">50 万行</option><option value="1000000">100 万行</option></select></label>
+<label>每批查询编号<select id="probes"><option value="500">500 个</option><option value="10000">1 万个</option><option value="100000" selected>10 万个</option><option value="1000000">100 万个</option></select></label>
+<label>重复轮数<select id="loops"><option value="3">3 轮</option><option value="7" selected>7 轮</option><option value="15">15 轮</option></select></label>
+</div><button id="run">开始测试</button>
+</div>
+<div class="track" aria-hidden="true"><i id="progress"></i></div>
+<div id="status" data-state="ready" role="status">准备就绪。请接通电源，保持此页在前台。</div>
+</section>
+<section>
+<div class="line"><h2>每批用时</h2><small>单位为毫秒 · 重复取中位数</small></div>
+<div class="scroll"><table><thead><tr><th>计算方式</th><th>准备</th><th>首次总计</th><th>重复比对</th><th>逐行核验</th></tr></thead>
+<tbody><tr id="hash"><th>CPU · 哈希查找</th><td>—</td><td>—</td><td>—</td><td>—</td></tr>
+<tr id="binary"><th>CPU · 二分查找</th><td>—</td><td>—</td><td>—</td><td>—</td></tr>
+<tr id="gpu"><th>GPU · 并行二分查找</th><td>—</td><td>—</td><td>—</td><td>—</td></tr></tbody></table></div>
+<p id="outcome">测试会核对全部编号的匹配条数，包括重复和未命中。</p>
+<p id="adapter" class="sub">开始后会尝试使用浏览器可用的高性能显卡，实际选用的设备由系统和浏览器决定。</p>
+<details><summary>查看详细结果和逐轮计时</summary><pre id="report">尚未测试</pre></details>
+</section>
+<footer><span id="copyState">结果仅供评估批量匹配，不含 Excel 解析、数据库查询和界面渲染。</span><span class="actions"><button id="copy" disabled>复制报告</button><button id="save" disabled>保存 TXT</button></span></footer>
+<details class="sub"><summary>测试方法与使用限制</summary>
+<p>使用固定种子的 32 位整数模拟编码，每批更换待查编号。目标中含重复键，每 5 个查询有 1 个未命中。CPU 在单个 JavaScript 工作线程中构建计数映射，或排序后做二分查找。显卡通过 WebGPU 对同一排序数组并行二分查找。每轮都用独立计算的预期值校验全部返回计数。</p>
+<p>首次总计包括各自的数据结构准备和第一批查询。GPU 准备含排序、申请设备、编译计算管线、分配缓冲区和上传目标列。每轮 GPU 用时包含上传当批编号、计算和读回结果。随机数据生成和结果核验不计入。小于 1 毫秒的结果容易受计时精度影响。报告中的缓冲区大小按分配的字节数计算，设备实际显存占用由系统管理。</p>
+<p>请用 Windows 电脑上的 Edge 或 Chrome 打开本文件。若未识别到显卡，请检查图形加速与 Windows 图形首选项。软件适配器的耗时不能代表独立显卡。测试不会访问业务表或发送数据。当前桌面版用 Rust 和 SQLite，浏览器跑分无法直接推算软件提速倍数。</p></details>
+</main>
+<script type="text/plain" id="bench">
+"use strict";
+const time=()=>performance.now()
+const tick=(label,percent)=>postMessage({label,percent})
+const kernel=`
+@group(0) @binding(0) var<storage,read> ids: array<u32>;
+@group(0) @binding(1) var<storage,read> probes: array<u32>;
+@group(0) @binding(2) var<storage,read_write> counts: array<u32>;
+@compute @workgroup_size(128)
+fn main(@builtin(global_invocation_id) tid: vec3<u32>) {
+  let i=tid.x;
+  if (i>=arrayLength(&probes)){return;}
+  let key=probes[i];
+  let n=arrayLength(&ids);
+  var l=0u;
+  var r=n;
+  while(l<r){
+    let m=(l+r)>>1u;
+    if(ids[m]<key){l=m+1u;}else{r=m;}
+  }
+  var last=l;
+  while(last<n){
+    if(ids[last]!=key){break;}
+    last+=1u;
+  }
+  counts[i]=last-l;
+}`
+async function gpuBench(sorted,batches,sortMs,check,info){
+  if(!navigator.gpu)throw Error("浏览器未提供 WebGPU。请检查是否启用图形加速。")
+  const start=time()
+  const adapter=await navigator.gpu.requestAdapter({powerPreference:"high-performance"})
+  if(!adapter)throw Error("浏览器未找到可用的 WebGPU 适配器。")
+  const a=adapter.info||{}
+  info.name=[a.vendor,a.architecture,a.device,a.description].filter(Boolean).join(" / ")||"设备信息未公开"
+  info.software=a.isFallbackAdapter===true||adapter.isFallbackAdapter===true||/swiftshader|software|llvmpipe|warp\b|basic render/i.test(info.name)
+  info.unknown=info.name==="设备信息未公开"
+  const device=await adapter.requestDevice()
+  let lost=""
+  device.lost.then(x=>lost=x.message||"设备已断开")
+  device.onuncapturederror=e=>{lost=e.error.message||"显卡错误";e.preventDefault()}
+  try{
+    device.pushErrorScope("validation")
+    const shader=device.createShaderModule({code:kernel})
+    const pipeline=await device.createComputePipelineAsync({layout:"auto",compute:{module:shader,entryPoint:"main"}})
+    const size=batches[0].byteLength
+    const U=GPUBufferUsage
+    const buf=(size,usage)=>device.createBuffer({size,usage})
+    const target=buf(sorted.byteLength,U.STORAGE|U.COPY_DST)
+    const batch=buf(size,U.STORAGE|U.COPY_DST)
+    const out=buf(size,U.STORAGE|U.COPY_SRC)
+    const read=buf(size,U.COPY_DST|U.MAP_READ)
+    info.mb=(sorted.byteLength+size*3)/1048576
+    const bg=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),
+      entries:[target,batch,out].map((buffer,binding)=>({binding,resource:{buffer}}))})
+    const validation=await device.popErrorScope()
+    if(validation)throw Error(validation.message)
+    device.queue.writeBuffer(target,0,sorted)
+    await device.queue.onSubmittedWorkDone()
+    const prep=sortMs+time()-start
+    const costs=[]
+    for(const [i,q] of batches.entries()){
+      tick("显卡并行比对并读回结果 · "+(i+1)+" / "+batches.length,62+36*i/batches.length)
+      const t=time()
+      device.queue.writeBuffer(batch,0,q)
+      const encoder=device.createCommandEncoder()
+      const pass=encoder.beginComputePass()
+      pass.setPipeline(pipeline)
+      pass.setBindGroup(0,bg)
+      pass.dispatchWorkgroups(Math.ceil(q.length/128))
+      pass.end()
+      encoder.copyBufferToBuffer(out,0,read,0,size)
+      device.queue.submit([encoder.finish()])
+      await read.mapAsync(GPUMapMode.READ)
+      const result=new Uint32Array(read.getMappedRange()).slice()
+      read.unmap()
+      costs.push(time()-t)
+      if(lost)throw Error(lost)
+      check(q,result,"GPU",i)
+    }
+    return {prep,costs}
+  }finally{device.destroy()}
+}
+function cpuBench(sorted,keys,batches,sortMs,check,useHash){
+  const map=new Map()
+  const t=time()
+  if(useHash)for(const id of keys)map.set(id,(map.get(id)||0)+1)
+  const prep=useHash?time()-t:sortMs
+  const costs=[]
+  for(const [i,q] of batches.entries()){
+    tick((useHash?"CPU 哈希查找":"CPU 二分查找")+" · "+(i+1)+" / "+batches.length,(useHash?6:34)+27*i/batches.length)
+    const start=time()
+    const result=new Uint32Array(q.length)
+    if(useHash){
+      for(let j=0;j<q.length;j++)result[j]=map.get(q[j])||0
+    }else{
+      for(let j=0;j<q.length;j++){
+        const key=q[j]
+        let l=0,r=sorted.length
+        while(l<r){
+          const m=(l+r)>>>1
+          if(sorted[m]<key)l=m+1
+          else r=m
+        }
+        let last=l
+        while(last<sorted.length&&sorted[last]===key)last++
+        result[j]=last-l
+      }
+    }
+    costs.push(time()-start)
+    check(q,result,"CPU",i)
+  }
+  return {prep,costs}
+}
+async function run({n,k,loops}){
+  let seed=19371249
+  const random=()=>{seed^=seed<<13;seed^=seed>>>17;seed^=seed<<5;return seed>>>0}
+  tick("正在生成可重复的模拟编号",2)
+  const keys=new Uint32Array(n)
+  const unique=n/5*4
+  for(let i=0;i<n;i++)keys[i]=((i/5|0)*4+Math.min(i%5,3))+10000001
+  for(let i=n-1;i>0;i--){
+    const j=random()%(i+1)
+    const temp=keys[i];keys[i]=keys[j];keys[j]=temp
+  }
+  const batches=Array.from({length:loops+1},()=>{
+    const q=new Uint32Array(k)
+    for(let i=0;i<k;i++)q[i]=10000001+(random()%unique)+(i%5===0?unique:0)
+    return q
+  })
+  // Check every output against the generator, independently of both search algorithms.
+  function check(q,result,label,round){
+    for(let i=0;i<q.length;i++){
+      const id=q[i]-10000001
+      const expected=id>=unique?0:id%4===3?2:1
+      if(result[i]!==expected)throw Error(label+" 第 "+(round+1)+" 轮第 "+(i+1)+" 项与预期不一致，停止比较。")
+    }
+  }
+  const t=time(), sorted=keys.slice().sort(), sortMs=time()-t
+  const hash=cpuBench(sorted,keys,batches,sortMs,check,true)
+  const binary=cpuBench(sorted,keys,batches,sortMs,check,false)
+  const info={}
+  tick("正在初始化 WebGPU 和目标列缓冲区",61)
+  let gpu
+  try{gpu=await gpuBench(sorted,batches,sortMs,check,info)}
+  catch(e){
+    if(String(e).includes("与预期不一致"))throw e
+    info.error=String(e.message||e).slice(0,250)
+  }
+  postMessage({result:{hash,binary,gpu,info}})
+}
+onmessage=e=>run(e.data).catch(e=>postMessage({failure:String(e.message||e)}))
+</script>
+<script>
+"use strict";
+const byId=id=>document.getElementById(id)
+const elapsed=n=>n<0.01?"<0.01":n.toFixed(2)
+const names={hash:"CPU 哈希查找",binary:"CPU 二分查找",gpu:"GPU 并行二分查找"}
+let worker,timeout,active=false,background=false
+const setStatus=(text,state,percent)=>{
+  byId("status").textContent=text
+  byId("status").dataset.state=state
+  byId("progress").style.width=percent+"%"
+}
+function finish(){
+  clearTimeout(timeout)
+  worker?.terminate()
+  worker=null
+  active=false
+  byId("run").textContent="重新测试"
+  for(const s of document.querySelectorAll("select"))s.disabled=false
+}
+function fail(msg){
+  finish()
+  byId("outcome").textContent="本次结果无效，请重新测试。"
+  byId("report").textContent=msg
+  setStatus(msg,"fail",0)
+}
+function show({hash,binary,gpu,info},{n,k,loops}){
+  const times=[]
+  const reports=["ExcelQuickSearch · CPU / GPU 批量比对独立测试 1.0",new Date().toLocaleString(),
+    "目标 "+n+" 行，每批 "+k+" 个编号，首次 1 轮，重复 "+loops+" 轮。每批 "+k*0.8+" 个命中，"+k*0.2+" 个未命中。",
+    "WebGPU 设备  "+(info.name||"不可用")+(info.software?"（软件适配器）":""),
+    "显卡缓冲区申请量  "+(info.mb?info.mb.toFixed(2)+" MiB":"—"),
+    "浏览器线程提示数  "+(navigator.hardwareConcurrency||"未知")+"，CPU 测试使用单个 JS 工作线程。",
+    "浏览器  "+(navigator.userAgent.match(/(?:Edg|Chrome)\/[\d.]+/g)||["未知"]).join(" · "),
+    "页面曾进入后台  "+(background?"是，请前台重测":"否")]
+  for(const [id,r] of Object.entries({hash,binary,gpu})){
+    const cells=byId(id).querySelectorAll("td")
+    if(!r){
+      cells[3].textContent="未运行"
+      reports.push("GPU 未完成  "+info.error)
+      continue
+    }
+    const median=r.costs.slice(1).sort((a,b)=>a-b)[loops>>1]
+    const first=r.prep+r.costs[0]
+    const valid=(loops+1)*k
+    times.push({id,first,median,cells})
+    ;[elapsed(r.prep),elapsed(first),elapsed(median),"通过"].forEach((v,i)=>cells[i].textContent=v)
+    reports.push("",names[id]+" · "+valid.toLocaleString()+" 项计数全部通过",
+       "准备 "+elapsed(r.prep)+" ms，首次合计 "+elapsed(first)+" ms，重复中位 "+elapsed(median)+" ms",
+       "首轮及各轮查询（ms）  "+r.costs.map(elapsed).join(" / "))
+  }
+  const ready=gpu&&!info.software&&!background
+  let summary=background?"测试期间页面进入后台，请保持前台重测。":!gpu?"已完成两项 CPU 测试，显卡测试未完成。":info.software?"软件适配器通过计算核验。此结果不能代表你的独立显卡。":""
+  if(ready){
+    for(const [key,col,title] of [["first",1,"首次"],["median",2,"重复"]]){
+      const [best,second]=[...times].sort((a,b)=>a[key]-b[key])
+      if(second[key]-best[key]<Math.max(.2,best[key]*.05))summary+=title+"差距较小。"
+      else{
+        summary+=title+"用时最短的是 "+names[best.id]+"（"+elapsed(best[key])+" ms）。"
+        best.cells[col].className="best"
+      }
+    }
+  }
+  reports.push("",summary,"合成整数键，CPU 与 GPU 分别准备。显卡用时含上传与读回。未测 Excel、SQLite 或桌面程序。")
+  byId("report").textContent=reports.join("\n")
+  byId("outcome").textContent=summary
+  byId("adapter").textContent=(info.name?"设备信息  "+info.name+"。":"")+(info.error||"请确认设备信息与预期显卡相符。")
+  byId("copy").disabled=byId("save").disabled=false
+  finish()
+  setStatus(gpu?"测试完成 · 三种方法已逐行验证":"CPU 测试完成 · 请查看下方设备信息","done",100)
+}
+document.addEventListener("visibilitychange",()=>{if(active&&document.hidden)background=true})
+byId("run").onclick=()=>{
+  if(active){fail("测试已停止。");return}
+  const params={n:+byId("rows").value,k:+byId("probes").value,loops:+byId("loops").value}
+  for(const td of document.querySelectorAll("td")){td.className="";td.textContent="—"}
+  for(const s of document.querySelectorAll("select"))s.disabled=true
+  byId("copy").disabled=byId("save").disabled=true
+  byId("outcome").textContent="测试中，请保持页面在前台。"
+  byId("adapter").textContent=""
+  byId("report").textContent="测试中"
+  byId("copyState").textContent="仅测试合成编号的匹配与计数。"
+  byId("run").textContent="停止测试"
+  active=true
+  background=document.hidden
+  setStatus("准备中…","running",1)
+  try{
+    const uri=URL.createObjectURL(new Blob([byId("bench").textContent],{type:"text/javascript"}))
+    worker=new Worker(uri)
+    URL.revokeObjectURL(uri)
+    worker.onmessage=({data})=>{
+      if(data.failure)fail(data.failure)
+      else if(data.result)show(data.result,params)
+      else setStatus(data.label,"running",data.percent)
+    }
+    worker.onerror=e=>fail(e.message||"工作线程启动失败。请用 Edge 或 Chrome 打开本地文件。")
+    timeout=setTimeout(()=>fail("测试已超时，请尝试较少行数。"),120000)
+    worker.postMessage(params)
+  }catch(e){fail(String(e.message||e))}
+}
+byId("copy").onclick=async()=>{
+  try{
+    await navigator.clipboard.writeText(byId("report").textContent)
+    byId("copyState").textContent="报告已复制。"
+  }catch{
+    byId("report").parentElement.open=true
+    const range=document.createRange()
+    range.selectNodeContents(byId("report"))
+    getSelection().removeAllRanges();getSelection().addRange(range)
+    byId("copyState").textContent="已选中报告，请按 Ctrl+C 复制。"
+  }
+}
+byId("save").onclick=()=>{
+  const a=document.createElement("a")
+  a.href=URL.createObjectURL(new Blob(["\uFEFF",byId("report").textContent],{type:"text/plain;charset=utf-8"}))
+  a.download="ExcelQuickSearch-CPU-GPU.txt"
+  a.click()
+  setTimeout(()=>URL.revokeObjectURL(a.href),1000)
+}
+</script>
+</html>
