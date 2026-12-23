@@ -1,0 +1,74 @@
+.version-grid {
+  display:flex; flex-direction:column; min-height:0; min-width:0; flex:1;
+  background:var(--base); overflow:hidden; border:1px solid var(--line); border-radius:8px;
+}
+.version-grid .vg-bar {padding:5px 8px; flex:none; flex-wrap:wrap; gap:4px 8px}
+.version-grid .vg-bar button.bare {height:27px; max-width:min(270px,55%); color:var(--green); padding-inline:5px}
+.version-grid .vg-bar button:enabled {cursor:help}
+.version-grid .vg-bar button:disabled {color:var(--muted); opacity:1}
+.version-grid .vg-legend {margin-left:auto; gap:3px; white-space:nowrap}
+.version-grid .vg-legend span {padding:3px 8px; font-size:12px; border-radius:4px}
+.version-grid .vg-scroll {flex:1; overflow:auto; min-height:0; isolation:isolate; scroll-padding:36px 0 0 80px}
+.version-grid th,.version-grid td {padding:0; border-color:var(--line); height:35px; max-width:240px}
+.version-grid th {padding-inline:10px}
+.version-grid thead th {position:sticky; top:0; z-index:2; box-shadow:0 1px var(--line)}
+.version-grid tr>th:first-child {
+  position:sticky; left:0; z-index:1; width:1%; text-align:center;
+  background:var(--slate); border-right:1px solid var(--line);
+}
+.version-grid thead tr>th:first-child {z-index:3}
+.version-grid tbody tr td {background:var(--base)}
+.version-grid tbody tr:hover td {background:var(--hover)}
+.version-grid td>.clip {display:block; padding-inline:10px}
+.version-grid td button {
+  display:flex; cursor:help; width:100%; max-width:240px; height:35px;
+  padding:0 10px; justify-content:space-between; gap:12px; color:inherit;
+  font-weight:400; border:0; border-radius:0; background:transparent;
+}
+.version-grid td button b {font-size:11px; flex:none; font-weight:600}
+.version-grid td button:hover:enabled,.version-grid td button[aria-describedby],.version-grid td button:focus-visible {
+  color:inherit; background:transparent; outline:2px solid currentColor; outline-offset:-2px;
+}
+.version-grid .vg-state {padding:2px 6px; color:var(--muted); font-weight:500; border-radius:4px}
+.version-grid .vg-state.changed {color:#205997; background:#deedff}
+.version-grid .vg-state.added {color:var(--green); background:var(--soft)}
+.version-grid .vg-state.removed {color:#952b30; background:#ffe6e6}
+.version-grid .vg-state.ambiguous {color:#784408; background:#ffedc7}
+.version-grid .vg-past .clip {text-decoration:line-through; opacity:.8}
+.version-grid [data-heat="1"],.version-grid tbody tr td[data-heat="1"] {background:#e2f0ff; color:#204a75}
+.version-grid [data-heat="2"],.version-grid tbody tr td[data-heat="2"] {background:#a8d2ff; color:#103c66}
+.version-grid [data-heat="3"],.version-grid tbody tr td[data-heat="3"] {background:#326eb7; color:white}
+.version-grid [data-heat="4"],.version-grid tbody tr td[data-heat="4"] {background:#153e75; color:white}
+[data-theme=dark] .version-grid [data-heat="1"] {background:#48759e; color:white}
+[data-theme=dark] .version-grid [data-heat="2"] {background:#335e91; color:white}
+[data-theme=dark] .version-grid [data-heat="3"] {background:#234575; color:white}
+[data-theme=dark] .version-grid [data-heat="4"] {background:#102b53; color:white}
+
+.vg-timeline {
+  position:fixed; z-index:1000; width:min(348px,calc(100vw - 16px)); max-height:min(490px,76vh);
+  overflow:auto; overscroll-behavior:contain; overflow-wrap:anywhere; white-space:normal;
+  border:1px solid var(--line); border-radius:10px; background:var(--base); font-size:13px;
+  box-shadow:0 8px 32px #122d3b2b,0 2px 5px #132f4012;
+}
+.vg-timeline:focus-visible {outline:2px solid var(--green)}
+.vg-timeline .vg-title {padding:11px 14px 9px; background:var(--wash); border-bottom:1px solid var(--line)}
+.vg-timeline .vg-title strong {display:block; max-height:3em; overflow:hidden; margin-bottom:2px}
+.vg-timeline .vg-title div {font-weight:600; color:var(--green)}
+.vg-timeline small {white-space:normal; font-size:11px}
+.vg-timeline ol {padding:14px 14px 14px 19px; margin:0; list-style:none}
+.vg-timeline li {position:relative; padding-left:14px}
+.vg-timeline li:not(:last-child) {padding-bottom:13px}
+.vg-timeline li:not(:last-child)::before {
+  content:""; position:absolute; top:10px; bottom:-10px; left:0; width:1px; background:var(--line);
+}
+.vg-timeline li::after {
+  content:""; position:absolute; left:-4px; top:5px; width:9px; height:9px;
+  border-radius:50%; background:var(--green); box-shadow:0 0 0 2px var(--base);
+}
+.vg-timeline li .line {justify-content:space-between; margin-bottom:2px}
+.vg-timeline li .line b {flex:none}
+.vg-timeline li .line small {text-align:right}
+.vg-timeline .vg-dates {display:grid; color:var(--muted); margin-top:4px; font-size:12px}
+.vg-timeline .vg-values {white-space:pre-wrap}
+.vg-timeline .vg-values span {color:var(--muted)}
+.vg-timeline .vg-values strong {color:var(--green)}

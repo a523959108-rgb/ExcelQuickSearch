@@ -79,7 +79,20 @@ export type Scope = {
 }
 export type GroupBy = 'schema' | 'sheet' | 'union'
 export type MatchMode = 'contains' | 'exact'
+export type VersionBlock = SheetRef & {block:string}
+export type VersionSource = VersionBlock & {
+  workspaceId: Id, file: string, path: string, rows: number, headers: string[],
+  keyColumns: string[], createdMs: number | null, modifiedMs: number
+}
+type ChangeCounts = {changedCells: number, added: number, removed: number}
+export type VersionPage = {
+  revision: number, headers: string[], total: number,
+  stats: ChangeCounts & {changes: number, ambiguous: number, byVersion: ChangeCounts[]},
+  rows: {key: string, status: 'same'|'changed'|'added'|'removed'|'ambiguous',
+    rowNumbers: (number|null)[], cells: {count: number, values: (string|null)[]}[]}[]
+}
 export type SearchReq = Scope & {
+  linkedCell?: {source: SheetRef, column: string, value: string, matchMode: MatchMode, targets?: string[]},
   query: string, groupBy: GroupBy, matchMode?: MatchMode, aliasSet?: string,
   enhancements?: Enhancement[],
   searchFormulas?: boolean
@@ -199,6 +212,9 @@ export interface Commands {
   revoke_protected_source: Cmd<{sessionId: Id}, void>
 
   search_rows: Cmd<SearchReq, Result>
+  version_catalog: Cmd<{revision?: number}, VersionSource[]>
+  versions: Cmd<{revision?: number, sources: VersionBlock[], keys: string[], offset: number,
+    limit: number, filter?: string, changesOnly?: boolean}, VersionPage>
   set_batch_mode: Cmd<{mode: BatchMode}, {lastBatchMode: BatchMode}>
   batch_search: Cmd<BatchReq, BatchResult>
   refine_query: Cmd<{ref: QueryRef, rules: ViewRule[]}, Result>

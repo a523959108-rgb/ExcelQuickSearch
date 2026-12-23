@@ -22,8 +22,14 @@
     "active": true, "targets": ["nsis"],
     "icon": ["icons/icon.png", "icons/icon.ico"],
     "windows": {
+      "allowDowngrades": false,
       "webviewInstallMode": {"type": "downloadBootstrapper", "silent": true},
-      "nsis": {"installMode": "currentUser", "languages": ["SimpChinese","English"], "displayLanguageSelector": true}
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["SimpChinese", "English"],
+        "displayLanguageSelector": false,
+        "installerHooks": "windows/update.nsh"
+      }
     }
   }
 }

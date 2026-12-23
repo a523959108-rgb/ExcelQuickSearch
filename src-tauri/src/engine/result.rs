@@ -1,5 +1,6 @@
 //! Version-bound results. Indexes select candidate rows. Cell-level checks precede pagination.
 mod layout;
+mod linked;
 use super::*;
 use std::cmp::Ordering as Cmp;
 use std::rc::Rc;
@@ -478,17 +479,18 @@ pub(super) fn run_with(
     let task = ticket();
     let (db, rev) = revision(c, a)?;
     let pref = manage::prefs(c)?;
+    let linked = linked::LinkedCell::parse(a)?;
     let mut batch = if a["entries"].is_array() {
         Some(batch::Batch::new(a)?)
     } else {
         None
     };
-    let q = Query::parse(if batch.is_some() {
+    let q = Query::parse(if batch.is_some() || linked.is_some() {
         ""
     } else {
         text(&a["query"])
     })?;
-    let extended = batch.is_none() && !list(&a["enhancements"]).is_empty();
+    let extended = batch.is_none() && linked.is_none() && !list(&a["enhancements"]).is_empty();
     let by_source = text(&a["groupBy"]) == "sheet";
     let mut layout = layout::Layout::new(a)?;
     let display = matches!(op, "search" | "batch");
@@ -518,7 +520,9 @@ pub(super) fn run_with(
     let mut result_ids = Vec::new();
     let offset = a["offset"].as_u64().unwrap_or_default() as usize;
     let limit = a["limit"].as_u64().unwrap_or(200).clamp(1, 1000) as usize;
-    let mut grams = if extended || yes(&a["searchFormulas"]) {
+    let mut grams = if let Some(cell) = &linked {
+        cell.fts()
+    } else if extended || yes(&a["searchFormulas"]) {
         None
     } else if let Some(b) = &batch {
         b.fts()
@@ -556,6 +560,9 @@ pub(super) fn run_with(
     }
     if !a["workspaceId"].is_null() && number(&a["workspaceId"])? != 0 {
         restrictions.push(format!("a.workspace_id={}", number(&a["workspaceId"])?))
+    }
+    if let Some(cell) = &linked {
+        cell.restrict(c, &a["sheetScope"], &mut restrictions, &mut params)?;
     }
     // Resolve file and sheet as a pair. Equal names in different workbooks
     // are distinct even when several files are being searched at once.
@@ -673,6 +680,10 @@ pub(super) fn run_with(
             let reference = if detail_page { h.id as usize } else { count };
             if !b.accepts(&mut h, a, &pref, reference) || (!gathering && (detail_page || only_main))
             {
+                continue;
+            }
+        } else if let Some(cell) = &linked {
+            if !cell.accepts(&mut h, &pref, a) {
                 continue;
             }
         } else if !q.accepts(&mut h, &pref, a, false) {
@@ -842,6 +853,8 @@ pub(super) fn run_with(
             let mut h = read(rows.next()?.ok_or("所选行已更新")?, by_source)?;
             if let Some(b) = &mut recheck {
                 b.accepts(&mut h, a, &pref, 0);
+            } else if let Some(cell) = &linked {
+                cell.accepts(&mut h, &pref, a);
             } else {
                 q.accepts(&mut h, &pref, a, false);
             }

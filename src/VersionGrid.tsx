@@ -1,0 +1,210 @@
+import {useEffect, useId, useLayoutEffect, useRef, useState, type MouseEventHandler, type ReactNode} from "react"
+import {createPortal} from "react-dom"
+import {History} from "lucide-react"
+import {num, type Source} from "./data"
+import "./VersionGrid.css"
+
+export type VersionSource=Source & {modifiedMs:number;createdMs:number|null}
+type VersionStats={changedCells:number;added:number;removed:number}
+type VersionRow={
+  key:string
+  status:"same"|"changed"|"added"|"removed"|"ambiguous"
+  rowNumbers:(number|null)[]
+  cells:{count:number;values:(string|null)[]}[]
+}
+export type VersionPage={
+  revision:number;headers:string[];total:number
+  stats:VersionStats & {changes:number;ambiguous:number;byVersion:VersionStats[]}
+  rows:VersionRow[]
+}
+type Props={page:VersionPage;sources:VersionSource[];keys:string[];orderBy?:"created"|"modified"|"manual"}
+type Target={anchor:HTMLButtonElement;cell?:{row:VersionRow;column:number}}
+const labels={same:"未变",changed:"修改",added:"新增",removed:"删除",ambiguous:"待核对"}
+const shades=["1 次","2 次","3–4 次","≥ 5 次"]
+const clock=new Intl.DateTimeFormat("zh-CN",{year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit",hourCycle:"h23"})
+const time=(ms:number|null)=>ms&&ms>0&&Number.isFinite(new Date(ms).getTime())?ms:0
+const date=(ms:number|null)=>time(ms)?clock.format(time(ms)):"日期未知"
+const heat=(n:number)=>n>=5?4:n>=3?3:n
+const valueText=(v:string|null)=>v===null?"缺失":v===""?"空值":v
+const changed=(a:string|null,b:string|null)=>a!==null&&b!==null&&a!==b
+
+function RowState({row,sources}:{row:VersionRow;sources:VersionSource[]}){
+  const i=row.status==="ambiguous"?row.rowNumbers.findIndex(n=>n!==null):-1
+  const source=sources[i]
+  return <th scope="row" title={source?source.file+" · "+source.sheet+" · 第 "+row.rowNumbers[i]+" 行":row.key}>
+    <span className={"vg-state "+row.status}>{labels[row.status]}</span>
+    {source&&<small> V{i+1} · 第 {row.rowNumbers[i]} 行</small>}
+  </th>
+}
+
+function structure(sources:VersionSource[],i:number){
+  if(!i)return false
+  const a=sources[i-1].headers,b=new Set(sources[i].headers)
+  return a.length!==b.size||a.some(c=>!b.has(c))
+}
+
+function Timeline({page,sources,orderBy,target,id,keep,leave,close}:Omit<Props,"keys">&{
+  target:Target;id:string;keep:()=>void;leave:()=>void;close:()=>void
+}){
+  const card=useRef<HTMLDivElement>(null)
+  const placement=useRef<DOMRect>()
+  const {anchor,cell}=target
+  const values=cell?.row.cells[cell.column].values
+  const sortTime=(s:VersionSource)=>orderBy==="created"?time(s.createdMs)||time(s.modifiedMs):time(s.modifiedMs)
+  const steps=sources.map((s,i)=>({s,i,stats:page.stats.byVersion[i]}))
+    .filter(({i,stats})=>i>0&&(values?changed(values[i-1],values[i]):stats&&
+      (stats.changedCells||stats.added||stats.removed||structure(sources,i))))
+  if(orderBy!=="manual")steps.sort((a,b)=>(sortTime(a.s)||Infinity)-(sortTime(b.s)||Infinity)||a.i-b.i)
+  const latest=steps.at(-1)
+  const order=orderBy==="manual"?"手动顺序":orderBy==="modified"?"最后修改时间":"创建时间"
+  const title=cell?page.headers[cell.column]+" · "+cell.row.key:sources.at(-1)?.sheet
+  useLayoutEffect(()=>{
+    const el=card.current!
+    const rect=anchor.getBoundingClientRect()
+    placement.current=rect
+    el.style.maxHeight=""
+    const {offsetWidth:w,offsetHeight:h}=el
+    const width=window.innerWidth,height=window.innerHeight
+    let left=rect.right+4,top=rect.top+(rect.height-h)/2
+    if(left+w>width-8){
+      left=rect.left-w-4
+      if(left<8){
+        left=rect.left+(rect.width-w)/2
+        const above=rect.top-12,below=height-rect.bottom-12
+        el.style.maxHeight=Math.max(above,below)+"px"
+        top=below>=above?rect.bottom+4:rect.top-el.offsetHeight-4
+      }
+    }
+    el.style.left=Math.max(8,Math.min(left,width-w-8))+"px"
+    el.style.top=Math.max(8,Math.min(top,height-el.offsetHeight-8))+"px"
+    el.scrollTop=0
+    anchor.setAttribute("aria-describedby",id)
+    return ()=>anchor.removeAttribute("aria-describedby")
+  },[target,id])
+  useEffect(()=>{
+    function escape(e:KeyboardEvent){
+      if(e.key!=="Escape")return
+      e.preventDefault();e.stopPropagation()
+      if(card.current?.contains(document.activeElement))anchor.focus({preventScroll:true})
+      close()
+    }
+    function scroll(e:Event){
+      if(card.current?.contains(e.target as Node))return
+      // Keyboard focus can queue a scroll event before the card is positioned.
+      const rect=anchor.getBoundingClientRect()
+      if(rect.left!==placement.current?.left||rect.top!==placement.current?.top)close()
+    }
+    window.addEventListener("keydown",escape,true)
+    window.addEventListener("scroll",scroll,true)
+    window.addEventListener("resize",close)
+    return ()=>{
+      window.removeEventListener("keydown",escape,true)
+      window.removeEventListener("scroll",scroll,true)
+      window.removeEventListener("resize",close)
+    }
+  },[anchor,close])
+  return createPortal(<div id={id} ref={card} role="region" aria-label="修改时间轴" className="vg-timeline" tabIndex={-1}
+    onMouseEnter={keep} onMouseLeave={leave} onFocus={keep} onBlur={leave}>
+    <div className="vg-title"><strong>{title}</strong>
+      {latest&&<div>最近变化 · V{latest.i+1}　{orderBy==="manual"?"":date(sortTime(latest.s))}</div>}
+      <small>按{order}排列 · 本机文件属性（本地时区）<br/>下载时间可能影响日期，实际在线编辑时刻未知</small>
+    </div>
+    <ol>{steps.map(({s,i,stats})=><li key={i}>
+      <div className="line"><b>V{i} → V{i+1}</b><small>{s.file} · {s.sheet}{cell?" · 第 "+cell.row.rowNumbers[i]+" 行":""}</small></div>
+      {values&&cell?<div className="vg-values">
+        <span>{valueText(values[i-1])}</span> → <strong>{valueText(values[i])}</strong>
+        {values[i]===values[0]&&<small> 已还原</small>}
+      </div>:<div>修改 {num(stats.changedCells)} 格 · 新增 {num(stats.added)} 行 · 删除 {num(stats.removed)} 行
+        {structure(sources,i)&&" · 列有增删"}</div>}
+      <div className="vg-dates">
+        <span>本地创建　{date(s.createdMs)}{orderBy==="created"&&!time(s.createdMs)&&!!time(s.modifiedMs)&&"（按修改时间排序）"}</span>
+        <span>最后修改　{date(s.modifiedMs)}</span>
+      </div>
+    </li>)}</ol>
+  </div>,anchor.closest("dialog")??document.body)
+}
+
+function useTimeline({page,sources,orderBy="created"}:Omit<Props,"keys">){
+  const id=useId()
+  const [target,show]=useState<Target>()
+  const timer=useRef<number>()
+  function keep(){window.clearTimeout(timer.current)}
+  function close(){keep();show(undefined)}
+  function leave(){keep();timer.current=window.setTimeout(close,200)}
+  useEffect(()=>{close();return keep},[page])
+  function trigger(cell?:Target["cell"]){
+    return {
+      onMouseEnter:({currentTarget:anchor}:{currentTarget:HTMLButtonElement})=>{
+        keep()
+        timer.current=window.setTimeout(()=>show({anchor,cell}),250)
+      },
+      onMouseLeave:leave,
+      onFocus:({currentTarget:anchor}:{currentTarget:HTMLButtonElement})=>{keep();show({anchor,cell})},
+      onBlur:leave,
+      onClick:({currentTarget:anchor,detail}:{currentTarget:HTMLButtonElement;detail:number})=>{
+        keep()
+        show({anchor,cell})
+        if(detail===0)window.requestAnimationFrame(()=>document.getElementById(id)?.focus({preventScroll:true}))
+      }
+    }
+  }
+  const card=target&&<Timeline key={target.cell?target.cell.column+"-"+target.cell.row.key:"sheet"} id={id} target={target}
+    sources={sources} page={page} orderBy={orderBy} keep={keep} leave={leave} close={close}/>
+  return {trigger,card,close}
+}
+
+function hasChanges(page:VersionPage,sources:VersionSource[]){
+  return page.stats.changedCells+page.stats.added+page.stats.removed>0||sources.some((_,i)=>structure(sources,i))
+}
+
+export function VersionTimelineButton({page,sources,orderBy,children,onClick}:Omit<Props,"keys">&{
+  children?:ReactNode;onClick?:MouseEventHandler<HTMLButtonElement>
+}){
+  const {trigger,card,close}=useTimeline({page,sources,orderBy})
+  const enabled=hasChanges(page,sources)
+  const sheet=sources.at(-1)?.sheet
+  const events=enabled?trigger():undefined
+  return <>
+    <button type="button" className="bare" disabled={!enabled&&!onClick} aria-label={onClick?undefined:sheet+" 修改时间轴"} {...events}
+      onClick={onClick?e=>{close();onClick(e)}:events?.onClick}>
+      {children??<><History/><strong className="clip">{sheet}</strong></>}
+    </button>
+    {card}
+  </>
+}
+
+export function VersionGrid({page,sources,keys,orderBy="created"}:Props){
+  const {trigger,card}=useTimeline({page,sources,orderBy})
+  const columns=page.headers.map((name,index)=>({name,index,key:keys.includes(name)}))
+    .sort((a,b)=>Number(b.key)-Number(a.key))
+  return <div className="version-grid">
+    <div className="vg-bar line">
+      <VersionTimelineButton page={page} sources={sources} orderBy={orderBy}/>
+      <small className="grow clip">{hasChanges(page,sources)?"悬停查看修改时间轴":"无可确认的修改"}</small>
+      <div className="line vg-legend">{shades.map((text,i)=><span key={text} data-heat={i+1}>{text}</span>)}</div>
+    </div>
+    <div className="vg-scroll">
+      {!page.rows.length?<p className="center">当前条件下没有记录</p>:<table aria-label="版本差异">
+        <thead><tr><th>状态</th>{columns.map(c=>
+          <th scope="col" key={c.index} title={c.name} className={c.key?"accent":""}>{c.name}</th>)}</tr></thead>
+        <tbody>{page.rows.map((row,r)=><tr key={r}>
+          <RowState row={row} sources={sources}/>
+          {columns.map(({name,index})=>{
+            const cell=row.cells[index]
+            const last=cell.values.at(-1)
+            const past=last===null
+            const value=past?cell.values.slice().reverse().find(v=>v!==null):last
+            const label=value==null?"—":valueText(value)
+            const missing=past&&row.status!=="ambiguous"&&value!=null
+            return <td key={index} data-heat={heat(cell.count)} className={missing?"vg-past":""}>
+              {cell.count>0?<button type="button" aria-label={row.key+" "+name+" "+(missing?"最新版缺失，历史值 ":"")+label+" 修改 "+cell.count+" 次"} {...trigger({row,column:index})}>
+                <span className="clip">{label}</span><b>{num(cell.count)} 次</b>
+              </button>:<span className="clip" title={missing?"最新版缺失 · "+label:label}>{label}</span>}
+            </td>
+          })}
+        </tr>)}</tbody>
+      </table>}
+    </div>
+    {card}
+  </div>
+}

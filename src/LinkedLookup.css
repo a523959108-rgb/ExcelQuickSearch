@@ -1,0 +1,18 @@
+.linked-heading{gap:12px;padding:0 14px;height:38px;border-radius:8px;background:var(--wash);border:1px solid var(--line)}
+.linked-heading strong:first-child{flex:none}
+.linked-heading small{max-width:28%}
+.linked-heading span{color:var(--muted)}
+.linked-heading span.grow{color:var(--green);font-weight:600}
+.linked-left{flex:none;min-width:340px;max-width:calc(100% - 490px);display:flex;flex-direction:column;min-height:0;overflow:hidden;background:var(--base);padding:8px 10px 8px 16px}
+.linked-select{margin:0 0 8px;gap:6px}
+.linked-select select{height:30px;text-overflow:ellipsis}
+.linked-divider{display:flex;justify-content:center;align-items:center;cursor:col-resize;flex:none;touch-action:none;width:8px;background:var(--quiet);color:var(--muted);border-inline:1px solid var(--line)}
+.linked-divider:is(:hover,:focus-visible,:active){background:var(--soft);color:var(--green);border-color:var(--green)}
+.linked-work .group header,.linked-work .resultbar{flex-wrap:wrap;height:auto;min-height:36px}
+.linked-work .stage{padding-left:10px}
+.linked-fields,.linked-tree .sheet-tree{width:100%;height:min(45vh,390px);border:1px solid var(--line);border-radius:7px;margin-top:10px}
+.linked-fields{overflow-y:auto;padding:7px}
+.linked-fields label{padding:6px 8px;border-radius:5px}
+.linked-fields label:hover{background:var(--wash)}
+.linked-fields label:has(:checked){background:var(--soft);color:var(--green)}
+@media(max-width:1150px){.global:has(.brand){gap:6px}.global button:not(.icon){padding-inline:8px;gap:4px}}

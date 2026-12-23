@@ -7,6 +7,10 @@ type Tab={id:number;view:View;offset:number;choice:Choice;dirty?:boolean;renamed
 const blankStats:Stats={files:0,rows:0,roots:[],issues:[],skipped:0,updated:0}
 let next=0
 const tab=(view=standard):Tab=>({id:++next,view,offset:0,choice:clearChoice(),renamed:view.title!==standard.title&&view.title!==view.query.query})
+function currentLookup(view:View,revision?:number):View{
+ if(!view.lookup?.selected||view.lookup.selected.revision===revision)return view
+ return {...view,lookup:{...view.lookup,selected:undefined},query:{...view.query,linkedCell:undefined,filters:undefined}}
+}
 export const single=(q:Query,query:string):Query=>{
  const {entries,returnColumns,columnFilter,matchMode,mode,part,filters,sort,...rest}=q
  return {...rest,query}
@@ -22,6 +26,7 @@ export function useEvent<T>(event:string,callback:(data:T)=>void){
 export function useDesk(problem:(s:string)=>void,notify:(s:string)=>void){
  const [pref,setPref]=useState(defaults),[stats,setStats]=useState(blankStats)
  const [catalog,sources]=useState<Source[]>([]),[stamp,time]=useState(0)
+ const [catalogRevision,setCatalogRevision]=useState<number>()
  const [snapshots,snap]=useState<Record<Kind,Hit[]>>({pin:[],collection:[]})
  const [progress,report]=useState<Progress>(),[pending,setPending]=useState(false)
  const [tabs,setTabs]=useState(()=>[tab()]),[active,activate]=useState(0),[closed,keep]=useState<Tab>()
@@ -33,7 +38,7 @@ export function useDesk(problem:(s:string)=>void,notify:(s:string)=>void){
  const serial=useRef(Promise.resolve()),version=useRef(0)
  const columns=useRef<Record<string,string[]>>({})
  const seqSnap=useRef(0)
- const scope={...query,dbId,enhancements:query.entries?[]:pref.enhancements}
+ const scope={...query,dbId,enhancements:query.entries||view.lookup?[]:pref.enhancements}
  const args={...scope,revision}
  const waiting=input!==query.query||ime
  function action(job:()=>Promise<unknown>){void job().catch(e=>problem(String(e)))}
@@ -49,31 +54,28 @@ export function useDesk(problem:(s:string)=>void,notify:(s:string)=>void){
  function create(v=newView()){
   const t=tab(v);setTabs(ts=>[...ts,t]);navigate(t)
  }
- function restore(){if(closed){create(closed.view);keep(undefined)}}
+ function restore(){if(closed){create(currentLookup(closed.view,catalogRevision));keep(undefined)}}
  function remove(t:Tab){
   keep(t)
   const next=tabs.filter(x=>x!==t)
   if(!next.length)next.push(tab(newView()))
   setTabs(next);if(current===t)navigate(next[Math.max(0,tabs.indexOf(t)-1)])
  }
- function revise(){
-  setTabs(ts=>ts.map(t=>({...t,revision:undefined,expired:false,offset:0,choice:clearChoice(),dirty:t.id!==current.id})))
-  bump(n=>n+1)
- }
  const patch:Patch=changes=>{
   setPref(prev=>({...prev,...changes}))
   serial.current=serial.current.then(async()=>{
    await engine("set",{dbId,...changes})
-   if(changes.aliases||changes.pinyin||changes.abbr)revise()
+   // Dictionary edits can advance the same index revision as a file sync.
+   if(changes.aliases||changes.pinyin||changes.abbr)refreshData(true)
   }).catch(e=>problem("偏好未保存 · "+String(e)))
  }
  function remember(v=view){
   if(pref.noHistory||v.query.entries||!v.query.query.trim())return
   if(JSON.stringify(v.query)!==JSON.stringify(pref.recent[0]?.query))patch({recent:[v,...pref.recent].slice(0,50)})
  }
- function apply(q:Query,clear=false,record=false){
+ function apply(q:Query,clear=false,record=false,lookup=view.lookup){
   const name=q.entries?"批量 · "+q.entries.length:q.query.trim()||standard.title
-  const v={...view,query:q,title:current.renamed?view.title:name}
+  const v={...view,lookup,query:q,title:current.renamed||lookup?view.title:name}
   type(q.query);update({view:v,offset:0,...clear?{choice:clearChoice(),revision:undefined,expired:false}:{}})
   if(record)remember(v)
   if(q===query)bump(n=>n+1)
@@ -88,10 +90,10 @@ export function useDesk(problem:(s:string)=>void,notify:(s:string)=>void){
  },[input,ime,current.id,waiting])
  useEffect(()=>{
   if(!loaded)return
-  const saved=tabs.filter(t=>!t.view.query.entries)
+  const saved=tabs.filter(t=>!t.view.query.entries&&!t.view.lookup)
   const views=saved.map(t=>t.view)
-  // Don't persist batch inputs. Restore their display mode in a fresh view.
-  const activeView=saved.indexOf(current)
+  // Clicked cells and batch inputs are transient. Keep ordinary tabs intact.
+  const activeView=current.view.lookup?Math.max(0,saved.length-1):saved.indexOf(current)
   if(JSON.stringify(views)!==JSON.stringify(pref.views)||activeView!==pref.activeView||query.groupBy!==pref.groupBy)
    patch({views,activeView,groupBy:query.groupBy})
  },[tabs,active,loaded])
@@ -105,8 +107,10 @@ export function useDesk(problem:(s:string)=>void,notify:(s:string)=>void){
    const id=++version.current
    const [s,c,ws]=await Promise.all([invoke<Stats>("stats"),engine<Source[]>("catalog"),engine<{revision:number;roots:{lastScanMs:number}[]}>("workspaces")])
    if(id!==version.current)return
-   setStats(s);sources(c);time(Math.max(0,...ws.roots.map(w=>w.lastScanMs)))
+   setStats(s);sources(c);setCatalogRevision(ws.revision);time(Math.max(0,...ws.roots.map(w=>w.lastScanMs)))
    if(afterSync)setTabs(ts=>ts.map(t=>{
+    const view=currentLookup(t.view,ws.revision)
+    if(view!==t.view)return {...t,revision:undefined,expired:false,offset:0,choice:clearChoice(),view}
     if(t.revision!==undefined&&t.revision===ws.revision)return t
     const dirty=t.id!==current.id
     // Keep old IDs bound to the original revision until the user explicitly refreshes.
@@ -122,7 +126,7 @@ export function useDesk(problem:(s:string)=>void,notify:(s:string)=>void){
   engine<Partial<UI>>("get").then(saved=>{
    if(!live)return
    const p={...defaults,...saved};setPref(p)
-   const list=p.views.filter(v=>v?.query&&!v.query.entries).map(v=>tab(v))
+   const list=p.views.filter(v=>v?.query&&!v.query.entries&&!v.lookup&&!v.query.linkedCell).map(v=>tab(v))
    if(p.activeView===-1)list.push(tab({...standard,query:{query:"",groupBy:p.groupBy??"schema"}}))
    if(list.length){setTabs(list);navigate(list.at(p.activeView??0)??list[0])}
    else if(p.groupBy)update({view:{...standard,query:{query:"",groupBy:p.groupBy}}})
@@ -151,6 +155,10 @@ export function useDesk(problem:(s:string)=>void,notify:(s:string)=>void){
  }
  useEffect(()=>{
   if(!loaded||waiting)return
+  if(view.lookup&&!query.linkedCell){
+   busy(false);display(undefined);fail("")
+   return
+  }
   if(current.expired){
    busy(false);display(undefined)
    fail("索引已更新，请刷新查询。刷新将返回第一页"+(current.choice.ids.length?"并清除本页签原先勾选的 "+current.choice.ids.length+" 行":"")+"。")
@@ -159,7 +167,7 @@ export function useDesk(problem:(s:string)=>void,notify:(s:string)=>void){
   let live=true
   busy(true);fail("")
   const run=async()=>{
-   const req={...scope,offset:current.offset,limit,revision:current.revision}
+   const req={...scope,offset:current.offset,limit,revision:view.lookup?.selected?.revision??current.revision}
    const mode=query.entries?"batch":"search"
    const fast=!query.entries&&!query.sort&&!current.offset
    let p=await engine<Page>(mode,{...req,quick:fast})
@@ -182,7 +190,7 @@ export function useDesk(problem:(s:string)=>void,notify:(s:string)=>void){
  }
  function flip(offset:number){update({offset});display(undefined)}
  function pick(choice:Choice){if(choice.ids.length)remember();update({choice})}
- return {loaded,startup,pref,patch,stats,stamp,progress,pending,scan,action,catalog,snapshots,resnap,refresh,
+ return {loaded,startup,pref,patch,stats,stamp,progress,pending,scan,action,catalog,catalogRevision,snapshots,resnap,refresh,
   input,type,ime,composing,setQuery,query,view,tabs,current,update,apply,navigate,create,remove,closed,restore,remember,
   pick,page,args,error,running,ms,waiting,flip,cancel,selection}
 }

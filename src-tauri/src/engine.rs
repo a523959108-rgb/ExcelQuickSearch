@@ -4,6 +4,7 @@ mod manage;
 mod query;
 mod result;
 mod snapshot;
+mod versions;
 use crate::parser;
 pub use manage::{exclude, load_rules, save_rules};
 use query::Query;
@@ -687,6 +688,10 @@ fn exec(db: &Path, op: &str, args: &Value) -> Fallible<Value> {
     let mut c = open(db)?;
     revision(&c, args)?;
     match op {
+        "version_catalog" | "versions" => {
+            let tx = c.transaction()?;
+            versions::dispatch(&tx, op, args)
+        }
         "relocate" => {
             manage::dispatch(&mut c, op, args)?;
             drop(c);

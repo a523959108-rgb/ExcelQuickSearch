@@ -727,12 +727,12 @@ fn union_primary_comparison_dedup_export_and_pin_preserve_source() -> Res<()> {
     args["selection"] = json!({"columns":{"union":["城市","编号","负责人"]}});
     let rows = selected(&db, args.clone())?;
     assert_eq!(rows.len(), 300);
-    for chunk in rows.chunks_exact(3) {
-        assert_eq!(chunk[0].sheet, "门店6");
-        assert_eq!(chunk[0].values[0], "杭州");
-        assert_eq!(chunk[0].values[2], "小乔");
-        for other in &chunk[1..] {
-            assert_eq!(other.values, ["北京", &chunk[0].values[1], ""]);
+    for [main, others @ ..] in rows.as_chunks::<3>().0 {
+        assert_eq!(main.sheet, "门店6");
+        assert_eq!(main.values[0], "杭州");
+        assert_eq!(main.values[2], "小乔");
+        for other in others {
+            assert_eq!(other.values, ["北京", &main.values[1], ""]);
             assert_eq!(other.meta["primaryMatch"], "different");
             assert!(list(&other.meta["differentColumns"]).contains(&json!("城市")));
         }
@@ -801,5 +801,223 @@ fn sheet_dedup_respects_primary_source_and_preserves_incomplete_keys() -> Res<()
     assert_eq!(incomplete["total"], 600);
     assert_eq!(incomplete["duplicates"], 0);
     assert_eq!(incomplete["items"][0]["meta"]["primaryMatch"], "empty");
+    Ok(())
+}
+
+#[test]
+fn linked_cell_uses_clicked_value_and_exports_only_matching_details() -> Res<()> {
+    let dir = tempfile::tempdir().map_err(err)?;
+    let src = dir.path().join("客户与合同.xlsx");
+    fs::copy(sample("05_主字段对照/客户与合同.xlsx"), &src).map_err(err)?;
+    let (outputs, db) = database(dir.path());
+    let catalog = command(&db, "catalog", json!({}))?;
+    assert_eq!(list(&catalog).len(), 4);
+    let file = &catalog[0]["fileId"];
+    let source = json!({"fileId":file,"sheet":"客户名录"});
+    let left = command(&db, "search", json!({"query":"","sheetScope":[source]}))?;
+    assert_eq!(left["total"], 2);
+    let first = &left["items"][0];
+    assert_eq!(first["values"][0], "C001");
+    assert_eq!(first["values"][1], "示例青禾科技");
+
+    // A click replaces the right-hand lookup, without adding the left table
+    // to its results. Even an identical backup is visible by default.
+    let mut args = json!({"query":"","groupBy":"sheet","linkedCell":{
+        "source":source,"column":first["headers"][0],"value":first["values"][0],"matchMode":"exact"
+    }});
+    let page = command(&db, "search", args.clone())?;
+    assert_eq!(page["total"], 4);
+    let counts: BTreeMap<_, _> = list(&page["sheetCounts"])
+        .iter()
+        .map(|s| (text(&s["sheet"]), s["count"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(counts, BTreeMap::from([("合同明细", 3), ("合同备份", 1)]));
+
+    args["sheetScope"] = json!([{"fileId":file,"sheet":"合同明细"}]);
+    args["groupBy"] = "schema".into();
+    let contracts = command(&db, "search", args.clone())?;
+    assert_eq!(contracts["total"], 3);
+    assert_eq!(contracts["items"][2]["values"][2], "示例青禾技术");
+    let original = parser::parse(&src)?
+        .into_iter()
+        .find(|b| b.sheet == "合同明细")
+        .unwrap();
+    let mut headers = original.headers.clone();
+    headers.push("工作表".into());
+    args["groupBy"] = "union".into();
+    for (i, expected) in [(0, 3), (1, 2)] {
+        args["linkedCell"]["column"] = first["headers"][i].clone();
+        args["linkedCell"]["value"] = first["values"][i].clone();
+        let page = command(&db, "search", args.clone())?;
+        assert_eq!(page["total"], expected);
+        let matched = json!([first["headers"][i]]);
+        assert!(list(&page["items"])
+            .iter()
+            .all(|h| h["matchedColumns"] == matched));
+        assert_eq!(list(&command(&db, "ids", args.clone())?).len(), expected);
+        let path = outputs.path().join(format!("联查{i}.xlsx"));
+        let exported = round_trip(&db, &path, &args, expected)?;
+        assert_eq!(exported.len(), 1);
+        let block = &exported[0];
+        assert_eq!(block.headers, headers);
+        assert_eq!(block.rows.len(), expected);
+        for (row, (_, values)) in block.rows.iter().enumerate() {
+            let mut detail = original.rows[row].1.clone();
+            detail.push("合同明细".into());
+            assert_eq!(values, &detail);
+        }
+    }
+    Ok(())
+}
+
+fn version_sources(catalog: &Value, sheet: &str) -> Value {
+    let sources: Vec<_> = list(catalog)
+        .iter()
+        .filter(|s| s["sheet"] == sheet)
+        .collect();
+    assert_eq!(sources.len(), 4);
+    let mut blocks = Vec::new();
+    for (i, s) in sources.into_iter().enumerate() {
+        assert_eq!(s["file"], format!("合同台账_v{}.xlsx", i + 1));
+        blocks.push(json!({"fileId":s["fileId"],"sheet":sheet,"block":s["block"]}));
+    }
+    Value::Array(blocks)
+}
+
+#[test]
+fn version_history_pairs_reordered_rows_and_counts_reverted_values() -> Res<()> {
+    // Git checkouts don't preserve source mtimes. Use explicit times on private copies.
+    let root = tempfile::tempdir().map_err(err)?;
+    for v in (1..=4).rev() {
+        let name = format!("合同台账_v{v}.xlsx");
+        let dst = root.path().join(&name);
+        fs::copy(sample("06_多版本对比").join(name), &dst).map_err(err)?;
+        let date = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + v * 86_400);
+        fs::File::options()
+            .write(true)
+            .open(dst)
+            .and_then(|file| file.set_modified(date))
+            .map_err(err)?;
+    }
+    let (_dir, db) = database(root.path());
+    let info = command(&db, "get", json!({}))?;
+    let mut catalog = command(&db, "version_catalog", json!({"dbId":info["dbId"]}))?;
+    assert_eq!(list(&catalog).len(), 12);
+    catalog
+        .as_array_mut()
+        .unwrap()
+        .sort_by_key(|s| s["modifiedMs"].as_u64().unwrap());
+    assert_eq!(catalog[0]["modifiedMs"], 1_700_086_400_000_u64);
+    let mut args = json!({"dbId":info["dbId"], "revision":info["revision"],
+        "sources":version_sources(&catalog, "合同明细"), "keys":["合同编号"],
+        "offset":0, "limit":50, "changesOnly":false});
+    let page = command(&db, "versions", args.clone())?;
+    assert_eq!(page["revision"], info["revision"]);
+    assert_eq!(
+        page["headers"],
+        json!(["合同编号", "项目名称", "客户编码", "金额（元）"])
+    );
+    assert_eq!(page["total"], 6);
+    assert_eq!(page["stats"]["changedCells"], 3);
+    assert_eq!(page["stats"]["changes"], 6);
+    assert_eq!(page["stats"]["added"], 1);
+    assert_eq!(page["stats"]["removed"], 1);
+    assert_eq!(page["stats"]["ambiguous"], 0);
+    let rows = list(&page["rows"]);
+    assert_eq!(rows.len(), 6);
+    let contract = |id: &str| rows.iter().find(|r| r["key"] == id).unwrap();
+    for (key, status, count, values) in [
+        ("HT-001", "changed", 3, json!(["100", "120", "100", "130"])),
+        ("HT-002", "changed", 2, json!(["200", "220", "200", "200"])),
+        ("HT-003", "changed", 1, json!(["300", "300", "350", "350"])),
+        ("HT-004", "same", 0, json!(["400", "400", "400", "400"])),
+        ("HT-005", "removed", 0, json!(["500", "500", null, null])),
+        ("HT-006", "added", 0, json!([null, "600", "600", "600"])),
+    ] {
+        let row = contract(key);
+        assert_eq!(row["status"], status, "{key}");
+        assert_eq!(row["cells"][3]["count"], count, "{key}");
+        assert_eq!(row["cells"][3]["values"], values, "{key}");
+    }
+    assert_eq!(contract("HT-004")["rowNumbers"], json!([5, 2, 4, 3]));
+    assert_eq!(contract("HT-005")["rowNumbers"], json!([6, 4, null, null]));
+    assert_eq!(contract("HT-006")["rowNumbers"], json!([null, 7, 6, 2]));
+
+    args["changesOnly"] = true.into();
+    let changes = command(&db, "versions", args.clone())?;
+    assert_eq!(changes["total"], 5);
+    assert!(list(&changes["rows"]).iter().all(|r| r["status"] != "same"));
+    args["offset"] = 1.into();
+    args["limit"] = 1.into();
+    let next = command(&db, "versions", args.clone())?;
+    assert_eq!(next["rows"], json!([changes["rows"][1]]));
+    assert_eq!(next["stats"], page["stats"]);
+    args["offset"] = 0.into();
+    args["filter"] = "HT-002".into();
+    let filtered = command(&db, "versions", args.clone())?;
+    assert_eq!(filtered["total"], 1);
+    assert_eq!(filtered["rows"], json!([contract("HT-002")]));
+    assert_eq!(filtered["stats"], page["stats"]);
+    args["revision"] = (-1).into();
+    assert!(command(&db, "versions", args).is_err());
+    Ok(())
+}
+
+#[test]
+fn version_history_resolves_duplicate_keys_and_distinguishes_absence_from_blank() -> Res<()> {
+    let (_dir, db) = database(&sample("06_多版本对比"));
+    let mut catalog = command(&db, "version_catalog", json!({}))?;
+    // Select these files by name, independently of their checkout timestamps.
+    catalog
+        .as_array_mut()
+        .unwrap()
+        .sort_by(|a, b| text(&a["file"]).cmp(text(&b["file"])));
+    let mut args = json!({"sources":version_sources(&catalog, "客户名录"), "keys":[],
+        "offset":0, "limit":50, "changesOnly":false});
+    let stable = command(&db, "versions", args.clone())?;
+    assert_eq!(stable["total"], 3);
+    assert!(list(&stable["rows"]).iter().all(|r| r["status"] == "same"));
+    args["changesOnly"] = true.into();
+    assert_eq!(command(&db, "versions", args.clone())?["total"], 0);
+
+    args["sources"] = version_sources(&catalog, "分期计划");
+    args["changesOnly"] = false.into();
+    args["keys"] = json!(["合同编号"]);
+    let ambiguous = command(&db, "versions", args.clone())?;
+    assert_eq!(ambiguous["stats"]["ambiguous"], 8);
+    assert_eq!(list(&ambiguous["rows"]).len(), 8);
+    assert!(list(&ambiguous["rows"])
+        .iter()
+        .all(|r| r["status"] == "ambiguous"));
+    args["keys"] = json!(["合同编号", "期次"]);
+    let paired = command(&db, "versions", args)?;
+    assert_eq!(paired["total"], 2);
+    assert_eq!(paired["stats"]["ambiguous"], 0);
+    assert_eq!(paired["stats"]["changedCells"], 1);
+    assert_eq!(paired["stats"]["changes"], 1);
+    let col = |name: &str| {
+        list(&paired["headers"])
+            .iter()
+            .position(|h| h == name)
+            .unwrap()
+    };
+    let last = list(&paired["rows"])
+        .iter()
+        .find(|r| r["cells"][col("期次")]["values"][0] == "尾款")
+        .unwrap();
+    assert_eq!(last["rowNumbers"], json!([3, 2, 3, 2]));
+    let cell = |name: &str| &last["cells"][col(name)];
+    assert_eq!(
+        cell("收款状态")["values"],
+        json!(["待收", "待收", "待收", "已收"])
+    );
+    assert_eq!(cell("收款状态")["count"], 1);
+    assert_eq!(
+        cell("经办组")["values"],
+        json!(["华东组", "华东组", null, null])
+    );
+    assert_eq!(cell("回款备注")["values"], json!([null, null, "", ""]));
+    assert_eq!(cell("经办组")["count"], 0);
+    assert_eq!(cell("回款备注")["count"], 0);
     Ok(())
 }
