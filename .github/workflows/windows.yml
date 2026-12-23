@@ -69,16 +69,32 @@ jobs:
           $exe = Resolve-Path 'src-tauri/target/release/ExcelQuickSearch.exe'
           $run = Start-Process -FilePath $exe.Path -ArgumentList '--self-test' -Wait -PassThru
           if ($run.ExitCode -ne 0) { throw 'Executable self-test failed' }
+      - name: Validate one million rows and reconcile 500 IDs
+        run: |
+          python tools/generate_stress.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($encrypted in 0, 1) {
+            $env:EQS_BENCH_ENCRYPTED = "$encrypted"
+            cargo test --manifest-path src-tauri/Cargo.toml --release --features custom-protocol --locked --lib engine::validation::million_rows -- --ignored --exact --nocapture
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
       - name: Prepare downloads
         run: |
           $setup = @(Get-ChildItem 'src-tauri/target/release/bundle/nsis/*-setup.exe')
           if ($setup.Count -ne 1) { throw 'Missing or ambiguous Windows installer' }
           New-Item -ItemType Directory -Path package | Out-Null
           Copy-Item 'src-tauri/target/release/ExcelQuickSearch.exe' package/
-          Copy-Item $setup[0].FullName package/
-          Copy-Item docs/Windows-preview.txt package/
-          Get-ChildItem package/*.exe | ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash)  $($_.Name)" } | Set-Content package/SHA256SUMS.txt -Encoding ascii
+          $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $prefix = "ExcelQuickSearch-$version-x64"
+          Copy-Item $setup[0].FullName "package/$prefix-setup.exe"
+          Copy-Item docs/Windows-guide.txt package/
           "Built from $env:GITHUB_SHA" | Set-Content package/BUILD.txt -Encoding ascii
+          Copy-Item package portable -Recurse
+          Remove-Item "portable/$prefix-setup.exe"
+          New-Item -ItemType File -Path portable/portable.flag | Out-Null
+          Copy-Item samples portable/ -Recurse -Exclude '*.py'
+          Compress-Archive -Path portable/* -DestinationPath "package/$prefix-portable.zip"
+          Get-ChildItem package/* -Include *.exe,*.zip | Sort-Object Name | ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash)  $($_.Name)" } | Set-Content package/SHA256SUMS.txt -Encoding ascii
       - uses: actions/upload-artifact@v6
         with:
           name: ExcelQuickSearch-Windows-x64-${{ github.run_number }}

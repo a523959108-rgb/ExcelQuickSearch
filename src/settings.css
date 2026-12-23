@@ -1,0 +1,34 @@
+dialog:has(.pref-layout){width:min(880px,94vw)}
+.pref-layout{display:grid;grid-template-columns:154px minmax(0,1fr);height:min(560px,66vh);border-top:1px solid var(--line)}
+.pref-layout nav{display:flex;flex-direction:column;gap:5px;border-right:1px solid var(--line);padding:19px 12px 0 0}
+.pref-layout nav button{justify-content:start;border:1px solid transparent;background:none}
+.pref-layout nav button[aria-pressed=true],.password-form button[aria-pressed=true]{color:var(--green);background:var(--soft);font-weight:600}
+.pref-content{min-width:0;overflow:auto;padding:18px 12px 12px 22px}
+.pref-content fieldset{padding:0;margin:0;border:0;min-width:0}
+.pref-content button,.pref-content select{height:31px;padding:0 10px}
+.pref-content p{font-size:12px;margin:0;line-height:1.7}
+.pref-content .path{word-break:break-all}
+.pref-content .line,.pref-content label{flex-wrap:wrap}
+.pref-layout select{max-width:100%}
+.pref-content .filters select{max-width:165px}
+.pref-alert{padding:9px 12px;border-radius:6px;margin:0 0 12px;background:var(--slate)}
+.db-actions,.pref-line>div,.health,.password-form{display:grid;gap:13px;grid-template-columns:minmax(0,1fr)}
+.pref-line{display:grid;grid-template-columns:95px minmax(0,1fr);padding:19px 0;border-top:1px solid var(--line)}
+.pref-line>div{justify-items:start}
+.pref-line .line{width:100%}
+.pref-line:last-child{padding-bottom:0}
+.pref-line:first-child{border:0;padding-top:2px}
+.password-form{margin-top:6px;gap:12px}
+.password-form p{margin:0}
+.password-form .line button{flex:1}
+.password-form button,.password-form input{height:38px}
+.password-form input,.pref-layout input:not([type=checkbox]),.private-view input{padding:7px 10px;font:inherit;border-radius:6px;border:1px solid var(--line);min-width:0}
+.start-actions{position:fixed;bottom:4vh;left:50%;transform:translateX(-50%);display:flex;gap:10px}
+.start-actions button{border:0;background:none;color:var(--green)}
+.root-row,.file-row,.private-row{padding:11px 0;border-bottom:1px solid var(--line)}
+.root-row{display:flex;align-items:center;gap:6px;background:var(--slate);padding:10px;border-radius:7px;border:0}
+.health .file-row{padding-top:0}
+.health small,.root-row small{white-space:normal}
+.health .warn{font-size:12px;line-height:1.5}
+.health .filters{position:sticky;top:-18px;background:var(--slate);padding:8px;border-radius:6px;z-index:1}
+.private-row{display:grid;grid-template-columns:145px minmax(0,1fr)}

@@ -1,5 +1,7 @@
 //! Export the current projection, preserving display text, row order and column order.
-use rust_xlsxwriter::{Format, FormatBorder, Workbook};
+mod book;
+pub(crate) use book::command;
+pub use book::export_book;
 use std::{borrow::Cow, fs::File, io::Write, path::Path};
 use tempfile::NamedTempFile;
 
@@ -28,84 +30,6 @@ fn literal(s: &str) -> Cow<'_, str> {
     }
 }
 
-fn write_csv(
-    file: &mut File,
-    headers: &[String],
-    rows: &[Vec<String>],
-) -> Result<(), Box<dyn std::error::Error>> {
-    file.write_all(b"\xef\xbb\xbf")?;
-    let mut w = csv::WriterBuilder::new()
-        .terminator(csv::Terminator::CRLF)
-        .from_writer(file);
-    for row in std::iter::once(headers).chain(rows.iter().map(Vec::as_slice)) {
-        w.write_record(row.iter().map(|s| literal(s).into_owned()))?;
-    }
-    w.flush()?;
-    Ok(())
-}
-
-fn write_book(
-    file: &mut File,
-    headers: &[String],
-    rows: &[Vec<String>],
-) -> Result<(), Box<dyn std::error::Error>> {
-    if headers.len() > 16384 {
-        return Err("工作表超过 16,384 列，请减少导出列".into());
-    }
-    let mut wb = Workbook::new();
-    let head = Format::new()
-        .set_bold()
-        .set_background_color(0xF3F4F6)
-        .set_border(FormatBorder::Thin)
-        .set_text_wrap();
-    let text = Format::new().set_num_format("@").set_text_wrap();
-    for (part, chunk) in rows.chunks(1_048_575).enumerate() {
-        let ws = wb.add_worksheet();
-        ws.set_name(format!("查询结果{}", part + 1))?;
-        ws.set_freeze_panes(1, 0)?;
-        ws.autofilter(0, 0, chunk.len() as u32, (headers.len() - 1) as u16)?;
-        let mut widths = vec![10; headers.len()];
-        for (i, row) in std::iter::once(headers)
-            .chain(chunk.iter().map(Vec::as_slice))
-            .enumerate()
-        {
-            for (j, s) in row.iter().enumerate() {
-                if s.encode_utf16().count() > 32767 {
-                    return Err(format!(
-                        "第 {} 张表的第 {} 行第 {} 列超过 32,767 字符，请缩短内容或导出 CSV",
-                        part + 1,
-                        i + 1,
-                        j + 1
-                    )
-                    .into());
-                }
-                let w = s
-                    .lines()
-                    .map(|line| {
-                        line.chars()
-                            .map(|c| if c.is_ascii() { 1 } else { 2 })
-                            .sum::<usize>()
-                    })
-                    .max()
-                    .unwrap_or(0);
-                widths[j] = widths[j].max((w + if i == 0 { 4 } else { 2 }).min(50));
-                // Never send untrusted input to the generic formula-aware writer.
-                ws.write_string_with_format(
-                    i as u32,
-                    j as u16,
-                    s.as_str(),
-                    if i == 0 { &head } else { &text },
-                )?;
-            }
-        }
-        for (column, width) in widths.iter().enumerate() {
-            ws.set_column_width(column as u16, *width as f64)?;
-        }
-    }
-    wb.save_to_writer(file)?;
-    Ok(())
-}
-
 pub fn export(
     path: &Path,
     headers: &[String],
@@ -113,34 +37,8 @@ pub fn export(
     format: &str,
 ) -> Result<(), String> {
     check(headers, rows)?;
-    if !matches!(format, "xlsx" | "csv")
-        || !path
-            .extension()
-            .is_some_and(|s| s.eq_ignore_ascii_case(format))
-    {
-        return Err("文件扩展名与导出格式不一致".into());
-    }
-    if path.exists() {
-        return Err("目标文件已存在，请另选文件名".into());
-    }
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut tmp = NamedTempFile::new_in(parent).map_err(|e| format!("无法创建临时文件，{e}"))?;
-    let file = tmp.as_file_mut();
-    if format == "csv" {
-        write_csv(file, headers, rows)
-    } else {
-        write_book(file, headers, rows)
-    }
-    .map_err(|e| format!("导出失败，{e}"))?;
-    file.sync_all().map_err(|e| format!("文件写入失败，{e}"))?;
-    tmp.persist_noclobber(path)
-        .map_err(|e| format!("保存失败，请检查文件名或选择其他目录。{}", e.error))?;
-    Ok(())
+    book::simple(path, headers, rows, format)
 }
-
 fn tsv(s: &str) -> String {
     if s.contains(['\t', '\r', '\n', '"']) {
         format!("\"{}\"", s.replace('"', "\"\""))
@@ -180,6 +78,45 @@ pub fn clipboard(
         return Ok((rows[0][0].clone(), None));
     }
     check(headers, rows)?;
+    if let Some(template) = mode.strip_prefix("template:") {
+        let mut parts = Vec::new();
+        let mut tail = template;
+        while let Some((prefix, body)) = tail.split_once("{{") {
+            let (field, next) = body.split_once("}}").ok_or("模板中有未结束的字段")?;
+            let index = headers
+                .iter()
+                .position(|h| h == field.trim())
+                .ok_or_else(|| format!("模板缺少列「{}」，请调整列或模板", field.trim()))?;
+            parts.push((prefix, index));
+            tail = next;
+        }
+        if parts.is_empty() {
+            return Err("模板至少需要一个 {{列名}}".into());
+        }
+        let rendered = rows
+            .iter()
+            .map(|row| {
+                let mut line = String::new();
+                for (prefix, i) in &parts {
+                    line.push_str(prefix);
+                    line.push_str(&row[*i]);
+                }
+                line.push_str(tail);
+                line
+            })
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        return Ok((rendered, None));
+    }
+    if let Some(sep) = mode.strip_prefix("delimiter:") {
+        let lines = include_header
+            .then_some(headers)
+            .into_iter()
+            .chain(rows.iter().map(Vec::as_slice))
+            .map(|r| r.join(sep))
+            .collect::<Vec<_>>();
+        return Ok((lines.join("\r\n"), None));
+    }
     let mut lines = Vec::new();
     match mode {
         "card" => {

@@ -1,0 +1,168 @@
+import {useEffect,useState,useRef} from "react"
+import {invoke} from "@tauri-apps/api/core"
+import {listen} from "@tauri-apps/api/event"
+import {engine,defaults,limit,standard,clearChoice,visible,type Kind,type Hit,type Source,type Stats,type UI,type View,type Page,type Query,type Choice,type Progress,type Patch} from "./data"
+
+type Tab={id:number;view:View;offset:number;choice:Choice;dirty?:boolean;renamed?:boolean;revision?:number;hideSource?:boolean}
+const blankStats:Stats={files:0,rows:0,roots:[],issues:[],skipped:0,updated:0}
+let next=0
+const tab=(view=standard):Tab=>({id:++next,view,offset:0,choice:clearChoice(),renamed:view.title!==standard.title&&view.title!==view.query.query})
+export const single=(q:Query,query:string):Query=>{
+ const {entries,returnColumns,columnFilter,matchMode,mode,part,filters,sort,...rest}=q
+ return {...rest,query}
+}
+export function useEvent<T>(event:string,callback:(data:T)=>void){
+ const ref=useRef(callback);ref.current=callback
+ useEffect(()=>{
+  let live=true
+  const started=listen<T>(event,e=>{if(live)ref.current(e.payload)})
+  return ()=>{live=false;void started.then(stop=>stop())}
+ },[event])
+}
+export function useDesk(problem:(s:string)=>void,notify:(s:string)=>void){
+ const [pref,setPref]=useState(defaults),[stats,setStats]=useState(blankStats)
+ const [catalog,sources]=useState<Source[]>([]),[stamp,time]=useState(0)
+ const [snapshots,snap]=useState<Record<Kind,Hit[]>>({pin:[],collection:[]})
+ const [progress,report]=useState<Progress>(),[pending,setPending]=useState(false)
+ const [tabs,setTabs]=useState(()=>[tab()]),[active,activate]=useState(0),[closed,keep]=useState<Tab>()
+ const [error,fail]=useState(""),[page,display]=useState<Page>(),[ms,took]=useState(0),[running,busy]=useState(false)
+ const [seq,bump]=useState(0),[loaded,ready]=useState(false),[startup,stop]=useState("")
+ const [input,type]=useState(""),[ime,composing]=useState(false)
+ const current=tabs.find(t=>t.id===active)??tabs[0],view=current.view,query=view.query
+ const revision=page?.revision,dbId=pref.dbId
+ const serial=useRef(Promise.resolve()),version=useRef(0)
+ const columns=useRef<Record<string,string[]>>({})
+ const seqSnap=useRef(0)
+ const scope={...query,dbId,enhancements:query.entries?[]:pref.enhancements}
+ const args={...scope,revision}
+ const waiting=input!==query.query||ime
+ function action(job:()=>Promise<unknown>){void job().catch(e=>problem(String(e)))}
+ function update(change:Partial<Tab>){
+  setTabs(ts=>ts.map(t=>t.id===current.id?{...t,...change}:t))
+ }
+ function navigate(t:Tab){
+  if(t.id===current.id)return
+  activate(t.id);type(t.view.query.query);composing(false);display(undefined)
+  if(t.dirty)setTabs(ts=>ts.map(v=>v.id===t.id?{...v,dirty:false}:v))
+ }
+ function create(v=standard){
+  const t=tab(v);setTabs(ts=>[...ts,t]);navigate(t)
+ }
+ function restore(){if(closed){create(closed.view);keep(undefined)}}
+ function remove(t:Tab){
+  keep(t)
+  const next=tabs.filter(x=>x!==t)
+  if(!next.length)next.push(tab())
+  setTabs(next);if(current===t)navigate(next[Math.max(0,tabs.indexOf(t)-1)])
+ }
+ function revise(){
+  setTabs(ts=>ts.map(t=>({...t,revision:undefined,offset:0,choice:clearChoice(),dirty:t.id!==current.id})))
+  bump(n=>n+1)
+ }
+ const patch:Patch=changes=>{
+  setPref(prev=>({...prev,...changes}))
+  serial.current=serial.current.then(async()=>{
+   await engine("set",{dbId,...changes})
+   if(changes.aliases||changes.pinyin||changes.abbr)revise()
+  }).catch(e=>problem("偏好未保存 · "+String(e)))
+ }
+ function remember(v=view){
+  if(pref.noHistory||v.query.entries||!v.query.query.trim())return
+  if(JSON.stringify(v.query)!==JSON.stringify(pref.recent[0]?.query))patch({recent:[v,...pref.recent].slice(0,50)})
+ }
+ function apply(q:Query,clear=false,record=false){
+  const name=q.entries?"批量 · "+q.entries.length:q.query.trim()||standard.title
+  const v={...view,query:q,title:current.renamed?view.title:name}
+  type(q.query);update({view:v,offset:0,...clear?{choice:clearChoice(),revision:undefined}:{}})
+  if(record)remember(v)
+  if(q===query)bump(n=>n+1)
+  display(undefined)
+ }
+ function setQuery(s:string,immediate=false){apply(single(query,s),true,immediate)}
+ useEffect(()=>{
+  if(!ime&&waiting){
+   const timer=setTimeout(()=>setQuery(input),150)
+   return ()=>clearTimeout(timer)
+  }
+ },[input,ime,current.id,waiting])
+ useEffect(()=>{
+  if(!loaded)return
+  const views=tabs.map(t=>t.view).filter(v=>!v.query.entries)
+  if(JSON.stringify(views)!==JSON.stringify(pref.views))patch({views})
+ },[tabs,loaded])
+ async function refreshShots(){
+  const id=++seqSnap.current
+  const [pin,collection]=await Promise.all((["pin","collection"] as const).map(kind=>engine<Hit[]>("snapshots",{kind})))
+  if(seqSnap.current===id)snap({pin,collection})
+ }
+ function refreshData(){
+  action(async()=>{
+   const id=++version.current
+   const [s,c,ws]=await Promise.all([invoke<Stats>("stats"),engine<Source[]>("catalog"),engine<{roots:{lastScanMs:number}[]}>("workspaces")])
+   if(id===version.current){setStats(s);sources(c);time(Math.max(0,...ws.roots.map(w=>w.lastScanMs)))}
+  })
+ }
+ function refresh(){report(undefined);refreshData();action(refreshShots);revise()}
+ function resnap(){action(refreshShots);bump(n=>n+1)}
+ useEffect(()=>{
+  let live=true
+  engine<Partial<UI>>("get").then(saved=>{
+   if(!live)return
+   const p={...defaults,...saved};setPref(p)
+   const list=p.views.filter(v=>v?.query&&!v.query.entries).map(v=>tab(v))
+   if(list.length){setTabs(list);navigate(list[0])}
+   refreshData();action(refreshShots);ready(true)
+  }).catch(e=>stop(String(e)))
+  return ()=>{live=false}
+ },[])
+ useEffect(()=>{
+  const prefer=matchMedia("(prefers-color-scheme:dark)")
+  const paint=()=>{document.documentElement.dataset.theme=pref.theme==="system"?(prefer.matches?"dark":"light"):pref.theme}
+  paint();prefer.addEventListener("change",paint)
+  return ()=>{prefer.removeEventListener("change",paint);delete document.documentElement.dataset.theme}
+ },[pref.theme])
+ useEvent<Progress>("scan-progress",p=>{
+  report(p)
+  if(p.done>0&&p.done<p.total&&p.done%10===1&&current.choice.ids.length===0&&!current.offset){update({revision:undefined});bump(n=>n+1)}
+ })
+ useEvent<Stats>("index-done",s=>{setStats(s);refresh()})
+ useEvent<string>("index-warning",s=>{report(undefined);problem(s)})
+ async function scan(add=false){
+  setPending(true)
+  try{
+   const s=await invoke<Stats|null>("scan",{add})
+   if(s){setStats(s);refresh();notify("已更新 "+s.updated+" 个文件，跳过 "+s.skipped+" 个未修改文件")}
+  }finally{setPending(false);report(undefined)}
+ }
+ useEffect(()=>{
+  if(!loaded||waiting)return
+  let live=true
+  busy(true);fail("")
+  const run=async()=>{
+   const req={...scope,offset:current.offset,limit,revision:current.revision}
+   const mode=query.entries?"batch":"search"
+   const fast=!query.entries&&!query.sort&&!current.offset
+   let p=await engine<Page>(mode,{...req,quick:fast})
+   if(!live)return
+   took(p.tookMs);display(p)
+   if(p.total===null){
+    p=await engine<Page>(mode,{...req,revision:p.revision})
+    if(!live)return
+    display(p)
+   }
+   if(p.revision!==current.revision)update({revision:p.revision})
+  }
+  void run().catch(e=>{if(live){fail(String(e));display(undefined)}}).finally(()=>{if(live)busy(false)})
+  return ()=>{live=false}
+ },[current.id,query,current.offset,seq,loaded,pref.enhancements,waiting])
+ for(const g of page?.groups??[])columns.current[g.key]=visible(g,pref.columns)
+ const selection=(choice?:Choice)=>({columns:{...columns.current},...choice})
+ function cancel(){
+  action(async()=>{await engine("cancel");notify("已请求取消查询")})
+ }
+ function flip(offset:number){update({offset});display(undefined)}
+ function pick(choice:Choice){if(choice.ids.length)remember();update({choice})}
+ return {loaded,startup,pref,patch,stats,stamp,progress,pending,scan,action,catalog,snapshots,resnap,refresh,
+  input,type,ime,composing,setQuery,query,view,tabs,current,update,apply,navigate,create,remove,closed,restore,remember,
+  pick,page,args,error,running,ms,waiting,flip,cancel,selection}
+}

@@ -1,8 +1,14 @@
 //! Read-only spreadsheet import. Coordinates are always one-based, including after splitting a sheet.
+mod editor;
+mod source;
 mod xlsx;
 use calamine::{open_workbook_auto, Data, Reader, SheetVisible};
+pub use editor::{command, preview};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use source::Grid;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     io::{self, Read},
     path::Path,
@@ -18,6 +24,10 @@ pub struct Block {
     pub depth: u32,
     pub headers: Vec<String>,
     pub rows: Vec<(u32, Vec<String>)>,
+    pub row_meta: HashMap<u32, Value>,
+    pub key_columns: Vec<String>,
+    pub meta: Value,
+    pub last_row: u32,
 }
 
 fn io_error(e: io::Error) -> String {
@@ -35,81 +45,6 @@ fn workbook_error(e: impl std::fmt::Display) -> String {
     } else {
         format!("无法读取工作簿，{detail}")
     }
-}
-
-pub fn parse(path: &Path) -> Result<Vec<Block>, String> {
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if ext == "csv" {
-        return parse_csv(path);
-    }
-    if !matches!(ext.as_str(), "xlsx" | "xlsm" | "xls" | "xlsb" | "ods") {
-        return Err("不支持该文件格式".into());
-    }
-    // Encrypted OOXML is stored in a compound file instead of a ZIP package.
-    let mut magic = [0u8; 8];
-    fs::File::open(path)
-        .map_err(io_error)?
-        .read_exact(&mut magic)
-        .map_err(io_error)?;
-    if matches!(ext.as_str(), "xlsx" | "xlsm" | "xlsb")
-        && magic == [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]
-    {
-        return Err("加密或需要打开密码，已跳过".into());
-    }
-    let mut book = open_workbook_auto(path).map_err(workbook_error)?;
-    let mut package = if matches!(ext.as_str(), "xlsx" | "xlsm") {
-        Some(xlsx::Package::open(path)?)
-    } else {
-        None
-    };
-    let mut blocks = Vec::new();
-    let names: Vec<_> = book
-        .sheets_metadata()
-        .iter()
-        .filter(|s| s.visible == SheetVisible::Visible && s.typ == calamine::SheetType::WorkSheet)
-        .map(|s| s.name.clone())
-        .collect();
-    for name in names {
-        let range = book.worksheet_range(&name).map_err(workbook_error)?;
-        let Some((sr, sc)) = range.start() else {
-            continue;
-        };
-        let (top, left) = (sr + 1, sc + 1);
-        let layout = match &mut package {
-            Some(p) => p.layout(&name)?,
-            None => Layout::default(),
-        };
-        let mut grid: Vec<Vec<String>> = range
-            .rows()
-            .enumerate()
-            .map(|(i, r)| {
-                r.iter()
-                    .enumerate()
-                    .map(|(j, c)| {
-                        let mut s = formatted(c);
-                        if matches!(c, Data::Float(_) | Data::Int(_))
-                            && s.bytes().all(|d| d.is_ascii_digit())
-                        {
-                            if let Some(&width) =
-                                layout.padding.get(&(top + i as u32, left + j as u32))
-                            {
-                                s = format!("{s:0>width$}");
-                            }
-                        }
-                        s
-                    })
-                    .collect()
-            })
-            .collect();
-        drop(range);
-        fill_merges(&mut grid, top, left, &layout)?;
-        blocks.extend(split(&name, grid, top, left, &layout));
-    }
-    Ok(blocks)
 }
 
 fn formatted(cell: &Data) -> String {
@@ -142,136 +77,7 @@ fn formatted(cell: &Data) -> String {
     }
 }
 
-fn parse_csv(path: &Path) -> Result<Vec<Block>, String> {
-    let bytes = fs::read(path).map_err(io_error)?;
-    let raw = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
-    let decoded = if let Ok(utf) = std::str::from_utf8(raw) {
-        std::borrow::Cow::Borrowed(utf)
-    } else {
-        encoding_rs::GB18030
-            .decode_without_bom_handling_and_without_replacement(raw)
-            .ok_or_else(|| "无法将 CSV 解码为 UTF-8 或 GB18030".to_string())?
-    };
-    if decoded.contains('\0') {
-        return Err("CSV 包含空字符，请转换为 UTF-8".into());
-    }
-    let mut rdr = csv::ReaderBuilder::new()
-        .has_headers(false)
-        .flexible(true)
-        .from_reader(decoded.as_bytes());
-    let mut grid = Vec::new();
-    let mut width = 0;
-    for rec in rdr.records() {
-        let row = rec.map_err(|e| format!("CSV 解析失败，{e}"))?;
-        width = width.max(row.len());
-        grid.push(row.iter().map(str::to_owned).collect::<Vec<_>>());
-    }
-    if width == 0 {
-        return Ok(vec![]);
-    }
-    if width > 16384 || width.saturating_mul(grid.len()) > 30_000_000 {
-        return Err("CSV 行列数过大，请检查分隔符或分拆文件".into());
-    }
-    for row in &mut grid {
-        row.resize_with(width, String::new);
-    }
-    Ok(vec![make_block("CSV", grid, 1, 1, &Layout::default())])
-}
-
-fn fill_merges(
-    grid: &mut [Vec<String>],
-    top: u32,
-    left: u32,
-    layout: &Layout,
-) -> Result<(), String> {
-    let width = grid[0].len() as u32;
-    let height = grid.len() as u32;
-    let mut remaining = usize::try_from(width)
-        .unwrap_or(0)
-        .saturating_mul(grid.len());
-    for &((r, c), (last, end)) in &layout.merges {
-        if r < top || c < left || r - top >= height || c - left >= width || last < r || end < c {
-            continue;
-        }
-        let src = &grid[(r - top) as usize][(c - left) as usize];
-        if src.is_empty() || (r - top < 5 && (end - c + 1) * 5 > width * 3 && end > c) {
-            continue;
-        }
-        let value = src.clone();
-        let (r1, r2, c1, c2) = (
-            (r - top) as usize,
-            (last - top + 1).min(height) as usize,
-            (c - left) as usize,
-            (end - left + 1).min(width) as usize,
-        );
-        remaining = remaining
-            .checked_sub((r2 - r1) * (c2 - c1))
-            .ok_or("合并范围重叠过多")?;
-        for row in &mut grid[r1..r2] {
-            for target in &mut row[c1..c2] {
-                if target.is_empty() {
-                    target.clone_from(&value);
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn split(
-    name: &str,
-    mut grid: Vec<Vec<String>>,
-    top: u32,
-    left: u32,
-    layout: &Layout,
-) -> Vec<Block> {
-    // Only split a continuous blank gutter when both sides look like tables.
-    let width = grid[0].len();
-    let mut occupied = vec![false; width];
-    for row in &grid {
-        for (used, cell) in occupied.iter_mut().zip(row) {
-            *used |= !cell.trim().is_empty();
-        }
-    }
-    let mut parts = vec![];
-    let mut start = 0;
-    for i in 0..width {
-        if occupied[i] && i > start + 2 && !occupied[i - 1] && width - i >= 2 {
-            let mut end = i - 1;
-            while end > start && !occupied[end - 1] {
-                end -= 1;
-            }
-            if end - start < 2 {
-                continue;
-            }
-            let plausible = |a: usize, b: usize| {
-                grid.iter()
-                    .take(15)
-                    .any(|row| row[a..b].iter().filter(|v| !v.trim().is_empty()).count() >= 2)
-            };
-            if plausible(start, end) && plausible(i, width) {
-                parts.push((start, end));
-                start = i;
-            }
-        }
-    }
-    if parts.is_empty() {
-        return vec![make_block(name, grid, top, left, layout)];
-    }
-    parts.push((start, width));
-    parts
-        .into_iter()
-        .map(|(a, b)| {
-            let segment = grid
-                .iter_mut()
-                .map(|row| row[a..b].iter_mut().map(std::mem::take).collect())
-                .collect();
-            make_block(name, segment, top, left + a as u32, layout)
-        })
-        .collect()
-}
-
-fn letters(mut n: u32) -> String {
+pub(crate) fn letters(mut n: u32) -> String {
     let mut s = String::new();
     while n > 0 {
         n -= 1;
@@ -329,66 +135,328 @@ fn header(rows: &[Vec<String>]) -> (usize, usize) {
     }
 }
 
-fn make_block(name: &str, grid: Vec<Vec<String>>, top: u32, left: u32, layout: &Layout) -> Block {
-    let width = grid[0].len();
-    let (mut start, mut depth) = header(&grid);
-    // Retain grouped column headings, excluding merged single-value title banners.
-    while start > 0 && depth <= 4 {
-        let prev = top + start as u32 - 1;
-        let grouped = layout.merges.iter().any(|&((r, c), (_, end))| {
-            r == prev && c >= left && end < left + width as u32 && end > c
-        });
-        let labels: HashSet<_> = grid[start - 1]
-            .iter()
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .collect();
-        if !grouped || labels.len() < 2 || !labels.iter().all(|s| is_label(s)) {
-            break;
-        }
-        start -= 1;
-        depth += 1;
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Rules {
+    blocks: Vec<Rule>,
+    include_hidden: bool,
+    index_formula: bool,
+    encoding: String,
+    delimiter: String,
+}
+#[derive(Default, Deserialize, Clone)]
+#[serde(default, rename_all = "camelCase")]
+struct Rule {
+    sheet: String,
+    block_key: String,
+    first_col: u32,
+    last_col: u32,
+    header_row: u32,
+    depth: u32,
+    last_row: u32,
+    business_key_columns: Vec<String>,
+    extend_rows: bool,
+}
+impl Rule {
+    fn overlap(&self, b: &Self) -> bool {
+        self.header_row <= b.last_row
+            && b.header_row <= self.last_row
+            && self.first_col <= b.last_col
+            && b.first_col <= self.last_col
     }
-    let header_row = top + start as u32;
-    let mut taken = HashSet::new();
-    let headers = (0..width)
-        .map(|i| {
-            let mut names: Vec<_> = grid[start..start + depth]
+}
+
+pub fn parse(path: &Path) -> Result<Vec<Block>, String> {
+    parse_with(path, &json!({}))
+}
+pub fn parse_with(path: &Path, rules: &Value) -> Result<Vec<Block>, String> {
+    let cfg: Rules = if rules.is_null() {
+        Rules::default()
+    } else {
+        serde_json::from_value(rules.clone()).map_err(|e| format!("解析规则无效，{e}"))?
+    };
+    let mut result = Vec::new();
+    source::visit(path, &cfg, None, |g| {
+        result.extend(g.blocks(&cfg, false)?);
+        Ok(())
+    })?;
+    Ok(result)
+}
+
+impl Grid {
+    // A blank row may simply separate two records. Only split at a plausible new text header.
+    fn regions(&self) -> Vec<Rule> {
+        let mut parts = Vec::new();
+        let mut previous = 0;
+        let mut filled = 0;
+        let mut blank = false;
+        for (i, row) in self.data.iter().enumerate() {
+            let count = row.iter().filter(|s| !s.trim().is_empty()).count();
+            if count == 0 {
+                blank = true;
+                continue;
+            }
+            if !self.csv && blank && filled >= 2 && i + 1 < self.data.len() {
+                let labels = self
+                    .data
+                    .iter()
+                    .skip(i)
+                    .take(3)
+                    .find(|r| r.iter().filter(|s| !s.trim().is_empty()).count() >= 2);
+                if labels.is_some_and(|r| {
+                    r.iter()
+                        .filter(|s| !s.trim().is_empty())
+                        .all(|s| is_label(s))
+                }) {
+                    self.gutters(previous, i, &mut parts);
+                    previous = i;
+                    filled = 0;
+                }
+            }
+            if count >= 2 {
+                filled += 1
+            }
+            blank = false;
+        }
+        self.gutters(previous, self.data.len(), &mut parts);
+        parts
+    }
+    fn gutters(&self, top: usize, end: usize, parts: &mut Vec<Rule>) {
+        let rows = &self.data[top..end];
+        let width = rows[0].len();
+        let mut occupied = vec![false; width];
+        for row in rows {
+            for (used, cell) in occupied.iter_mut().zip(row) {
+                *used |= !cell.trim().is_empty()
+            }
+        }
+        let plausible = |a: usize, b: usize| {
+            rows.iter()
+                .take(15)
+                .any(|r| r[a..b].iter().filter(|v| !v.trim().is_empty()).count() >= 2)
+        };
+        let mut push = |a: usize, b: usize| {
+            if let Some(last) = rows
                 .iter()
-                .map(|row| row[i].trim().replace(['\r', '\n'], ""))
-                .filter(|v| !v.is_empty())
+                .rposition(|r| r[a..b].iter().any(|s| !s.trim().is_empty()))
+            {
+                parts.push(Rule {
+                    first_col: self.left + a as u32,
+                    last_col: self.left + b as u32 - 1,
+                    header_row: self.top + top as u32,
+                    last_row: self.top + (top + last) as u32,
+                    ..Rule::default()
+                });
+            }
+        };
+        let mut start = 0;
+        if !self.csv {
+            for i in 1..width {
+                if occupied[i] && i > start + 2 && !occupied[i - 1] && width - i >= 2 {
+                    let mut stop = i - 1;
+                    while stop > start && !occupied[stop - 1] {
+                        stop -= 1
+                    }
+                    if stop - start >= 2 && plausible(start, stop) && plausible(i, width) {
+                        push(start, stop);
+                        start = i;
+                    }
+                }
+            }
+        }
+        push(start, width);
+    }
+    fn blocks(mut self, cfg: &Rules, preview: bool) -> Result<Vec<Block>, String> {
+        if self.data.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut regions: Vec<_> = cfg
+            .blocks
+            .iter()
+            .filter(|b| b.sheet == self.name && (b.header_row != 0 || b.first_col != 0))
+            .cloned()
+            .collect();
+        let manual = !regions.is_empty();
+        if !manual {
+            regions = self.regions()
+        }
+        let mut seen = HashSet::new();
+        for reg in &mut regions {
+            if reg.extend_rows || reg.last_row == 0 {
+                reg.last_row = self.bottom()
+            }
+            if reg.last_col == 0 {
+                reg.last_col = self.right()
+            }
+            let top = reg.header_row;
+            if top < self.top
+                || reg.last_row > self.bottom()
+                || top > reg.last_row
+                || reg.depth > reg.last_row - top + 1
+                || reg.first_col < self.left
+                || reg.last_col > self.right()
+                || reg.first_col > reg.last_col
+            {
+                return Err(format!(
+                    "{} 的范围超出有效区域，请检查起止行列和表头层数",
+                    reg.block_key
+                ));
+            }
+            if manual
+                && (reg.block_key.trim().is_empty()
+                    || !seen.insert(reg.block_key.trim().to_owned()))
+            {
+                return Err("同一工作表内的表块名称须非空且不能重复".into());
+            }
+        }
+        let mut output = vec![];
+        for (i, reg) in regions.iter().enumerate() {
+            if regions[..i].iter().any(|b| b.overlap(reg)) {
+                return Err(format!("{} 与其他表块重叠，请重新划定", reg.block_key));
+            }
+            let left = reg.first_col;
+            let top = reg.header_row;
+            let mut grid: Vec<Vec<String>> = self.data
+                [(top - self.top) as usize..=(reg.last_row - self.top) as usize]
+                .iter_mut()
+                .map(|r| {
+                    r[(left - self.left) as usize..=(reg.last_col - self.left) as usize]
+                        .iter_mut()
+                        .map(std::mem::take)
+                        .collect()
+                })
                 .collect();
-            names.dedup();
-            let base = if names.is_empty() {
+            let width = grid[0].len();
+            let mut from = HashMap::new();
+            let mut limit = grid.len() * width;
+            for &((r, c), (last, end)) in &self.layout.merges {
+                if r < top
+                    || c < left
+                    || last > reg.last_row
+                    || end > reg.last_col
+                    || last < r
+                    || end < c
+                {
+                    continue;
+                }
+                if r - top < 5
+                    && (end - c + 1) * 5 > width as u32 * 3
+                    && end > c
+                    && !(manual && r - top < reg.depth)
+                {
+                    continue;
+                }
+                let orig = grid[(r - top) as usize][(c - left) as usize].clone();
+                if orig.is_empty() {
+                    continue;
+                }
+                limit = limit
+                    .checked_sub((last - r + 1) as usize * (end - c + 1) as usize)
+                    .ok_or("合并范围过多")?;
+                for y in r..=last {
+                    for x in c..=end {
+                        let target = &mut grid[(y - top) as usize][(x - left) as usize];
+                        if target.is_empty() {
+                            target.clone_from(&orig);
+                            from.insert((y, x), (r, c));
+                        }
+                    }
+                }
+            }
+            let (mut start, mut depth) = if manual {
+                (0, reg.depth as usize)
+            } else {
+                header(&grid)
+            };
+            while start > 0 && depth <= 4 {
+                let prev = top + start as u32 - 1;
+                let grouped = self.layout.merges.iter().any(|&((r, c), (_, end))| {
+                    r == prev && c >= left && end <= reg.last_col && end > c
+                });
+                let labels: HashSet<_> = grid[start - 1]
+                    .iter()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !grouped || labels.len() < 2 || !labels.iter().all(|s| is_label(s)) {
+                    break;
+                }
+                start -= 1;
+                depth += 1;
+            }
+            let header_row = top + start as u32;
+            let key = if manual {
+                reg.block_key.trim().to_string()
+            } else {
+                format!("{}{header_row}", letters(left))
+            };
+            let key_columns = cfg
+                .blocks
+                .iter()
+                .find(|b| b.sheet == self.name && b.block_key.trim() == key)
+                .map(|b| b.business_key_columns.clone())
+                .unwrap_or_default();
+            let headers = clean_headers(&grid[start..start + depth], left, width);
+            if !preview && key_columns.iter().any(|k| !headers.contains(k)) {
+                return Err(format!("表块 {key} 的识别字段已改变，请重新选择"));
+            }
+            let mut warnings = self.warnings.clone();
+            if !manual && depth == 0 {
+                warnings.push("未能确定表头，已保留全部数据行".into())
+            }
+            let mut rows = vec![];
+            let mut row_meta = HashMap::new();
+            for (i, row) in grid.into_iter().enumerate().skip(start + depth) {
+                if row.iter().all(|s| s.trim().is_empty()) {
+                    continue;
+                }
+                let r = top + i as u32;
+                if !preview {
+                    row_meta.insert(r, self.row_info(r, left, &row, &from, cfg.index_formula));
+                }
+                rows.push((r, row));
+            }
+            if rows.is_empty() {
+                warnings.push("表块没有可索引的数据行".into())
+            }
+            output.push(Block{sheet:self.name.clone(),key,first_col:left,header_row,depth:depth as u32,
+                headers,rows,row_meta,key_columns,last_row:reg.last_row,
+                meta:json!({"manual":manual,"warnings":warnings,"hiddenSheet":self.hidden,"indexFormula":cfg.index_formula})});
+        }
+        Ok(output)
+    }
+}
+fn clean_headers(grid: &[Vec<String>], left: u32, width: usize) -> Vec<String> {
+    let mut taken = HashSet::new();
+    let names: Vec<_> = (0..width)
+        .map(|i| {
+            let mut parts: Vec<_> = grid
+                .iter()
+                .map(|r| r[i].trim().replace(['\r', '\n'], ""))
+                .filter(|s| !s.is_empty())
+                .collect();
+            parts.dedup();
+            if parts.is_empty() {
                 format!("列{}", letters(left + i as u32))
             } else {
-                names.join(" / ")
-            };
-            let mut key = base.clone();
-            let mut idx = 2;
-            while !taken.insert(key.clone()) {
-                key = format!("{base}_{idx}");
-                idx += 1;
+                parts.join(" / ")
             }
-            key
         })
         .collect();
-    let rows = grid
+    let reserved: HashSet<_> = names.iter().cloned().collect();
+    names
         .into_iter()
-        .enumerate()
-        .skip(start + depth)
-        .filter(|(_, row)| row.iter().any(|s| !s.trim().is_empty()))
-        .map(|(i, row)| (top + i as u32, row))
-        .collect();
-    Block {
-        sheet: name.to_owned(),
-        key: format!("{}{header_row}", letters(left)),
-        first_col: left,
-        header_row,
-        depth: depth as u32,
-        headers,
-        rows,
-    }
+        .map(|base| {
+            let mut name = base.clone();
+            let mut n = 2;
+            while taken.contains(&name) || (name != base && reserved.contains(&name)) {
+                name = format!("{base}_{n}");
+                n += 1;
+            }
+            taken.insert(name.clone());
+            name
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -457,5 +525,109 @@ mod tests {
         assert!(parse(&path).unwrap_err().starts_with("加密"));
         fs::write(&path, b"invalid workbook").unwrap();
         assert!(parse(&path).is_err());
+    }
+
+    #[test]
+    fn custom_regions_and_hidden_metadata() {
+        use rust_xlsxwriter::{Format, Formula, Workbook};
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("双层.xlsx");
+        let mut wb = Workbook::new();
+        let ws = wb.add_worksheet();
+        ws.write_string(1, 1, "编码")
+            .unwrap()
+            .write_string(1, 2, "比例")
+            .unwrap()
+            .write_string(1, 3, "金额")
+            .unwrap();
+        ws.write_number_with_format(2, 1, 42, &Format::new().set_num_format("000000"))
+            .unwrap();
+        ws.write_number_with_format(2, 2, 0.25, &Format::new().set_num_format("0.0%"))
+            .unwrap();
+        ws.write_formula(2, 3, Formula::new("=C3*100").set_result("25"))
+            .unwrap();
+        ws.set_row_hidden(2).unwrap().set_column_hidden(2).unwrap();
+        ws.write_string(5, 1, "客户")
+            .unwrap()
+            .write_string(5, 2, "订单号")
+            .unwrap();
+        ws.write_string(6, 1, "王")
+            .unwrap()
+            .write_number(6, 2, 1)
+            .unwrap();
+        let ws = wb.add_worksheet();
+        ws.set_hidden(true)
+            .write_string(0, 0, "姓名")
+            .unwrap()
+            .write_string(1, 0, "周")
+            .unwrap();
+        wb.save(&path).unwrap();
+        let blocks = parse(&path).unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].rows[0].1, ["000042", "25.0%", "25"]);
+        let info = &blocks[0].row_meta[&3];
+        assert_eq!(info["hidden"], true);
+        assert_eq!(info["hiddenCols"], json!([1]));
+        assert_eq!(info["raw"][1], "0.25");
+        assert_eq!(info["formulas"][2], "=C3*100");
+        let mut cfg = json!({"includeHidden":true,"indexFormula":true,"blocks":[
+          {"sheet":"Sheet1","blockKey":"报价","firstCol":2,"lastCol":4,"depth":1,"headerRow":2,"lastRow":3,"businessKeyColumns":["编码"]}
+        ]});
+        let p = preview(
+            &path,
+            &json!({"rules":cfg,"sheet":"Sheet1","left":2,"top":2}),
+        )
+        .unwrap();
+        assert_eq!(p["cells"][0][0], "编码");
+        assert_eq!(p["blocks"][0]["rows"], 1);
+        assert_eq!(p["sheets"][1]["hidden"], true);
+        let fixed = parse_with(&path, &cfg).unwrap();
+        assert_eq!(fixed[0].key, "报价");
+        assert_eq!(fixed[0].row_meta[&3]["indexFormula"], true);
+        assert_eq!(fixed[1].meta["hiddenSheet"], true);
+        let mut other = cfg["blocks"][0].clone();
+        other["blockKey"] = "冲突".into();
+        cfg["blocks"].as_array_mut().unwrap().push(other);
+        assert!(parse_with(&path, &cfg).unwrap_err().contains("重叠"));
+    }
+    #[test]
+    fn physical_and_logical_csv_rows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("多行.csv");
+        fs::write(
+            &path,
+            "\u{feff}编号;备注\r\n001;\"一\r\n二\"\r\n\r\n002;三\r\n",
+        )
+        .unwrap();
+        let opts = json!({"encoding":"utf8","delimiter":";"});
+        let b = parse_with(&path, &opts).unwrap();
+        assert_eq!(b[0].rows[0].1, ["001", "一\r\n二"]);
+        assert_eq!(b[0].row_meta[&3]["physicalRow"], 5);
+    }
+    #[test]
+    fn edit_then_reopen_source_rules() -> Result<(), String> {
+        use crate::engine;
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("sample.db");
+        let root = tmp.path().join("源");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("表.csv"), "标题\r\n编号,城市\r\n0001,成都\r\n").unwrap();
+        engine::init(&db)?;
+        engine::sync(&db, Some(&root), |_, _, _| {})?;
+        let files = command(&db, "files", json!({}))?;
+        let path = &files[0];
+        let load = command(&db, "load", json!({"path":path}))?;
+        let rules = json!({"blocks":[{"sheet":"CSV","blockKey":"国内","firstCol":1,"lastCol":2,"headerRow":2,"lastRow":3,"depth":1,"extendRows":true,"businessKeyColumns":["编号"]}]});
+        let args = json!({"path":path,"before":load["rules"],"rules":rules});
+        assert_eq!(
+            command(&db, "preview", args.clone())?["blocks"][0]["headers"],
+            json!(["编号", "城市"])
+        );
+        command(&db, "save", args.clone())?;
+        assert!(command(&db, "save", args).is_err());
+        engine::init(&db)?;
+        assert_eq!(command(&db, "load", json!({"path":path}))?["rules"], rules);
+        assert_eq!(engine::search(&db, "成都", 0, 10)?.items[0].block, "国内");
+        Ok(())
     }
 }

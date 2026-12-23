@@ -16,3 +16,5 @@ bootstrap.json
 *.pfx
 *.key
 *.pem
+
+*.eqs-lock

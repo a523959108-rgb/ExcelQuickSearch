@@ -4,20 +4,34 @@ use quick_xml::{
     events::{BytesStart, Event},
     Reader,
 };
-use std::{collections::HashMap, fs::File, io::BufReader, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    fs::File,
+    io::BufReader,
+    path::Path,
+};
 use zip::ZipArchive;
 
 pub type Pos = (u32, u32); // absolute, one-based row and column
 #[derive(Default)]
 pub struct Layout {
     pub merges: Vec<(Pos, Pos)>,
-    pub padding: HashMap<Pos, usize>,
+    pub styles: HashMap<Pos, Mask>,
+    pub hidden_rows: HashSet<u32>,
+    pub hidden_cols: HashSet<u32>,
+    pub has_formulas: bool,
+}
+#[derive(Clone, Copy, Debug)]
+pub enum Mask {
+    Zero(usize),
+    Percent(usize),
+    Text,
 }
 
 pub struct Package {
     zip: ZipArchive<File>,
     parts: HashMap<String, String>,
-    masks: HashMap<usize, usize>,
+    masks: HashMap<usize, Mask>,
 }
 
 fn attr(tag: &BytesStart<'_>, key: &[u8]) -> Option<String> {
@@ -101,7 +115,11 @@ impl Package {
         })?;
         let mut masks = HashMap::new();
         if zip.index_for_name("xl/styles.xml").is_some() {
-            let mut widths = HashMap::new();
+            let mut widths = HashMap::from([
+                ("9".to_owned(), Mask::Percent(0)),
+                ("10".to_owned(), Mask::Percent(2)),
+                ("49".to_owned(), Mask::Text),
+            ]);
             let mut idx = 0usize;
             read_tags(&mut zip, "xl/styles.xml", |tag, cell_formats| {
                 match tag.local_name().as_ref() {
@@ -112,7 +130,19 @@ impl Package {
                             let first = code.split(';').next().unwrap_or_default().trim();
                             if (2..=128).contains(&first.len()) && first.bytes().all(|n| n == b'0')
                             {
-                                widths.insert(id, first.len());
+                                widths.insert(id, Mask::Zero(first.len()));
+                            } else if let Some(n) = first.strip_suffix('%') {
+                                if n.starts_with('0') && n.bytes().all(|x| matches!(x, b'0' | b'.'))
+                                {
+                                    widths.insert(
+                                        id,
+                                        Mask::Percent(
+                                            n.split_once('.').map_or(0, |(_, t)| t.len().min(12)),
+                                        ),
+                                    );
+                                }
+                            } else if first == "@" {
+                                widths.insert(id, Mask::Text);
                             }
                         }
                     }
@@ -146,13 +176,24 @@ impl Package {
                         layout.merges.push(rect);
                     }
                 }
+                b"f" => layout.has_formulas = true,
+                b"row" | b"col"
+                    if matches!(attr(tag, b"hidden").as_deref(), Some("1" | "true")) =>
+                {
+                    let number = |k| attr(tag, k).and_then(|v| v.parse::<u32>().ok());
+                    if let Some(row) = number(b"r") {
+                        layout.hidden_rows.insert(row);
+                    } else if let (Some(a), Some(b)) = (number(b"min"), number(b"max")) {
+                        layout.hidden_cols.extend(a.max(1)..=b.min(16384));
+                    }
+                }
                 b"c" if !self.masks.is_empty() => {
                     if let Some(&width) = attr(tag, b"s")
                         .and_then(|s| s.parse::<usize>().ok())
                         .and_then(|i| self.masks.get(&i))
                     {
                         if let Some(pos) = attr(tag, b"r").and_then(|s| position(&s)) {
-                            layout.padding.insert(pos, width);
+                            layout.styles.insert(pos, width);
                         }
                     }
                 }

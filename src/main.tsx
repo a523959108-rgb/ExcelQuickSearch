@@ -1,318 +1,506 @@
-import { useEffect, useRef, useState } from "react"
-import { createRoot } from "react-dom/client"
-import { listen } from "@tauri-apps/api/event"
-import {
-  AlertTriangle, ArrowLeftRight, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight,
-  CircleHelp, Copy, Database, Download, ExternalLink, Folder, FolderPlus, LoaderCircle,
-  Pin, RefreshCw, Search, SearchX, Trash2, X
-} from "lucide-react"
-import { address, api, basename, limit, project, schema, visible,
-  type Columns, type Format, type Hit, type Mode, type Page, type Progress, type Root, type Stats } from "./data"
-import { Brand, Modal, SyntaxHelp, Welcome } from "./Chrome"
-import { emptySelection, Results } from "./Results"
+import {useState,useRef,useEffect} from "react"
+import {createRoot} from "react-dom/client"
+import {create} from "zustand"
+import {invoke} from "@tauri-apps/api/core"
+import {Search,Settings2,X,Plus,History as Clock,SlidersHorizontal,Copy,Pin,Download,CircleHelp,RefreshCw,FolderPlus,ListChecks,Files,ChevronLeft,ChevronRight,Database,Table2,LockKeyhole,TriangleAlert,FileSearch,BookOpenText,Ellipsis,SunMoon,Activity} from "lucide-react"
+import {Brand,Modal,SyntaxHelp} from "./Chrome"
+import {Results,type Board} from "./Results"
+import {Text,Tick,Pick,SearchOptions,AliasDialog,History,BatchPanel,BatchResults,CustomCopy,KeyDialog,suggestions,scopes} from "./Control"
+import {Detail,Snapshots,CheckList,areaLabel,type OpenSource} from "./Snapshots"
+import {ExportDialog} from "./ExportDialog"
+import {SheetEditor} from "./SheetEditor"
+import {Settings} from "./Settings"
+import {useDesk,useEvent} from "./useDesk"
+import {address,engine,clearChoice,distinct,localProjection,summary,project,copyTable,num,basename,limit,getValue,type UI,type Kind,type Choice,type Hit,type ExportSource,type Area,type TableData,type Compare,type Totals,type Mode,type Query,type Scope} from "./data"
 import "./style.css"
 
-type Popup = {kind:"help"|"library"|"issues"|"save"} | {kind:"remove";root:Root} |
-  {kind:"detail";hit:Hit;pins:boolean} | {kind:"columns";hit:Hit}
-const initial:Page={items:[],hasMore:false}
-const number=(n:number)=>n.toLocaleString("zh-CN")
-function App() {
-  const [library,setLibrary]=useState<string|null>()
-  const [error,setError]=useState("")
-  const [busy,setBusy]=useState("")
-  const [note,notify]=useState("")
-  const [popup,show]=useState<Popup>()
-  const [stats,setStats]=useState<Stats>()
-  const [progress,setProgress]=useState<Progress>()
-  const [pins,setPins]=useState<Hit[]>([])
-  const [expanded,expand]=useState(true)
-  const [page,setPage]=useState<Page>(initial)
-  const [offset,move]=useState(0)
-  const [input,type]=useState("")
-  const [composing,compose]=useState(false)
-  const [query,submit]=useState("")
-  const [revision,refresh]=useState(0)
-  const [loading,setLoading]=useState(false)
-  const [searchError,fail]=useState("")
-  const [chosen,select]=useState(emptySelection)
-  const [columns,configure]=useState<Columns>({})
-  const [mode,setMode]=useState<Mode>("excel")
-  const [header,include]=useState(true)
-  const fixedHeader=mode==="markdown"||mode==="card"
-  const [source,attach]=useState(false)
-  const [elapsed,time]=useState(0)
-  const field=useRef<HTMLInputElement>(null)
-  const scroller=useRef<HTMLDivElement>(null)
-  const bump=()=>refresh(v=>v+1)
-  const close=()=>show(undefined)
-  const selected=Array.from(chosen.rows.values())
-  const count=selected.length
-
-  async function run(label:string,action:()=>Promise<void>) {
-    if (busy) return
-    setBusy(label); setError(""); notify("")
-    try { await action() }
-    catch (e) { setError(String(e)) }
-    finally { setBusy("");setProgress(undefined) }
+type Feedback={message:string;failure?:boolean;path?:string}
+type Popup="options"|"history"|"aliases"|"help"|"more"|"main"|"detail"|"missing"|"suggestions"|"stats"|{edit:Hit}|{keys:Hit}
+ |{hit:Hit;area:Area}|{sources:ExportSource[]}|{custom:TableData}|{collect:Choice;expanded?:Hit}
+ |{records:Hit[];checks:Compare[];revision:number}|{confirm:string;yes:()=>void;no?:()=>void}
+const useNotice=create<{toast?:Feedback;show:(toast?:Feedback)=>void}>(set=>({show:toast=>set({toast})}))
+const notify=(message:string)=>useNotice.getState().show({message})
+const problem=(message:string)=>useNotice.getState().show({message,failure:true})
+function Messages(){
+ const {toast,show}=useNotice()
+ useEffect(()=>{
+  if(!toast)return
+  const timer=setTimeout(()=>show(),toast.failure||toast.path?12000:3500)
+  return ()=>clearTimeout(timer)
+ },[toast])
+ if(!toast)return null
+ function open(reveal:boolean){
+  invoke("open_export",{path:toast?.path,reveal}).catch(e=>problem(String(e)))
+ }
+ return <div role="status" className={"toast line"+(toast.failure?" failure":"")}>
+  {toast.failure&&<TriangleAlert/>}<span>{toast.message}</span>
+  {toast.path&&<><button onClick={()=>open(false)}>打开文件</button><button onClick={()=>open(true)}>所在文件夹</button></>}
+  <button className="icon" aria-label="关闭提示" onClick={()=>show()}><X/></button>
+ </div>
+}
+function App(){
+ const [library,choose]=useState<string|null>(),[settings,edit]=useState(false),[session,bump]=useState(1)
+ const reload=useRef(()=>{})
+ function open(path:string|null){
+  useNotice.getState().show();edit(false);choose(path);bump(v=>v+1)
+ }
+ useEvent("library-locked",()=>open(null))
+ return <>
+  {!!library&&<Workbench key={session} library={library} manage={()=>edit(true)} reload={reload}/>}
+  {(!library||settings)&&<Settings key={"settings-"+session} library={library} close={()=>edit(false)} onLibrary={open} onRefresh={()=>reload.current()}/>}
+  {!!library&&<Messages/>}
+ </>
+}
+function zone(){return {choice:clearChoice(),group:"",filter:""}}
+function Workbench({library,manage,reload}:{library:string;manage:()=>void;reload:{current:()=>void}}){
+ const d=useDesk(problem,notify)
+ reload.current=d.refresh
+ const {current,view,pref,patch,stats,catalog,query,input,page,args,apply,update,snapshots,resnap,action}=d
+ const [popup,show]=useState<Popup>()
+ const [mode,format]=useState<Mode>("excel"),[header,head]=useState(true),[source,origin]=useState(false)
+ const [collection,collect]=useState(false),[area,focus]=useState<Area>("result")
+ const [zones,set]=useState({pin:zone(),collection:zone()})
+ const [batch,expand]=useState(false),[summaryData,summarize]=useState<Totals>()
+ const [hidden,hide]=useState(0),[busy,working]=useState(false),[title,rename]=useState("")
+ const search=useRef<HTMLInputElement>(null),scroll=useRef<HTMLDivElement>(null)
+ const anchors=useRef<Record<number,NonNullable<Board["anchors"]>>>({})
+ anchors.current[current.id]??={}
+ useEffect(()=>{
+  if(!current.choice.ids.length)for(const k in anchors.current[current.id])delete anchors.current[current.id][k]
+ },[current.choice])
+ const positions=useRef<Record<string,number[][]>>({})
+ const close=()=>show(undefined)
+ const common={close,pref,patch}
+ const details={close,notify,problem,refresh:resnap}
+ const choice=area==="result"?current.choice:zones[area].choice
+ const count=choice.ids.length,pins=snapshots.pin,lists=snapshots.collection
+ const hasPins=!!pins.length,docked=hasPins&&pref.layout!=="fold"
+ const live=!!page&&!d.waiting&&!d.error
+ const complete=live&&page.total!==null
+ const enabled=area!=="result"||live
+ const scope:Scope={...scopes(query),history:query.history,onlineOnly:query.onlineOnly,visibleOnly:query.visibleOnly,searchFormulas:query.searchFormulas}
+ const scoped=Object.values(scope).some(Boolean)
+ function scopeApply(next:Scope){
+  apply({...query,workspaceId:undefined,fileId:undefined,sheet:undefined,block:undefined,history:undefined,onlineOnly:undefined,visibleOnly:undefined,searchFormulas:undefined,...next},true)
+ }
+ const invalidSource=!!(query.workspaceId&&!stats.roots.some(r=>r.id===query.workspaceId)||query.fileId&&!catalog.some(c=>c.fileId===query.fileId&&(!query.sheet||c.sheet===query.sheet)&&(!query.block||c.block===query.block)))
+ const filtered=(kind:Kind)=>{
+  const z=zones[kind],needle=z.filter.trim().toLowerCase()
+  return snapshots[kind].filter(h=>(!z.group||h.groupName===z.group)&&(!needle||[h.file,h.sheet,h.note,...h.values].some(v=>v?.toLowerCase().includes(needle))))
+ }
+ const marked=(kind:Kind,all=false,visibleOnly=false)=>localProjection(all||visibleOnly?filtered(kind):snapshots[kind],zones[kind].choice,pref.columns,all)
+ function zoneChange(k:Kind,v:Partial<ReturnType<typeof zone>>){
+  set(prev=>({...prev,[k]:{...prev[k],...v}}));focus(k)
+ }
+ function select(c:Choice){
+  if(area==="result")d.pick(c);else zoneChange(area,{choice:c})
+ }
+ const selectionArgs=(selected?:Choice,omitFilters=false)=>({...args,filters:omitFilters?undefined:args.filters,selection:d.selection(selected)})
+ function task(job:()=>Promise<unknown>){
+  if(busy)return
+  working(true);action(()=>job().finally(()=>working(false)))
+ }
+ useEffect(()=>{
+  if(!enabled||!count){summarize(undefined);hide(0);return}
+  let alive=true
+  async function calculate(){
+   const totals=area==="result"?await engine<Totals>("summarize",selectionArgs(choice)):summary(marked(area,false,true))
+   if(!alive)return
+   hide(count-totals.rows)
+   const full=totals.rows===count?totals:area==="result"?await engine<Totals>("summarize",selectionArgs(choice,true)):summary(marked(area))
+   if(alive)summarize(full)
   }
-  useEffect(()=>{
-    let active=true
-    api.boot().then(p=>{if(active)setLibrary(p)}).catch(e=>{setError(String(e));setLibrary(null)})
-    const stop=listen<Progress>("scan-progress",e=>{if(active)setProgress(e.payload)})
-    return ()=>{active=false;void stop.then(f=>f()).catch(()=>{})}
-  },[])
-  useEffect(()=>{
-    if(!note)return
-    const id=setTimeout(()=>notify(""),4500)
-    return ()=>clearTimeout(id)
-  },[note])
-  useEffect(()=>{
-    if(!library)return
-    let active=true
-    Promise.all([api.stats(),api.pins()]).then(([info,list])=>{
-      if(active) {setStats(info);setPins(list)}
-    }).catch(e=>{if(active)setError(String(e))})
-    return ()=>{active=false}
-  },[library,revision])
-  useEffect(()=>{
-    if(!library)return
-    let active=true
-    const start=performance.now()
-    setLoading(true);fail("");setPage(initial)
-    api.search(query,offset).then(result=>{
-      if(!active)return
-      setPage(result);time(Math.round(performance.now()-start));scroller.current?.scrollTo(0,0)
-    }).catch(e=>{if(active)fail(String(e))}).finally(()=>{if(active)setLoading(false)})
-    return ()=>{active=false}
-  },[library,query,offset,revision])
-  function search(value:string) {
-    move(0);submit(value)
-    select(prev=>prev.pins?prev:emptySelection())
-  }
-  useEffect(()=>{
-    if(composing || input===query)return
-    const timer=setTimeout(()=>search(input),150)
-    return ()=>clearTimeout(timer)
-  },[input,composing,query])
-  useEffect(()=>{
-    function key(e:KeyboardEvent) {
-      if(popup||!library||!e.ctrlKey)return
-      const k=e.key.toLowerCase()
-      if(k==="k"||k==="f") {e.preventDefault();field.current?.focus();field.current?.select()}
-      if(k==="c"&&count&&!window.getSelection()?.toString()&&!(e.target instanceof HTMLElement&&e.target.matches('input:not([type="checkbox"]),textarea,[contenteditable="true"]'))){
-        e.preventDefault();copy()
-      }
-    }
-    window.addEventListener("keydown",key)
-    return ()=>window.removeEventListener("keydown",key)
+  const t=setTimeout(()=>void calculate().catch(e=>{if(alive)problem(String(e))}),75)
+  return ()=>{alive=false;clearTimeout(t)}
+ },[choice,area,enabled,page,pref.columns,zones,snapshots])
+ useEffect(()=>{
+  if(!docked&&area==="pin"||!collection&&area==="collection")focus("result")
+  if(pref.layout==="full"&&hasPins&&area==="result")focus("pin")
+ },[area,collection,hasPins,pref.layout])
+ useEffect(()=>{
+  set(prev=>{
+   const z={...prev}
+   for(const kind of ["pin","collection"] as const){
+    const ids=new Set(snapshots[kind].map(h=>h.id))
+    const group=prev[kind].group
+    z[kind]={...z[kind],choice:{...z[kind].choice,ids:z[kind].choice.ids.filter(id=>ids.has(id))},
+      group:group&&(snapshots[kind].some(h=>h.groupName===group)||kind==="collection"&&pref.lists.includes(group))?group:""}
+   }
+   return z
   })
-  function choose(existing:boolean) {
-    void run("选择索引库",async()=>{
-      const path=await api.choose(existing)
-      if(!path)return
-      close();setStats(undefined);setPins([]);setPage(initial);select(emptySelection())
-      type("");submit("");move(0);configure({});expand(true);setLibrary(path);bump()
-    })
+ },[snapshots])
+ useEffect(()=>{
+  const node=scroll.current
+  if(!node||!page)return
+  const key=[current.id,current.offset,JSON.stringify(query)].join("|")
+  const nodes=()=>[node,...node.querySelectorAll<HTMLElement>(".sheet")]
+  const restore=positions.current[key]
+  if(restore)nodes().forEach((n,i)=>{const at=restore[i];if(at)n.scrollTo(at[0],at[1])})
+  else node.scrollTop=0
+  const save=()=>{positions.current[key]=nodes().map(n=>[n.scrollLeft,n.scrollTop])}
+  node.addEventListener("scroll",save,true)
+  return ()=>node.removeEventListener("scroll",save,true)
+ },[current.id,current.offset,page?.queryId])
+ const open:OpenSource=(hit,a,suite)=>action(async()=>{notify(await invoke<string>("open_source",{id:hit.id,snapshot:a!=="result",suite}))})
+ function remember(h:Hit){d.remember();return {ids:[h.id],cells:{}}}
+ function inspect(hit:Hit,a:Area){if(a==="result")d.remember();show({hit,area:a})}
+ async function add(kind:Kind,sel:Choice,options:Record<string,unknown>={}){
+  const reply=await engine<{added:number;skipped:number;conflicts?:{rowId:number;snapshotId:number}[]}>("add",{...selectionArgs(sel,true),kind,...options})
+  if(kind==="pin"){
+   if(!hasPins||pref.layout==="fold")patch({layout:"top"})
+   if(reply.conflicts?.length===1&&!reply.added){
+    const old=pins.find(p=>p.id===reply.conflicts![0].snapshotId)
+    if(old)inspect(old,"pin")
+   }
   }
-  function folders(add:boolean,remove?:Root) {
-    close()
-    void run(remove?"移除文件夹":add?"添加文件夹":"同步索引",async()=>{
-      const info=remove ? await api.remove(remove.id) : await api.scan(add)
-      if(!info)return
-      setStats(info);move(0);select(emptySelection());bump()
-      notify(remove?"已移除索引，原文件和图钉保留":`更新 ${info.updated} 个文件，跳过 ${info.skipped} 个未变文件`)
-    })
+  resnap();notify((kind==="pin"?"已固定 ":"已收集 ")+num(reply.added)+" 条"+(reply.skipped?"，跳过重复 "+num(reply.skipped)+" 条":""))
+ }
+ function pin(hit:Hit){
+  close()
+  const old=hit.pinned&&pins.find(p=>p.path===hit.path&&p.sheet===hit.sheet&&p.block===hit.block&&p.row===hit.row)
+  if(old)inspect(old,"pin");else task(()=>add("pin",remember(hit)))
+ }
+ function check(records:Hit[]){
+  if(d.progress||d.pending){problem("来源正在同步，请完成后再次核对");return}
+  task(async()=>{
+   const info=await engine<UI>("get")
+   const checks=await engine<Compare[]>("check",{ids:records.map(h=>h.id),revision:info.revision,dbId:info.dbId})
+   show({records,checks,revision:info.revision})
+  })
+ }
+ function board(a:Area):Board{
+  return {area:a,pref,patch,problem,items:a==="result"?page?.items??[]:filtered(a),choice:a==="result"?current.choice:zones[a].choice,
+   pick:c=>{focus(a);if(a==="result")d.pick(c);else zoneChange(a,{choice:c})},
+   open:h=>open(h,a),detail:h=>inspect(h,a),pin,collect:hit=>show({collect:remember(hit)})}
+ }
+ function dock(kind:Kind){
+  const z=zones[kind]
+  return <Snapshots board={board(kind)} all={snapshots[kind]} enabled={area===kind} {...{check,refresh:resnap,group:z.group,filter:z.filter}} close={()=>{collect(false);focus("result")}}
+    choose={s=>zoneChange(kind,{group:s})} onFilter={s=>zoneChange(kind,{filter:s})}/>
+ }
+ function output(part?:"detail"|"main"){
+  const sources:ExportSource[]=[]
+  function push(id:string,label:string,rows:Hit[],queryArgs?:Record<string,unknown>){
+   if(rows.length||queryArgs)sources.push({id,label,rows,args:queryArgs})
   }
-  function pinRows(rows:Hit[]) {
-    close();expand(true)
-    const ids=rows.filter(item=>!item.pinned).map(item=>item.id)
-    if(!ids.length) {notify("已在图钉对照区");return}
-    void run("固定记录",async()=>{
-      await api.pin(ids);select(emptySelection());bump();notify("已固定到图钉对照区")
-    })
+  if(live){
+   if(current.choice.ids.length){
+    const n=current.choice.ids.length
+    push("selected","结果 · 已选全部 "+num(n)+" 行",[],selectionArgs(current.choice,true))
+    if(query.filters?.length)push("selected-visible","结果 · 已选且通过筛选",[],selectionArgs(current.choice))
+   }
+   if(page?.total)push("all","筛选后全部结果 · "+num(page.total)+" 行",[],selectionArgs())
+   if(page?.main?.length&&query.mode==="reconcile")push("main","回填主表 · "+num(page.main.length)+" 行",[],{...args,part:"main"})
+   if(page?.detailCount)push("detail","按序明细 · "+num(page.detailCount)+" 行",[],{...selectionArgs(),part:"detail"})
   }
-  function toggle(hit:Hit,isPin:boolean) {
-    if(!isPin){pinRows([hit]);return}
-    close()
-    void run("取消固定",async()=>{await api.unpin(hit.id);select(emptySelection());bump();notify("已取消固定")})
+  for(const kind of ["pin","collection"] as const){
+   const all=marked(kind,true),selected=marked(kind),filtered=marked(kind,false,true),label=areaLabel[kind]
+   push(kind+"-selected",label+" · 已选 "+num(selected.length)+" 行",selected)
+   if(filtered.length!==selected.length)push(kind+"-visible",label+" · 已选且通过筛选 "+num(filtered.length)+" 行",filtered)
+   push(kind,label+" · 当前筛选全部 "+num(all.length)+" 行",all)
   }
-  function openRow(hit:Hit,isPin:boolean) {
-    close()
-    void run("打开来源",async()=>{
-      await api.open(hit.id,isPin)
-      notify(`已请求打开文件，请定位至 ${hit.sheet} · ${address(hit)}`)
-    })
+  const i=part?sources.findIndex(s=>s.id===part):area==="result"?0:sources.findIndex(s=>s.id.startsWith(area))
+  if(i>0)sources.unshift(...sources.splice(i,1))
+  if(!sources.length){problem("请先查询或选择需要下载的数据");return}
+  show({sources})
+ }
+ function copy(table:TableData,includeHeader:boolean,method:string="excel"){
+  task(async()=>{
+   await copyTable(table,method,includeHeader)
+   close();notify("已复制 "+num(table.rows.length)+" 行")
+  })
+ }
+ function copyCurrent(){
+  if(!count||!enabled||busy)return
+  async function run(all:boolean){
+   const data=area==="result"?await engine<Hit[]>("select",selectionArgs(choice,all)):marked(area,false,!all)
+   if(!data.length)throw Error("当前筛选隐藏了全部选择，请放宽条件")
+   const table=project(data,source,!!query.entries&&area==="result")
+   if(mode==="custom"){show({custom:table});return}
+   await copyTable(table,mode,header);notify("已复制"+areaLabel[area]+"区 "+num(data.length)+" 行")
   }
-  function copy(){
-    void run("复制",async()=>{
-      await api.copy(project(selected,columns,source),mode,fixedHeader||header)
-      notify(`已复制 ${count} 行`)
-    })
+  const next=()=>{
+   if(area==="result"?query.filters?.length:zones[area].filter||zones[area].group)show({confirm:"已选 "+num(count)+" 行，部分行可能已被筛除。是否包含被筛除行？",yes:()=>task(()=>run(true)),no:()=>task(()=>run(false))})
+   else task(()=>run(true))
   }
-  function save(format:Format){
-    close()
-    void run("保存新表",async()=>{
-      const path=await api.save(project(selected,columns,source),format)
-      if(path)notify(`已保存 ${count} 行到 ${path}`)
-    })
+  if(count>5000)show({confirm:"将复制 "+num(count)+" 行，可能需要较长时间。继续复制或改为下载？",yes:next,no:()=>output()})
+  else next()
+ }
+ function singleInput(s:string){
+  expand(false);focus("result")
+  if(pref.layout==="full")patch({layout:"top"})
+  if(query.entries)d.setQuery(s);else d.type(s)
+ }
+ function reset(){singleInput("");d.setQuery("");search.current?.focus()}
+ function focusInput(){search.current?.focus();search.current?.select()}
+ useEffect(()=>{
+  function keys(e:KeyboardEvent){
+   if(document.querySelector("dialog[open]")||e.isComposing)return
+   const key=e.key.toLowerCase()
+   if(key==="escape"){if(batch)expand(false);else select(clearChoice());return}
+   if(!(e.ctrlKey||e.metaKey))return
+   if(key==="k"||key==="f"){e.preventDefault();focusInput();return}
+   if(key==="t"){e.preventDefault();if(e.shiftKey)d.restore();else d.create();focusInput();return}
+   if(key!=="c"||!count||window.getSelection()?.toString())return
+   if((e.target as HTMLElement).closest("input:not([type=checkbox]),textarea,[contenteditable=true]"))return
+   e.preventDefault();copyCurrent()
   }
-  const props={
-    columns,chosen,onChange:select,onPin:toggle,onOpen:openRow,busy:!!busy,
-    onDetail:(hit:Hit,pins:boolean)=>show({kind:"detail",hit,pins}),
-    onColumns:(hit:Hit)=>show({kind:"columns",hit})
-  }
-
-  if(library===undefined)return <div className="center"><LoaderCircle className="spin"/>正在打开资料库…</div>
-  if(!library)return <Welcome busy={busy} error={error} choose={choose}/>
-  const problem=!!stats?.issues.length
-  const adding=!stats?.roots.length
-  const pinMode=chosen.pins&&count>0
-  const pathLabel=basename(library)
-  return <div className="app">
-    <aside>
-      <Brand/>
-      <button className="db" title={library} disabled={!!busy} onClick={()=>show({kind:"library"})}>
-        <Database/><div className="grow"><small>本机资料库</small><strong className="clip">{pathLabel}</strong></div><ArrowLeftRight/>
-      </button>
-      <div className="totals">
-        <div><strong>{stats?number(stats.files):"–"}</strong><small>文件</small></div>
-        <div><strong>{stats?number(stats.rows):"–"}</strong><small>数据行</small></div>
-      </div>
-      <div className="folders">
-        <h3>来源文件夹</h3>
-        {stats?.roots.map(root=><div className="line source" key={root.id}>
-          <Folder/><span title={root.path} className="clip grow">{basename(root.path)}</span>
-          <button className="icon" title="移除文件夹" onClick={()=>show({kind:"remove",root})} disabled={!!busy}><Trash2/></button>
-        </div>)}
-        <button disabled={!!busy} className="add" onClick={()=>folders(true)}><FolderPlus/>添加文件夹</button>
-      </div>
-      <div className="local"><small>Windows 预览版</small><small>手动同步 · 索引未加密</small></div>
-    </aside>
-    <main className="workspace">
-      <header className="search line">
-        <div className="input grow line">
-          <Search/>
-          <input ref={field} autoFocus value={input} aria-label="搜索表格" placeholder="搜索客户、合同、订单、项目或负责人"
-            onChange={e=>type(e.target.value)} onCompositionStart={()=>compose(true)}
-            onCompositionEnd={e=>{compose(false);type(e.currentTarget.value)}}
-            onKeyDown={e=>{
-              if(e.nativeEvent.isComposing)return
-              if(e.key==="Enter"){search(input);if(input===query)bump()}
-              if(e.key==="Escape")type("")
-            }}/>
-          {input?<button className="icon" aria-label="清空搜索" onClick={()=>{type("");search("");field.current?.focus()}}><X/></button>:<kbd>Ctrl K</kbd>}
-        </div>
-        <button className="bare" onClick={()=>show({kind:"help"})}><CircleHelp/>搜索语法</button>
-        <button onClick={()=>folders(false)} disabled={!!busy||adding}><RefreshCw className={busy==="同步索引"?"spin":""}/>增量同步</button>
-      </header>
-      {problem&&<button className="notice" onClick={()=>show({kind:"issues"})}>
-        <AlertTriangle/>{stats.issues.length} 项待处理，仅在已读取范围内查询 · 查看详情<ChevronRight/>
-      </button>}
-      {pins.length>0&&<section className="dock">
-        <button className="bare" onClick={()=>expand(!expanded)}><Pin/>图钉对照 · {pins.length} 条快照<ChevronDown className={expanded?"":"closed"}/></button>
-        {expanded&&<div className="pinbody"><Results {...props} pins query="" items={pins}/></div>}
-      </section>}
-      <div className="tools line">
-        <strong>{count?(pinMode?"图钉":"已选")+" "+count+" 行":query?"搜索结果":"全部记录"}</strong>
-        {count>0&&<button className="icon" title="清空选择" onClick={()=>select(emptySelection())}><X/></button>}
-        {count>0&&!pinMode&&<button className="bare" disabled={!!busy} onClick={()=>pinRows(selected)}><Pin/>固定</button>}
-        <div className="grow"/>
-        <select aria-label="复制模式" value={mode} onChange={e=>setMode(e.target.value as Mode)}>
-          <option value="excel">Excel / WPS</option><option value="card">聊天卡片</option>
-          <option value="markdown">Markdown</option><option value="plain">纯文本</option>
-        </select>
-        <label><input type="checkbox" checked={fixedHeader||header} disabled={fixedHeader} onChange={e=>include(e.target.checked)}/>含表头</label>
-        <label><input type="checkbox" checked={source} onChange={e=>attach(e.target.checked)}/>附来源</label>
-        <button disabled={!count||!!busy} onClick={copy} title="复制选中行 Ctrl+C"><Copy/>复制</button>
-        <button disabled={!count||!!busy} className="primary" onClick={()=>show({kind:"save"})}><Download/>下载新表</button>
-      </div>
-      <div className="results" ref={scroller}>
-        {searchError?<div className="center error">{searchError}<button onClick={bump}>重试</button></div>:
-          loading||!stats?<div className="center"><LoaderCircle className="spin"/>正在查询…</div>:
-          !page.items.length?<div className="center">
-            {adding?<FolderPlus/>:<SearchX/>}
-            <h2>{adding?"添加第一个表格文件夹":query?"未找到匹配的记录":"暂无可检索的数据"}</h2>
-            <p>{adding?"自动读取子目录中的 Excel 和 CSV 文件，保留源表原貌。":query?"尝试缩短关键词，或移除部分限定条件。":"请核对文件夹内容和同步状态。"}</p>
-            {adding?<button className="primary" disabled={!!busy} onClick={()=>folders(true)}><FolderPlus/>添加文件夹</button>:
-              query&&<button onClick={()=>{type("");search("")}}>查看全部记录</button>}
-          </div>:<Results {...props} pins={false} items={page.items} query={query}/>}
-      </div>
-      <footer className="line">
-        <div className="line grow clip">
-          {busy?<><LoaderCircle className="spin"/><span className="clip">{busy} {progress&&`${progress.done}/${progress.total} · ${progress.file}`}</span></>:
-           <><span className="clip" title={library}>{library}</span><small>· {elapsed} ms</small></>}
-        </div>
-        <span>{page.items.length?`${number(offset+1)} – ${number(offset+page.items.length)} 行`:"0 行"}</span>
-        <button className="icon" title="上一页" disabled={!offset||loading||!!busy} onClick={()=>move(offset-limit)}><ChevronLeft/></button>
-        <span>第 {offset/limit+1} 页</span>
-        <button className="icon" title="下一页" disabled={!page.hasMore||loading||!!busy} onClick={()=>move(offset+limit)}><ChevronRight/></button>
-      </footer>
-    </main>
-    {popup?.kind==="library"&&<Modal title="切换本机资料库" close={close}>
-      <small>当前索引库</small><p className="path">{library}</p>
-      <p>切换资料库将清空当前勾选。图钉与索引保留在原库中。预览版使用未加密的本机索引，需要手动同步。</p>
-      <div className="buttons">
-        <button onClick={()=>{close();choose(true)}}>打开已有库</button>
-        <button className="primary" onClick={()=>{close();choose(false)}}>新建索引库</button>
-      </div>
-    </Modal>}
-    {popup?.kind==="issues"&&<Modal title="同步详情" close={close}>
-      {stats?.issues.map((issue,i)=><p key={i} className="path">{issue}</p>)}
-    </Modal>}
-    {popup?.kind==="help"&&<Modal title="搜索语法" close={close}><SyntaxHelp/></Modal>}
-    {popup?.kind==="remove"&&<Modal title="移除来源文件夹？" close={close}>
-      <p className="path">{popup.root.path}</p>
-      <p>将从当前资料库清除此文件夹的索引。原文件和已固定的快照会保留。</p>
-      <div className="buttons"><button onClick={close}>取消</button>
-        <button className="danger" onClick={()=>folders(false,popup.root)}>移除索引</button>
-      </div>
-    </Modal>}
-    {popup?.kind==="save"&&<Modal title="下载为新表格" close={close}>
-      <p>将{pinMode?"图钉区":"结果区"}已选的 {count} 行另存为新表。按当前显示列的顺序保留表头，不同表格按列名合并对齐。</p>
-      <p>建议使用 XLSX 保留长编号和前导零。CSV 中的编号可能被办公软件自动转换。</p>
-      <label><input type="checkbox" checked={source} onChange={e=>attach(e.target.checked)}/>附带来源文件名、工作表、表块和行号</label>
-      <div className="buttons">
-        <button onClick={()=>save("csv")}>保存 CSV</button>
-        <button className="primary" onClick={()=>save("xlsx")}><Download/>保存 XLSX</button>
-      </div>
-    </Modal>}
-    {popup?.kind==="columns"&&<Modal title="显示列" close={close}>
-      <p>同步应用到列头相同的分组。勾选顺序决定复制和导出的列序。</p>
-      {popup.hit.headers.map((name,i)=>{
-        const checked=visible(popup.hit,columns)
-        return <label key={i} className="field">
-          <input type="checkbox" checked={checked.includes(i)} disabled={checked.length===1&&checked[0]===i}
-            onChange={e=>configure({...columns,[schema(popup.hit)]:e.target.checked?[...checked,i]:checked.filter(v=>v!==i)})}/>
-          <span className="grow">{name}</span><small>{checked.includes(i)?"第 "+(checked.indexOf(i)+1)+" 列":"隐藏"}</small>
-        </label>
-      })}
-      <div className="buttons">
-        <button onClick={()=>configure({...columns,[schema(popup.hit)]:popup.hit.headers.map((_,i)=>i)})}>恢复原列顺序</button>
-        <button className="primary" onClick={close}>完成</button>
-      </div>
-    </Modal>}
-    {popup?.kind==="detail"&&<Modal title={popup.pins?"图钉快照":"记录详情"} close={close} drawer>
-      <strong>{popup.hit.file}</strong>
-      <p className="path">{popup.hit.path}</p>
-      <p>{popup.hit.sheet} · {popup.hit.block} · {address(popup.hit)} · 第 {popup.hit.row} 行</p>
-      {popup.hit.stale&&<p className="warn">显示的是上次同步的记录，请核对原表。</p>}
-      <div className="buttons">
-        <button onClick={()=>openRow(popup.hit,popup.pins)} disabled={!!busy}><ExternalLink/>打开原文件</button>
-        <button onClick={()=>toggle(popup.hit,popup.pins)} disabled={!!busy}><Pin/>{popup.pins?"取消固定":popup.hit.pinned?"查看图钉":"固定此行"}</button>
-      </div>
-      <dl className="details">{popup.hit.headers.map((key,i)=><div key={i} className="line">
-        <div className="grow"><dt>{key}</dt><dd>{popup.hit.values[i]||"—"}</dd></div>
-        <button className="icon" title={"复制 "+key} disabled={!popup.hit.values[i]||!!busy} onClick={()=>{
-          const value=popup.hit.values[i]
-          close()
-          void run("复制字段",async()=>{await api.copy({headers:[key],rows:[[value]]},"plain",false);notify("已复制 "+key)})
-        }}><Copy/></button>
-      </div>)}</dl>
-    </Modal>}
-    {(note||error)&&<div className={"toast line"+(error?" failure":"")} role={error?"alert":"status"}>
-      {error?<AlertTriangle/>:<CheckCircle2/>}<span>{error||note}</span>
-      <button className="icon" aria-label="关闭提示" onClick={()=>{notify("");setError("")}}><X/></button>
-    </div>}
+  window.addEventListener("keydown",keys)
+  return ()=>window.removeEventListener("keydown",keys)
+ })
+ const running=d.running||busy
+ const theme=({system:"跟随系统",light:"浅色",dark:"深色"})[pref.theme]
+ const copyMode=mode==="card"||mode==="markdown"
+ const currentTotal=page?.total
+ const issues=stats.issues
+ const counts=issues.reduce((acc,s)=>{
+  const name=/密码|加密/.test(s)?"需密码":/占用|锁定/.test(s)?"占用":/离线|不可达|不存在|断开/.test(s)?"离线":"读取失败"
+  acc[name]=(acc[name]||0)+1;return acc
+ },{} as Record<string,number>)
+ const issueText=Object.entries(counts).map(([k,n])=>k+" "+n).join("　")
+ const disabled=busy||!enabled||!count
+ function openMore(){rename(view.title);show("more")}
+ function switchCollection(){
+  collect(!collection);focus(collection?"result":"collection")
+  if(!collection&&pref.layout==="full")patch({layout:"top"})
+ }
+ function runQuery(){
+  if(!d.ime){d.setQuery(input,true);expand(false);focus("result")}
+ }
+ function exportDone(path:string,n:number){
+  close();useNotice.getState().show({message:"已保存 "+num(n)+" 行至 "+basename(path),path})
+ }
+ if(!d.loaded)return <div className="center boot"><Brand/>{d.startup?<><p className="error">{d.startup}</p><button onClick={manage}>检查资料库</button></>:<p>正在打开资料库…</p>}</div>
+ return <main className="desk">
+  <div className="line global">
+   <Brand/>
+   <div className="line input grow">
+    <Search/><input ref={search} autoFocus aria-label="搜索表格" placeholder={query.entries?"当前为批量结果，输入关键词切回单搜":"搜索客户、合同号或项目 · Ctrl + K"} value={input}
+     onCompositionStart={()=>d.composing(true)} onCompositionEnd={()=>d.composing(false)}
+     onChange={e=>singleInput(e.target.value)} onKeyDown={e=>{if(e.key==="Enter"&&!e.nativeEvent.isComposing)runQuery()}}/>
+    {(input||query.entries)&&<button className="icon" title="清空查询" onClick={reset}><X/></button>}
+    <button className="icon" title="搜索语法" onClick={()=>show("help")}><CircleHelp/></button>
+   </div>
+   <button className={batch||query.entries?"active":""} onClick={()=>expand(!batch)}><ListChecks/>批量查询</button>
+   <button className={scoped?"active":"bare"} title="搜索范围与匹配方式" onClick={()=>show("options")}><SlidersHorizontal/>范围</button>
+   <button className="icon" title="历史与收藏" onClick={()=>show("history")}><Clock/></button>
+   <button className="icon" title="增量同步" disabled={d.pending||!!d.progress||!stats.roots.length} onClick={()=>action(()=>d.scan())}><RefreshCw className={d.pending||d.progress?"spin":""}/></button>
+   <button title="资料库与工作区设置" className="icon" onClick={manage}><Settings2/></button>
   </div>
+  <div className="line shortcuts">
+   <small>快捷条件</small>
+   {distinct([...pref.aliases.map(a=>a.name),...suggestions.map(s=>s.name)]).slice(0,5).map(s=><button key={s} className="bare" onClick={()=>{singleInput((input.trim()?input.trim()+" ":"")+s+":");search.current?.focus()}}>{s}</button>)}
+   <button className="icon" title="别名与词典" onClick={()=>show("aliases")}><BookOpenText/></button>
+   <div className="grow"/>
+   {scoped&&<button className="bare accent" onClick={()=>scopeApply({})}>取消范围<X/></button>}
+   {!!(query.filters?.length||query.sort)&&<button className="bare accent" onClick={()=>apply({...query,filters:[],sort:undefined})}>清除筛选与排序<X/></button>}
+   <button className="bare" title="切换分组依据" onClick={()=>apply({...query,groupBy:query.groupBy==="schema"?"sheet":"schema",filters:[]})}>{query.groupBy==="schema"?"按表头分组":"按来源分组"}</button>
+   <button className="bare" onClick={()=>update({view:{...view,compact:!view.compact}})}><Table2/>{view.compact?"分组表格":"紧凑摘要"}</button>
+   <button className="icon" title="更多操作" onClick={openMore}><Ellipsis/></button>
+  </div>
+  {batch&&<BatchPanel key={current.id} {...common} close={()=>expand(false)} initial={query.entries?query:undefined} run={b=>{
+   apply({...scope,...b,query:"",groupBy:query.groupBy},true);expand(false);focus("result")
+   if(pref.layout==="full")patch({layout:"top"})
+  }}/>}
+  <div className="line tabs">
+   <div className="line grow tabstrip">{d.tabs.map(t=><div key={t.id} className={"line tab"+(current===t?" selected":"")}>
+    <button className="bare" title={t.view.title} onClick={()=>{d.navigate(t);expand(false);focus("result")}} onDoubleClick={openMore}><span className="clip">{t.dirty?"• ":""}{t.view.title}</span></button>
+    <button title="关闭此标签" className="icon" onClick={()=>d.remove(t)}><X/></button>
+   </div>)}
+   <button className="icon" title="新建查询 Ctrl+T" onClick={()=>{d.create();expand(false);focusInput()}}><Plus/></button></div>
+   <button title="复制标签页" className="icon" onClick={()=>d.create(view)}><Files/></button>
+   <button disabled={!d.closed} title="恢复上个关闭标签" className="icon" onClick={d.restore}><Clock/></button>
+   <button className={"bare"+(docked?" accent":"")} disabled={!hasPins} onClick={()=>patch({layout:docked?"fold":"top"})}><Pin/>图钉 {pins.length}</button>
+  </div>
+  {d.progress?<div className="line coverage">
+   <RefreshCw className="spin"/><strong>正在同步　{d.progress.done} / {d.progress.total}</strong>
+   <progress max={d.progress.total||1} value={d.progress.done}/><span className="grow clip">{d.progress.file}</span>
+   <button className="bare" onClick={()=>action(()=>invoke("admin",{op:"cancel",args:{}}))}>取消同步</button>
+  </div>:!!(issues.length||page?.warnings?.length||invalidSource)&&<button className="notice clip" onClick={invalidSource?()=>show("options"):manage}><TriangleAlert/>
+   {invalidSource?"当前来源已失效，请重新绑定":(page?.warnings?.[0]||"仅在已读取范围内查询")+"　"+issueText}
+  </button>}
+  <div className="line actions">
+   <strong className="clip" title={"当前操作对象为"+areaLabel[area]}>{areaLabel[area]} · 已选 {num(count)} 行</strong>
+   {!!count&&<button className="icon" title="清空当前选择" onClick={()=>select(clearChoice())}><X/></button>}
+   {area==="result"&&<>
+    <button className="bare" disabled={!complete||!page?.total||busy} title="选择所有页面" onClick={()=>task(async()=>select({ids:await engine<number[]>("ids",args),cells:{}}))}>全选</button>
+    <button className="bare" disabled={disabled} onClick={()=>task(()=>add("pin",choice))}><Pin/>钉住</button>
+    <button className="bare" disabled={disabled} onClick={()=>show({collect:choice})}><FolderPlus/>收集</button>
+   </>}
+   <div className="grow"/>
+   <select aria-label="复制方式" value={mode} onChange={e=>format(e.target.value as Mode)}>
+    <option value="excel">Excel / WPS</option><option value="card">微信 / 钉钉 / 飞书</option><option value="markdown">Markdown</option><option value="custom">自定义</option><option value="plain">纯文本</option>
+   </select>
+   <label><input type="checkbox" disabled={copyMode} checked={copyMode||header} onChange={e=>head(e.target.checked)}/>表头</label>
+   <Tick v={source} label="来源" change={origin}/>
+   <button disabled={disabled} title="复制当前选区 Ctrl+C" onClick={copyCurrent}><Copy/>复制</button>
+   <button disabled={busy||!pins.length&&!lists.length&&!page?.total&&!page?.main?.length} className="primary" onClick={()=>output()}><Download/>下载新表</button>
+  </div>
+  {query.entries&&page&&<div className="line batchbar">
+   <strong>{query.mode==="reconcile"?"按序回填":"批量检索"}</strong>
+   <small>输入 {page.inputRows} 行　去重 {page.uniqueCount} 词　命中 {page.matchedKeywords?.length} 词　来源 {currentTotal} 行</small>
+   <button className="bare accent" onClick={()=>show("missing")} disabled={!page.unmatchedKeywords?.length}>未命中 {page.unmatchedKeywords?.length} 词</button>
+   {query.mode==="reconcile"&&<button className="bare accent" onClick={()=>show("main")}>回填主表</button>}
+   <button className="bare accent" onClick={()=>show("detail")}>逐项明细 {page.detailCount} 行</button>
+   <div className="grow"/><button className="icon" title="退出批量结果" onClick={reset}><X/></button>
+  </div>}
+  <div className={"stage"+(hasPins&&pref.layout==="right"?" side":"")} style={{"--pin-pane":pref.pinWidth+"%"} as React.CSSProperties}>
+   {hasPins&&dock("pin")}
+   {(!hasPins||pref.layout!=="full")&&<div className="workspace grow">
+    <div className="line resultbar">
+     <button className={"bare"+(area==="result"?" accent":"")} onClick={()=>focus("result")}>{query.query||query.entries?"查询结果":"全部记录"}　{page&&page.total!==null?num(page.total)+" 行":""}</button>
+     {running&&<button className="bare" onClick={d.cancel}><RefreshCw className="spin"/>取消</button>}
+     {page&&page.suggestionCount>0&&<button className="bare accent" onClick={()=>show("suggestions")}>查看扩展匹配 {page.suggestionCount} 条</button>}
+     <div className="grow"/>
+     {page&&<small>{page.items.length?num(current.offset+1)+"–"+num(current.offset+page.items.length):"0"} / {page.total===null?"统计中":num(page.total)}</small>}
+     <button className="icon" title="上一页" disabled={!current.offset||running} onClick={()=>d.flip(Math.max(0,current.offset-limit))}><ChevronLeft/></button>
+     <button className="icon" title="下一页" disabled={!page?.hasMore||running} onClick={()=>d.flip(current.offset+limit)}><ChevronRight/></button>
+    </div>
+    <div className="results" aria-busy={d.waiting} ref={scroll} onMouseDown={()=>focus("result")}>
+     {d.error?<div className="center"><TriangleAlert/><h2>本次查询未完成</h2><p className="error">{d.error}</p><button onClick={()=>apply(query,true)}>刷新查询</button></div>:
+     page?.items.length?<Results key={current.id} anchors={anchors.current[current.id]} {...board("result")} query={query} page={page} compact={view.compact} hideSource={current.hideSource} change={q=>apply(q)} allIds={group=>engine<number[]>("ids",{...args,group})}/>:
+     !stats.roots.length&&!running&&!d.progress?<div className="center">
+      <FolderPlus/><h2>添加表格文件夹</h2>
+      <p>选择本机的 Excel 或 CSV 文件夹，索引完成后即可查找和对照。<br/>下次打开会直接使用本地索引，原表保持只读。</p>
+      <button className="primary" disabled={d.pending} onClick={()=>action(()=>d.scan(true))}><Plus/>添加文件夹</button>
+     </div>:<div className="center">
+      <FileSearch/><h2>{running||d.waiting?"正在检索…":d.progress?"正在读取表格…":"没有匹配的记录"}</h2>
+      {!running&&!d.waiting&&!d.progress&&<><p>检查所选来源、列内条件和关键词，或尝试扩大搜索范围。</p>
+       <div className="line"><button onClick={()=>show("options")}>调整范围</button><button onClick={()=>apply({query:"",groupBy:"schema"},true)}>清空条件</button></div></>}
+     </div>}
+    </div>
+   </div>}
+   {collection&&dock("collection")}
+  </div>
+  <div className="line totalsBar">
+   <button className={"bare"+(collection?" active":"")} title="展开或收起收集区" onClick={switchCollection}><FolderPlus/>收集清单　{num(lists.length)}</button>
+   {area!=="result"&&<button className="bare" onClick={()=>{if(pref.layout==="full")patch({layout:"top"});focus("result")}}>返回结果区</button>}
+   <div className="grow"/>
+   {count>0&&summaryData?<button className="bare clip" title="查看全部统计" onClick={()=>show("stats")}>
+    <Activity/>{areaLabel[area]} · 已选 {num(count)} 行{hidden>0&&<span className="warn">其中 {num(hidden)} 行被筛除</span>}
+    <span className="clip">{summaryData.sources} 个来源　非空 {num(summaryData.nonEmpty)}　数值 {num(summaryData.numericCount)}
+     {summaryData.byUnit.length===1?"　合计 "+num(summaryData.byUnit[0].sum)+"　平均 "+num(summaryData.byUnit[0].average)+" "+summaryData.byUnit[0].unit:
+      summaryData.byUnit.length>1?"　查看 "+summaryData.byUnit.length+" 组统计":""}</span></button>:
+    <small className="clip">拖动选区 · Shift 连选 · Ctrl 追加 · 双击打开原表</small>}
+  </div>
+  <footer className="line">
+   <button className="bare" onClick={manage} title={library}><Database/><span className="clip">{basename(library)}</span></button>
+   <button className="bare" onClick={manage}>{stats.files} 个文件 · {num(stats.rows)} 行 · {issues.length?issues.length+" 项待处理":"来源管理"}</button>
+   <small className="clip">{d.stamp>0&&"最近同步　"+new Date(d.stamp).toLocaleString("zh-CN",{hour12:false})}</small>
+   <div className="grow"/>
+   {page&&<small>首屏 {d.ms} ms · {currentTotal===null?"统计中":num(currentTotal??0)+" 行"}</small>}
+   <button className="bare" title="切换主题" onClick={()=>patch({theme:pref.theme==="system"?"light":pref.theme==="light"?"dark":"system"})}><SunMoon/>{theme}</button>
+   <button className="icon" title="锁定资料库" onClick={()=>action(()=>invoke("admin",{op:"lock",args:{}}))}><LockKeyhole/></button>
+  </footer>
+  {popup==="help"&&<Modal title="搜索语法与快捷键" close={close}><SyntaxHelp/></Modal>}
+  {popup==="options"&&<SearchOptions {...common} {...{stats,catalog,scope,apply:scopeApply}}/>}
+  {popup==="aliases"&&<AliasDialog {...common} {...{stats,catalog}}/>}
+  {popup==="history"&&<History {...common} current={query.entries?undefined:view} replay={v=>{d.create(v);expand(false)}}/>}
+  {popup==="stats"&&summaryData&&<Modal title="当前选择统计" close={close}>
+   <p>共 {summaryData.rows} 行，来自 {summaryData.sources} 个表块。{summaryData.nonEmpty} 个非空单元格，{summaryData.numericCount} 个数值。</p>
+   <table><thead><tr><th>单位</th><th>个数</th><th>合计</th><th>平均</th></tr></thead>
+    <tbody>{summaryData.byUnit.map(t=><tr key={t.unit}><td>{t.unit||"未标注"}</td><td>{t.count}</td><td>{t.sum}</td><td>{t.average}</td></tr>)}</tbody></table>
+  </Modal>}
+  {popup==="more"&&<Modal title="当前标签与工具" close={close}>
+   <div className="stack">
+    <div className="line"><Text value={title} onChange={rename} placeholder="自定义标签名称"/><button disabled={!title.trim()} onClick={()=>{update({view:{...view,title:title.trim()},renamed:true});close()}}>重命名</button></div>
+    <Tick label="收起表格来源列" v={current.hideSource} change={hideSource=>update({hideSource})}/>
+    <button onClick={()=>show("aliases")}><BookOpenText/>字段别名、企业简称与自定义拼音</button>
+    <button onClick={()=>{close();action(()=>d.scan(true))}} disabled={d.pending||!!d.progress}><FolderPlus/>添加文件夹</button>
+    <button onClick={()=>{close();manage()}}><Settings2/>管理资料库与来源</button>
+    <button onClick={()=>show("help")}><CircleHelp/>搜索语法与快捷键</button>
+   </div>
+  </Modal>}
+  {popup==="suggestions"&&page&&<Extended key={page.queryId} args={args} offset={current.offset} initial={page.suggestions}
+   count={page.suggestionCount} close={close} confirm={h=>show({collect:remember(h),expanded:h})}/>}
+  {(popup==="detail"||popup==="main"||popup==="missing")&&page&&<BatchResults page={page} query={query} close={close} copy={copy} initial={popup} save={()=>output(popup==="detail"?"detail":"main")}/>}
+  {popup&&typeof popup==="object"&&<>
+   {"edit" in popup&&<SheetEditor path={popup.edit.path} sheet={popup.edit.sheet} close={close} onRefresh={d.refresh}/>}
+   {"keys" in popup&&<KeyDialog hit={popup.keys} close={close} done={d.refresh}/>}
+   {"records" in popup&&<CheckList {...popup} {...details} open={open}/>}
+   {"hit" in popup&&<Detail {...details} {...popup} open={open} pin={()=>pin(popup.hit)} collect={()=>show({collect:remember(popup.hit)})} edit={()=>show({edit:popup.hit})} keys={()=>show({keys:popup.hit})}/>}
+   {"sources" in popup&&<ExportDialog {...popup} source={source} columns={pref.columns} close={close} onSaved={exportDone}/>}
+   {"custom" in popup&&<CustomCopy {...common} table={popup.custom} apply={spec=>copy(popup.custom,header,spec.pattern?"template:"+spec.pattern:"delimiter:"+spec.separator)}/>}
+   {"collect" in popup&&<Collect selection={popup.collect} expanded={popup.expanded} args={args} lists={lists} names={pref.lists} close={close}
+    save={async(groupName,note,collectionConflict)=>{
+     await add("collection",popup.collect,{groupName,note,collectionConflict,confirmedSuggestionIds:popup.expanded?[popup.expanded.id]:[]})
+     if(!pref.lists.includes(groupName))patch({lists:[...pref.lists,groupName]})
+     close()
+    }}/>}
+   {"confirm" in popup&&<Modal title="确认操作范围" close={close}>
+    <p>{popup.confirm}</p>
+    <div className="buttons"><button onClick={close}>取消</button>
+     {popup.no&&<button onClick={()=>{close();popup.no?.()}}>{popup.confirm.includes("下载")?"下载新表":"仅当前可见"}</button>}
+     <button className="primary" onClick={()=>{close();popup.yes()}}>继续全部</button>
+    </div>
+   </Modal>}
+  </>}
+ </main>
+}
+
+function Extended({args,offset,initial,count,close,confirm}:{args:Query;offset:number;initial:Hit[];count:number;close:()=>void;confirm:(h:Hit)=>void}){
+ const [at,go]=useState(0),[rows,show]=useState<Hit[]>([])
+ const [error,fail]=useState("")
+ useEffect(()=>{
+  if(offset===at){show(initial);return}
+  let live=true
+  engine<{suggestions:Hit[]}>("search",{...args,offset:at,limit}).then(p=>{if(live)show(p.suggestions)}).catch(e=>{if(live)fail(String(e))})
+  return ()=>{live=false}
+ },[at])
+ const flip=(n:number)=>{show([]);fail("");go(n)}
+ return <Modal title="扩展匹配 · 请逐条确认" close={close} wide>
+  <p>以下记录未计入命中结果。请核对名称与业务编号后再收集。</p>
+  <div className="buttons">
+   <small>{rows.length?at+1+"–"+(at+rows.length)+" / "+count:"读取中…"}</small>
+   <button disabled={!at} onClick={()=>flip(at-limit)}>上一页</button>
+   <button disabled={at+limit>=count} onClick={()=>flip(at+limit)}>下一页</button>
+  </div>
+  {error&&<p className="error">{error}</p>}
+  {rows.map(h=><div className="review" key={h.id}>
+   <div className="line"><strong>{h.file} / {h.sheet} · {address(h)}</strong><small className="grow clip">{h.reasons.join("、")}</small>
+    <button onClick={()=>confirm(h)}>确认并收集</button>
+   </div>
+   <p>{h.headers.map((c,i)=>c+" "+h.values[i]).join("　")}</p>
+  </div>)}
+ </Modal>
+}
+
+function Collect({selection,expanded,args,names,lists,close,save}:{selection:Choice;expanded?:Hit;args:Query;names:string[];lists:Hit[];close:()=>void;save:(group:string,note:string,conflict:string)=>Promise<void>}){
+ const groups=distinct([...names,...lists.map(h=>h.groupName)])
+ const [name,target]=useState(groups[0]||"默认清单"),[note,type]=useState(""),[conflict,pick]=useState("skip")
+ const [error,fail]=useState(""),[pending,wait]=useState(false),[incoming,preview]=useState<Hit[]>()
+ const old=lists.filter(h=>h.groupName===name.trim())
+ useEffect(()=>{
+  if(expanded){preview([expanded]);return}
+  if(!lists.length){preview([]);return}
+  engine<Hit[]>("select",{...args,filters:undefined,selection:{ids:selection.ids}}).then(preview).catch(e=>fail(String(e)))
+ },[])
+ const duplicates=(incoming??[]).flatMap(h=>{
+  const prev=old.find(o=>h.path===o.path&&h.sheet===o.sheet&&h.block===o.block&&
+    (h.keyColumns.length?h.keyColumns.every(c=>getValue(h,c)&&getValue(h,c)===getValue(o,c)):h.row===o.row))
+  if(!prev)return []
+  const diffs=distinct([...h.headers,...prev.headers]).filter(c=>getValue(h,c)!==getValue(prev,c))
+  return diffs.length?[{prev,h,diffs}]:[]
+ })
+ async function submit(){
+  wait(true)
+  try{await save(name.trim(),note,conflict)}catch(e){fail(String(e));wait(false)}
+ }
+ return <Modal title={"加入收集 · "+selection.ids.length+" 行"} close={close}>
+  <div className="stack">
+   <div className="line"><Pick label="已有清单" values={groups} value={name} set={target}/><Text value={name} onChange={target} placeholder="可输入新清单名称"/></div>
+   <Text value={note} onChange={type} placeholder="为本次收集添加备注"/>
+   <p>保留完整快照，默认交付当前选中的字段。再次收集同一记录时</p>
+   {duplicates.length>0&&<div className="previewtable">
+    <p className="warn">同一标识下有不同值。跳过保留旧版，另存可同时保留两版。</p>
+    {duplicates.map(({prev,h,diffs})=><div key={h.id}><strong>{h.file} · {address(h)}</strong>
+     {diffs.map(c=><p key={c}>{c}　{getValue(prev,c)||"空"} → {getValue(h,c)||"空"}</p>)}
+    </div>)}
+   </div>}
+   <select value={conflict} onChange={e=>pick(e.target.value)}><option value="skip">跳过重复</option><option value="appendFields">补充选中字段，遇不同值跳过</option><option value="saveCopy">另存一份</option></select>
+   {error&&<p className="error">{error}</p>}
+   <div className="buttons"><button onClick={close}>取消</button><button className="primary" disabled={!name.trim()||pending||!incoming} onClick={submit}>{pending?"收集中…":"确认收集"}</button></div>
+  </div>
+ </Modal>
 }
 createRoot(document.getElementById("root")!).render(<App/>)

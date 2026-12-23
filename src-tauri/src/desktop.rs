@@ -1,69 +1,61 @@
-//! Native capabilities stay in the desktop host. The WebView never supplies file-system paths.
+//! Native capabilities stay in the desktop host. Paths for new files and
+//! folders are always resolved by a native dialog, not by the WebView.
+mod admin;
+mod background;
+mod office;
+use admin::Settings;
 use eqs_core::{
-    engine::{self, Hit, Page, Res, Stats},
-    output,
+    database,
+    engine::{self, Res, Stats},
+    output, parser,
 };
-use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    sync::{Mutex, RwLock},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
+        Mutex, RwLock,
+    },
+    time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tauri_plugin_opener::OpenerExt;
 
 #[derive(Default)]
 struct Library {
     path: RwLock<Option<PathBuf>>,
+    lease: Mutex<Option<fs::File>>,
     writing: Mutex<()>,
+    settings: Mutex<Settings>,
+    exports: Mutex<Vec<PathBuf>>,
+    pending: Mutex<Option<PathBuf>>,
+    generation: AtomicU64,
+    watches: AtomicU64,
+    dirty: AtomicBool,
+    initial: AtomicBool,
+    locking: AtomicBool,
+    warning: Mutex<String>,
 }
-
-#[derive(Serialize, Deserialize)]
-struct Config {
-    db_path: PathBuf,
-}
-
 #[derive(Clone, Serialize)]
 struct Progress<'a> {
     done: usize,
     total: usize,
     file: &'a str,
 }
-
 const BUSY: &str = "资料库正在执行操作，请稍后再试";
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
-
 async fn worker<T: Send + 'static>(action: impl FnOnce() -> Res<T> + Send + 'static) -> Res<T> {
     tauri::async_runtime::spawn_blocking(action)
         .await
         .map_err(err)?
 }
-
-fn config_path(app: &AppHandle) -> Res<PathBuf> {
-    Ok(app
-        .path()
-        .app_local_data_dir()
-        .map_err(err)?
-        .join("bootstrap.json"))
-}
-
-fn check_local(path: &Path) -> Res<()> {
-    let text = path.to_str().ok_or("文件名无法表示")?;
-    if !path.is_absolute()
-        || text.starts_with(r"\\")
-        || text.starts_with("//")
-        || text.chars().skip(2).any(|c| c == ':')
-    {
-        return Err("预览版请使用本机磁盘路径".into());
-    }
-    Ok(())
-}
-
 fn with_db<T>(app: &AppHandle, write: bool, op: impl FnOnce(&Path) -> Res<T>) -> Res<T> {
     let lib = app.state::<Library>();
     let _write = if write {
@@ -72,15 +64,23 @@ fn with_db<T>(app: &AppHandle, write: bool, op: impl FnOnce(&Path) -> Res<T>) ->
         None
     };
     let db = lib.path.read().map_err(|_| BUSY)?;
-    let path = db.as_deref().ok_or("请选择索引库")?;
-    if !path.is_file() {
-        return Err("索引库不可用，请重新选择".into());
+    let path = db.as_deref().ok_or("请解锁资料库")?;
+    if lib.locking.load(SeqCst) || !path.is_file() {
+        return Err("资料库已锁定或不可用".into());
     }
-    op(path)
+    let result = op(path);
+    if result.is_ok() && write {
+        lib.dirty.store(true, SeqCst);
+    }
+    if lib.locking.load(SeqCst) {
+        return Err("资料库已锁定".into());
+    }
+    result
 }
-
 fn select_path(mut path: PathBuf, ext: &str) -> Res<PathBuf> {
-    check_local(&path)?;
+    if !path.is_absolute() || path.to_string_lossy().chars().skip(2).any(|c| c == ':') {
+        return Err("请选择有效本地路径".into());
+    }
     if path.extension().is_none() {
         path.set_extension(ext);
     }
@@ -92,203 +92,203 @@ fn select_path(mut path: PathBuf, ext: &str) -> Res<PathBuf> {
     }
     Ok(path)
 }
-
-#[tauri::command]
-async fn bootstrap(app: AppHandle) -> Res<Option<String>> {
-    worker(move || {
-        let cfg = config_path(&app)?;
-        if !cfg.exists() {
-            return Ok(None);
-        }
-        let Config { db_path } = serde_json::from_slice(&fs::read(cfg).map_err(err)?)
-            .map_err(|_| "配置不可读，请重新选择索引库")?;
-        check_local(&db_path)?;
-        if !db_path.is_file() {
-            return Err("上次的索引库已移动或暂不可用，请重新选择文件".into());
-        }
-        let lib = app.state::<Library>();
-        let _write = lib.writing.try_lock().map_err(|_| BUSY)?;
-        engine::init(&db_path)?;
-        let name = db_path.display().to_string();
-        *lib.path.write().map_err(|_| BUSY)? = Some(db_path);
-        Ok(Some(name))
-    })
-    .await
+fn save_as(app: &AppHandle, name: &str, ext: &str, dir: Option<&Path>) -> Res<Option<PathBuf>> {
+    let safe = name.replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_");
+    let mut d = app
+        .dialog()
+        .file()
+        .set_title("保存新文件")
+        .set_file_name(safe)
+        .add_filter("文件", &[ext]);
+    if let Some(folder) = dir {
+        d = d.set_directory(folder);
+    }
+    let Some(f) = d.blocking_save_file() else {
+        return Ok(None);
+    };
+    let p = select_path(f.into_path().map_err(err)?, ext)?;
+    if p.try_exists().map_err(err)? {
+        return Err("文件已存在，请另选新文件名。原件未覆盖".into());
+    }
+    Ok(Some(p))
 }
-
-#[tauri::command]
-async fn choose_library(app: AppHandle, existing: bool) -> Res<Option<String>> {
-    worker(move || {
-        let dialog = app
-            .dialog()
-            .file()
-            .add_filter("ExcelQuickSearch 索引库", &["db"]);
-        let choice = if existing {
-            dialog.set_title("打开已有索引库").blocking_pick_file()
-        } else {
-            dialog
-                .set_title("新建本地索引库（未加密）")
-                .set_file_name("eqs_index.db")
-                .blocking_save_file()
-        };
-        let Some(file) = choice else { return Ok(None) };
-        let path = select_path(file.into_path().map_err(err)?, "db")?;
-        if existing && !path.is_file() {
-            return Err("未找到所选索引库".into());
-        }
-        if !existing && path.try_exists().map_err(err)? {
-            return Err("文件已存在，请改名新建，或选择“打开已有库”".into());
-        }
-        let lib = app.state::<Library>();
-        let _write = lib.writing.try_lock().map_err(|_| BUSY)?;
-        let mut current = lib.path.write().map_err(|_| BUSY)?;
-        let cfg = config_path(&app)?;
-        let dir = cfg.parent().ok_or("配置位置不可用")?;
-        fs::create_dir_all(dir).map_err(err)?;
-        engine::init(&path)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(err)?;
-        tmp.write_all(
-            &serde_json::to_vec(&Config {
-                db_path: path.clone(),
-            })
-            .map_err(err)?,
-        )
-        .map_err(err)?;
-        tmp.as_file().sync_all().map_err(err)?;
-        tmp.persist(&cfg).map_err(err)?;
-        let name = path.display().to_string();
-        *current = Some(path);
-        Ok(Some(name))
-    })
-    .await
+fn folder(app: &AppHandle, title: &str) -> Res<Option<PathBuf>> {
+    app.dialog()
+        .file()
+        .set_title(title)
+        .blocking_pick_folder()
+        .map(|f| f.into_path().map_err(err))
+        .transpose()
 }
-
+fn progress(app: &AppHandle) -> impl Fn(usize, usize, &str) + '_ {
+    move |done, total, file| {
+        let _ = app.emit("scan-progress", Progress { done, total, file });
+    }
+}
 #[tauri::command]
 async fn scan(app: AppHandle, add: bool) -> Res<Option<Stats>> {
     worker(move || {
         let dir = if add {
-            let Some(file) = app
-                .dialog()
-                .file()
-                .set_title("选择本机表格文件夹")
-                .blocking_pick_folder()
-            else {
+            let Some(d) = folder(&app, "选择表格文件夹")? else {
                 return Ok(None);
             };
-            let path = file.into_path().map_err(err)?;
-            check_local(&path)?;
-            Some(path)
+            Some(d)
         } else {
             None
         };
-        with_db(&app, true, |db| {
-            engine::sync(db, dir.as_deref(), |done, total, file| {
-                let _ = app.emit("scan-progress", Progress { done, total, file });
-            })
-            .map(Some)
-        })
+        let out = with_db(&app, true, |db| {
+            engine::sync(db, dir.as_deref(), progress(&app))
+        })?;
+        if add {
+            app.state::<Library>().watches.fetch_add(1, SeqCst);
+        }
+        Ok(Some(out))
     })
     .await
 }
-
 #[tauri::command]
 async fn stats(app: AppHandle) -> Res<Stats> {
     worker(move || with_db(&app, false, engine::stats)).await
 }
 #[tauri::command]
 async fn remove_root(app: AppHandle, id: i64) -> Res<Stats> {
-    worker(move || with_db(&app, true, |db| engine::remove(db, id))).await
-}
-#[tauri::command]
-async fn search(app: AppHandle, query: String, offset: usize, limit: usize) -> Res<Page> {
     worker(move || {
-        with_db(&app, false, |db| {
-            engine::search(db, &query, offset, limit.clamp(1, 200))
-        })
+        let info = with_db(&app, true, |db| engine::remove(db, id))?;
+        app.state::<Library>().watches.fetch_add(1, SeqCst);
+        Ok(info)
     })
     .await
 }
 #[tauri::command]
-async fn pins(app: AppHandle) -> Res<Vec<Hit>> {
-    worker(move || with_db(&app, false, engine::pins)).await
-}
-#[tauri::command]
-async fn pin(app: AppHandle, row_ids: Vec<i64>) -> Res<()> {
+async fn engine_cmd(app: AppHandle, op: String, mut args: Value) -> Res<Value> {
+    if op == "cancel" {
+        engine::cancel_all();
+        return Ok(Value::Null);
+    }
     worker(move || {
-        with_db(&app, true, |db| {
-            for id in row_ids {
-                engine::pin(db, id)?
-            }
-            Ok(())
-        })
-    })
-    .await
-}
-#[tauri::command]
-async fn unpin(app: AppHandle, pin_id: i64) -> Res<()> {
-    worker(move || with_db(&app, true, |db| engine::unpin(db, pin_id))).await
-}
-
-#[tauri::command]
-async fn open_source(app: AppHandle, id: i64, snapshot: bool) -> Res<()> {
-    worker(move || {
-        with_db(&app, false, |db| {
-            let conn =
-                Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(err)?;
-            let sql = if snapshot {
-                "SELECT file_path FROM snapshots WHERE kind='pin' AND id=?1"
-            } else {
-                "SELECT file_path FROM active_rows WHERE row_id=?1"
+        let lib = app.state::<Library>();
+        let ver = lib.generation.load(SeqCst);
+        if op == "relocate" {
+            let Some(p) = folder(&app, "指定来源迁移后的根目录")? else {
+                return Ok(Value::Null);
             };
-            let file: String = conn
-                .query_row(sql, [id], |r| r.get(0))
-                .map_err(|_| "原记录已变更，请刷新查询")?;
-            let path = Path::new(&file);
-            check_local(path)?;
-            let ext = path
-                .extension()
-                .and_then(|x| x.to_str())
-                .unwrap_or("")
-                .to_lowercase();
-            if !matches!(
-                ext.as_str(),
-                "xlsx" | "xls" | "xlsm" | "xlsb" | "ods" | "csv"
-            ) || !path.is_file()
-            {
-                return Err("原表不可用或格式不受支持".into());
+            args["path"] = json!(p);
+        }
+        let serial = matches!(
+            &*op,
+            "retry" | "rebuild" | "relocate" | "toggle" | "keys" | "rules"
+        );
+        let out = with_db(&app, serial, |db| {
+            if lib.generation.load(SeqCst) != ver {
+                return Err("资料库已切换".into());
             }
-            app.opener().open_path(file, None::<&str>).map_err(err)
+            if op == "rebuild" {
+                return Ok(json!(engine::rebuild(db, progress(&app))?));
+            }
+            engine::command(db, &op, args)
+        })?;
+        if matches!(&*op, "toggle" | "relocate") {
+            lib.watches.fetch_add(1, SeqCst);
+        }
+        if matches!(
+            &*op,
+            "set" | "add" | "edit" | "reorder" | "delete" | "refresh"
+        ) {
+            lib.dirty.store(true, SeqCst);
+        }
+        Ok(out)
+    })
+    .await
+}
+#[tauri::command]
+async fn parser_cmd(app: AppHandle, op: String, args: Value) -> Res<Value> {
+    worker(move || with_db(&app, op == "save", |db| parser::command(db, &op, args))).await
+}
+#[tauri::command]
+async fn open_source(
+    app: AppHandle,
+    id: i64,
+    snapshot: bool,
+    suite: Option<String>,
+) -> Res<String> {
+    worker(move || {
+        with_db(&app, false, |db| {
+            office::locate(&app, db, id, snapshot, suite)
         })
     })
     .await
 }
-
 #[tauri::command]
-async fn export_rows(
-    app: AppHandle,
-    headers: Vec<String>,
-    rows: Vec<Vec<String>>,
-    format: String,
-) -> Res<Option<String>> {
+async fn export_book(app: AppHandle, request: Value) -> Res<Value> {
     worker(move || {
-        if !matches!(format.as_str(), "xlsx" | "csv") {
-            return Err("不支持的导出格式".into());
-        }
-        let file = app
-            .dialog()
-            .file()
-            .set_title("保存为新表格")
-            .add_filter("表格", &[format.as_str()])
-            .set_file_name(format!("查询结果.{format}"))
-            .blocking_save_file();
-        let Some(f) = file else { return Ok(None) };
-        let path = select_path(f.into_path().map_err(err)?, &format)?;
-        output::export(&path, &headers, &rows, &format)?;
-        Ok(Some(path.display().to_string()))
+        let lib = app.state::<Library>();
+        let ver = lib.generation.load(SeqCst);
+        let ext = match request["format"].as_str() {
+            Some("csv") => "csv",
+            Some("xlsx") => "xlsx",
+            _ => return Err("请选择 XLSX 或 CSV".into()),
+        };
+        let default = format!("查询结果.{ext}");
+        let name = request["fileName"].as_str().unwrap_or(&default);
+        let Some(path) = save_as(&app, name, ext, None)? else {
+            return Ok(Value::Null);
+        };
+        with_db(&app, true, |db| {
+            if ver != lib.generation.load(SeqCst) {
+                return Err("资料库已变更".into());
+            }
+            let parent = path.to_string_lossy().to_lowercase();
+            let roots = background::roots(db)?;
+            if roots.iter().any(|root| {
+                parent.starts_with(&format!(
+                    "{}\\",
+                    root.to_string_lossy().trim_end_matches('\\').to_lowercase()
+                ))
+            }) {
+                if !app
+                    .dialog()
+                    .message("目标在监听范围内。继续导出会将此路径排除在自动索引之外。")
+                    .buttons(tauri_plugin_dialog::MessageDialogButtons::OkCancel)
+                    .blocking_show()
+                {
+                    return Ok(Value::Null);
+                }
+                engine::exclude(db, &path)?;
+            }
+            let n = output::export_book(db, &path, request)?;
+            let mut saved = lib.exports.lock().unwrap();
+            saved.push(path.clone());
+            if saved.len() > 24 {
+                saved.remove(0);
+            }
+            Ok(json!({"path":path,"count":n}))
+        })
     })
     .await
 }
-
+#[tauri::command]
+async fn open_export(app: AppHandle, path: PathBuf, reveal: bool) -> Res<()> {
+    worker(move || {
+        if !app
+            .state::<Library>()
+            .exports
+            .lock()
+            .unwrap()
+            .contains(&path)
+            || !path.is_file()
+        {
+            return Err("导出文件不存在或已切换资料库".into());
+        }
+        if reveal {
+            app.opener().reveal_item_in_dir(path).map_err(err)
+        } else {
+            app.opener()
+                .open_path(path.to_string_lossy(), None::<&str>)
+                .map_err(err)
+        }
+    })
+    .await
+}
 #[tauri::command]
 async fn copy_rows(
     headers: Vec<String>,
@@ -299,7 +299,14 @@ async fn copy_rows(
     worker(move || {
         use clipboard_win::{raw, Clipboard};
         let (text, html) = output::clipboard(&headers, &rows, &mode, include_header)?;
-        let _lock = Clipboard::new_attempts(10).map_err(|_| "剪贴板被占用，请重试")?;
+        let _lock = (0..10)
+            .find_map(|i| {
+                if i > 0 {
+                    std::thread::sleep(Duration::from_millis(20))
+                }
+                Clipboard::new().ok()
+            })
+            .ok_or("剪贴板被占用，请重试")?;
         raw::set_string(&text).map_err(|_| "无法写入剪贴板")?;
         if let Some(table) = html {
             let fmt = raw::register_format("HTML Format").ok_or("剪贴板仅写入纯文本")?;
@@ -309,24 +316,90 @@ async fn copy_rows(
     })
     .await
 }
-
+fn show(app: &AppHandle, toggle: bool) {
+    if let Some(w) = app.get_webview_window("main") {
+        if toggle && w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false) {
+            let _ = w.hide();
+        } else {
+            let _ = w.unminimize();
+            let _ = w.show();
+            let _ = w.set_focus();
+        }
+    }
+}
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, _, event| {
+                    if event.state() == ShortcutState::Pressed {
+                        show(app, true)
+                    }
+                })
+                .build(),
+        )
         .manage(Library::default())
+        .setup(|app| {
+            use tauri::{
+                menu::MenuBuilder,
+                tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+            };
+            let menu = MenuBuilder::new(app)
+                .text("show", "显示工作台")
+                .text("lock", "锁定资料库")
+                .separator()
+                .text("quit", "退出")
+                .build()?;
+            TrayIconBuilder::new()
+                .icon(app.default_window_icon().unwrap().clone())
+                .tooltip("ExcelQuickSearch")
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id().as_ref() {
+                    "show" => show(app, false),
+                    "quit" => app.exit(0),
+                    "lock" => {
+                        let app = app.clone();
+                        std::thread::spawn(move || admin::lock(&app));
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if matches!(
+                        event,
+                        TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        }
+                    ) {
+                        show(tray.app_handle(), false)
+                    }
+                })
+                .build(app)?;
+            background::start(app.handle().clone());
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.state::<Library>().settings.lock().unwrap().tray {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
-            bootstrap,
-            choose_library,
+            admin::admin,
             stats,
             scan,
             remove_root,
-            search,
-            pins,
-            pin,
-            unpin,
+            engine_cmd,
+            parser_cmd,
             open_source,
-            export_rows,
+            export_book,
+            open_export,
             copy_rows
         ])
         .run(tauri::generate_context!())

@@ -1,80 +1,129 @@
-import { invoke } from "@tauri-apps/api/core"
-
-export interface Root { id: number; path: string }
-export interface Stats {
-  roots: Root[]; files: number; rows: number; issues: string[]
-  skipped: number; updated: number
+import {invoke} from "@tauri-apps/api/core"
+export const engine=<T=unknown>(op:string,args:object={})=>invoke<T>("engine_cmd",{op,args})
+export type Root={id:number,path:string,enabled?:boolean}
+export interface Stats { roots:Root[];files:number;rows:number;issues:string[];skipped:number;updated:number;lastSync?:number }
+export interface Progress {done:number;total:number;file:string}
+export type Kind="pin"|"collection"
+export type Area=Kind|"result"
+export interface Source {fileId:number;workspaceId:number;file:string;sheet:string;block:string;headers:string[];path:string;keyColumns:string[]}
+export interface Hit extends Source {
+  id:number;row:number;firstCol:number;values:string[];pinned:boolean;stale:boolean
+  group:string;schema:string;types:string[];meta:any;matchedKeywords:string[];reasons:string[];matchedColumns:string[];inputRow?:number
+  note:string;groupName:string;projection:string[];state:string;capturedMs:number;memoryOnly?:boolean
 }
-export interface Hit {
-  id: number; file: string; path: string; sheet: string; block: string
-  row: number; firstCol: number; headers: string[]; values: string[]
-  pinned: boolean; stale: boolean
+export type Alias={name:string;columns:string[];workspaceId?:number;fileId?:number;sheet?:string;block?:string}
+export type Group={key:string;headers:string[];empty:string[];count:number;title:string}
+export type Scope={workspaceId?:number;fileId?:number;sheet?:string;block?:string;onlineOnly?:boolean;history?:boolean;visibleOnly?:boolean;searchFormulas?:boolean}
+export type Rule={column:string;value:string;exact?:boolean;group?:string}
+export type Sort={column:string;desc:boolean;type:"auto"|"text"|"date"|"number"}
+export type BatchMode="lookup"|"reconcile"
+export type Batch={mode:BatchMode;entries:string[];columnFilter?:string;returnColumns?:string[];matchMode:"contains"|"exact";part?:"main"|"detail"}
+export type Query=Scope&Partial<Batch>&{query:string;filters?:Rule[];sort?:Sort;groupBy:"sheet"|"schema";enhancements?:string[];revision?:number;dbId?:string}
+export type LookupRow={inputRow:number;raw:string;status:"blank"|"none"|"one"|"many";duplicate:boolean;count:number;output:string[]}
+export type Page={items:Hit[];total:number|null;hasMore:boolean;dbId:string;revision:number;queryId:string;groups:Group[];suggestions:Hit[];suggestionCount:number;tookMs:number;matchedKeywords?:string[];unmatchedKeywords?:string[];inputRows?:number;uniqueCount?:number;main?:LookupRow[];detailCount?:number;memoryOnly?:boolean;warnings?:string[]}
+export type Choice={ids:number[];cells:Record<number,string[]>}
+export const clearChoice=():Choice=>({ids:[],cells:{}})
+export type Totals={rows:number;sources:number;nonEmpty:number;numericCount:number;byUnit:{unit:string;count:number;sum:number;average:number}[]}
+export type Compare={id:number;status:"unchanged"|"modified"|"moved"|"missing"|"ambiguous"|"unverified";reason:string;moved:boolean;changedColumns:string[];candidates:Hit[]}
+export type View={title:string;query:Query;compact:boolean}
+export type Saved=View&{category?:string}
+export type ColumnConfig={order?:string[];width?:Record<string,number>}
+export type Layout="top"|"right"|"full"|"fold"
+export type Mode="excel"|"card"|"markdown"|"plain"|"custom"
+export type CopySpec={name:string;pattern:string;separator:string}
+export type UI={
+ dbId:string;revision:number;mode:BatchMode;theme:"light"|"dark"|"system";layout:Layout;pinWidth:number;pinHeight:number
+ views:View[];recent:View[];noHistory:boolean;favorites:Saved[];columns:Record<string,ColumnConfig>;aliases:Alias[];pinyin:Record<string,string>;abbr:Record<string,string[]>
+ lists:string[];batches:{name:string;entries:string[]}[];templates:CopySpec[];enhancements:string[]
 }
-export interface Page { items: Hit[]; hasMore: boolean }
-export interface Progress { done: number; total: number; file: string }
-export type Mode = "excel" | "card" | "markdown" | "plain"
-export type Format = "xlsx" | "csv"
-export type Columns = Record<string, number[]>
-export const limit = 200
-export const api = {
-  boot: () => invoke<string | null>("bootstrap"),
-  choose: (existing: boolean) => invoke<string | null>("choose_library", {existing}),
-  stats: () => invoke<Stats>("stats"),
-  scan: (add: boolean) => invoke<Stats | null>("scan", {add}),
-  remove: (id: number) => invoke<Stats>("remove_root", {id}),
-  search: (query: string, offset: number) => invoke<Page>("search", {query, offset, limit}),
-  pins: () => invoke<Hit[]>("pins"),
-  pin: (rowIds: number[]) => invoke<void>("pin", {rowIds}),
-  unpin: (pinId: number) => invoke<void>("unpin", {pinId}),
-  open: (id: number, snapshot: boolean) => invoke<void>("open_source",{id, snapshot}),
-  copy: (table: TableData, mode: Mode, includeHeader: boolean) =>
-    invoke<void>("copy_rows", {...table, mode, includeHeader}),
-  save: (table: TableData, format: Format) => invoke<string | null>("export_rows",{...table, format}),
+export const defaults:UI={dbId:"",revision:0,mode:"lookup",theme:"system",layout:"top",pinWidth:38,pinHeight:220,views:[],recent:[],noHistory:false,favorites:[],columns:{},aliases:[],pinyin:{},abbr:{},lists:["默认清单"],batches:[],templates:[],enhancements:[]}
+export type Patch=(changes:Partial<UI>)=>void
+export const standard={title:"新查询",query:{query:"",groupBy:"schema"},compact:false} as View
+export const limit=200
+export const num=(n:number)=>n.toLocaleString("zh-CN")
+export const words=(s:string)=>s.split(/[,，;；\n]/).map(x=>x.trim()).filter(Boolean)
+export const distinct=<T,>(a:T[])=>[...new Set(a)]
+export function address(row:Hit){
+ let letters=""
+ for(let c=row.firstCol;c>0;c=Math.floor((c-1)/26)) letters=String.fromCharCode(65+((c-1)%26))+letters
+ return letters+row.row
 }
-export function address(row: Hit) {
-  let letters = ""
-  for (let c = row.firstCol; c > 0; c = Math.floor((c-1) / 26)) {
-    letters = String.fromCharCode(65 + ((c-1) % 26)) + letters
-  }
-  return letters + row.row
+export const basename=(s:string)=>s.split(/[\\/]/).filter(Boolean).pop()||s
+export const schema=(r:Pick<Hit,"headers">)=>JSON.stringify(r.headers)
+export function visible(r:Pick<Hit,"headers">,columns:UI["columns"]){
+ const order=columns[schema(r)]?.order?.filter(c=>r.headers.includes(c))
+ return order?.length?order:r.headers
 }
-export const basename = (s: string) => s.split(/[\\/]/).filter(Boolean).pop() || s
-export const schema = (row: Hit) => JSON.stringify(row.headers)
-export const visible = (row: Hit, columns: Columns) => columns[schema(row)] ?? row.headers.map((_,i) => i)
-export function groupBySource(items: Hit[]) {
-  const result = new Map<string, Hit[]>()
-  for (const hit of items) {
-    const key = JSON.stringify([hit.path,hit.sheet,hit.block,hit.headers])
-    if (!result.has(key)) result.set(key,[])
-    result.get(key)!.push(hit)
-  }
-  return [...result.entries()]
+export function groups(items:Hit[]){
+ const map=new Map<string,Hit[]>()
+ for(const x of items){
+  const k=x.group||schema(x)
+  if(!map.has(k))map.set(k,[])
+  map.get(k)!.push(x)
+ }
+ return [...map]
 }
-interface TableData { headers: string[]; rows: string[][] }
-// Build an ordered union; source fields may collide with real workbook headers.
-export function project(items: Hit[], columns: Columns, source: boolean): TableData {
-  const names = new Set<string>()
-  const maps = items.map(hit => {
-    const fields = new Map<string,string>()
-    for (const index of visible(hit, columns)) {
-      const name = hit.headers[index]
-      names.add(name)
-      fields.set(name, hit.values[index])
-    }
-    return fields
+export const getValue=(h:Hit,c:string)=>h.values[h.headers.indexOf(c)]??""
+// Share each group's ordered columns while keeping unselected intersections empty.
+export function subset(h:Hit,cols:string[],selected=cols):Hit{
+ const indices=cols.map(c=>selected.includes(c)?h.headers.indexOf(c):-1)
+ const types=indices.map(i=>i<0?"empty":h.types?.[i]??"text")
+ const meta={...h.meta,types,raw:indices.map(i=>h.meta?.raw?.[i]??null)}
+ for(const key of ["formulas","units"])meta[key]=indices.map(i=>h.meta?.[key]?.[i]??"")
+ for(const key of ["inherited","hiddenCols"])meta[key]=indices.flatMap((i,j)=>h.meta?.[key]?.includes(i)?[j]:[])
+ return {...h,meta,headers:cols,values:indices.map(i=>h.values[i]??""),types}
+}
+export function localProjection(hits:Hit[],choice:Choice,columns:UI["columns"],all=false){
+ const ids=new Set(choice.ids),unions=new Map<string,Set<string>>()
+ const rows=hits.filter(h=>all||ids.has(h.id)).map(h=>{
+  const current=visible(h,columns),key=schema(h)
+  const picked=(!all&&choice.cells[h.id])||h.projection?.length&&h.projection||current
+  const fields=current.filter(c=>picked.includes(c))
+  if(!unions.has(key))unions.set(key,new Set())
+  for(const c of fields)unions.get(key)!.add(c)
+  return {h,fields,key,current}
+ })
+ return rows.map(({h,fields,key,current})=>subset(h,current.filter(c=>unions.get(key)!.has(c)),fields))
+}
+export function project(items:Hit[],source=false,extra=false){
+ const names=new Set(items.flatMap(h=>h.headers))
+ const labels=[...names]
+ const keywords=items.some(h=>h.matchedKeywords?.length)
+ for(let title of [...(source?["来源文件","工作表","表块","原始坐标"]:[]),...(extra&&keywords?["命中关键词"]:[])]){
+  while(names.has(title))title+="_来源"
+  names.add(title)
+ }
+ const rows=items.map(h=>[...labels.map(c=>getValue(h,c)),...(source?[h.file,h.sheet,h.block,address(h)]:[]),...(extra&&keywords?[h.matchedKeywords.join("、")]:[])])
+ return {headers:[...names],rows}
+}
+export type TableData={headers:string[];rows:string[][]}
+export function copyTable(table:TableData,mode:string="excel",includeHeader=true){
+ return invoke<void>("copy_rows",{...table,mode,includeHeader:includeHeader||mode==="card"||mode==="markdown"})
+}
+export const copyText=(value:string)=>copyTable({headers:["文本"],rows:[[value]]},"plain",false)
+export function summary(items:Hit[]):Totals{
+ const units=new Map<string,number[]>()
+ let numericCount=0,nonEmpty=0
+ const sources=new Set<string>()
+ for(const h of items){
+  sources.add(JSON.stringify([h.path,h.sheet,h.block]))
+  h.values.forEach((v,i)=>{
+   if(!v)return
+   nonEmpty++
+   if(!["number","float","int","numeric"].includes(h.types?.[i]))return
+   const n=Number(v.replaceAll(",",""))
+   if(!Number.isFinite(n))return
+   const unit=unitName(h,i)
+   numericCount++
+   if(!units.has(unit))units.set(unit,[])
+   units.get(unit)!.push(n)
   })
-  const dataNames = [...names]
-  if (source) {
-    for (let title of ["来源文件","工作表","表块","原表行号"]) {
-      while (names.has(title)) title += "_来源"
-      names.add(title)
-    }
-  }
-  const rows = maps.map((fields,i) => {
-    const hit = items[i]
-    const data = dataNames.map(title => fields.get(title) ?? "")
-    if (source) data.push(hit.file,hit.sheet,hit.block,String(hit.row))
-    return data
-  })
-  return { headers: [...names], rows }
+ }
+ return {rows:items.length,sources:sources.size,nonEmpty,numericCount,byUnit:[...units].map(([unit,arr])=>{
+  const sum=arr.reduce((a,b)=>a+b,0)
+  return {unit,count:arr.length,sum,average:sum/arr.length}
+ })}
 }
+export const unitName=(h:Hit,i:number)=>h.meta?.units?.[i]||h.headers[i]?.match(/[（(]([^()（）]+)[）)]/)?.[1]||""
+export type Columns=UI["columns"]
+export type ExportSource={id:string;label:string;rows:Hit[];args?:Record<string,unknown>}

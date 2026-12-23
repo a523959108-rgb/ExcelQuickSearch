@@ -37,20 +37,20 @@ export function Welcome({busy,error,choose}:{
         </svg>
       </div>
       <div className="setup">
-        <div className="line"><Brand/><span className="badge">预览版</span></div>
+        <div className="line"><Brand/><span className="badge">Windows x64</span></div>
         <h1>打开本机资料库</h1>
         <p>选择索引库的保存位置，再添加表格文件夹。<br/>下次启动即可继续检索，源表保持只读。</p>
         {error && <p className="error" role="alert">{error}</p>}
         <button className="primary" onClick={()=>choose(false)} disabled={!!busy}><DatabaseZap/>新建索引库</button>
         <button onClick={()=>choose(true)} disabled={!!busy}><Database/>打开已有库</button>
-        <small className="line"><LockOpen/>预览版索引未加密，请使用本机测试数据。</small>
+        <small className="line"><LockOpen/>可选加密保存 · 全程本机检索</small>
       </div>
     </div>
   </main>
 }
 
-export function Modal({title,children,close,drawer=false}:{
-  title:string;children:ReactNode;close:()=>void;drawer?:boolean
+export function Modal({title,children,close,drawer=false,wide=false}:{
+  title:string;children:ReactNode;close:()=>void;drawer?:boolean;wide?:boolean
 }) {
   const ref=useRef<HTMLDialogElement>(null)
   useEffect(()=>{
@@ -58,7 +58,7 @@ export function Modal({title,children,close,drawer=false}:{
     el.showModal()
     return ()=>el.close()
   },[])
-  return <dialog ref={ref} className={drawer?"drawer":""}
+  return <dialog ref={ref} className={drawer?"drawer":wide?"wide":""}
     aria-label={title} onCancel={close}
     onClick={e=>{if (e.target===e.currentTarget) close()}}>
     <section>
@@ -77,7 +77,9 @@ export function SyntaxHelp() {
       ["北京 | 上海","包含任一词"],
       ["服务器 -停用","包含服务器，排除停用"],
       ['"华东 大区"',"保留短语中的空格"],
-      ["客户:云岚","在列头含「客户」的列内查找"],
+      ["客户:云岚","在客户字段或对应别名列内查找"],
+      ["合同编号:=HT-001","整格等于指定编号"],
+      ["(北京 OR 上海) AND 设备","支持括号和大写 AND、OR、NOT"],
       ["file:合同 sheet:清单","限定文件名与工作表名"]
     ].map(([example,meaning])=><div key={example} className="line">
       <dt><code>{example}</code></dt><dd>{meaning}</dd>

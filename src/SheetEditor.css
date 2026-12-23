@@ -1,0 +1,24 @@
+dialog:has(.sheet-edit),dialog:has(.eqs-export){width:min(1160px,96vw);max-width:96vw;max-height:94vh}
+dialog:has(.sheet-edit) header,dialog:has(.eqs-export) header{z-index:5}
+.sheet-edit,.se-side,.se-left{display:flex;flex-direction:column;gap:12px;min-width:0}
+.sheet-edit select,.sheet-edit input:not([type=checkbox]),.eqs-export input:not([type=checkbox]){min-width:0;border-radius:6px;border:1px solid var(--line);padding:5px 8px;height:32px}
+.sheet-edit select{max-width:100%}
+.sheet-edit .se-coord{width:75px}
+.se-main{display:grid;grid-template-columns:minmax(0,1fr) 284px;gap:18px;height:clamp(300px,52vh,650px)}
+.se-left,.se-side{min-height:0}
+.se-side{overflow:auto;border-left:1px solid var(--line);padding-left:15px;padding-right:2px}
+.se-numbers{display:grid;grid-template-columns:1fr 1fr;gap:8px;align-items:center}
+.se-numbers input{width:65px;flex:1}
+.se-fields{display:grid;gap:7px;max-height:180px;overflow:auto;flex:1 0 85px}
+.se-grid{flex:1;user-select:none;overflow:auto;isolation:isolate;min-height:0;border-radius:7px;border:1px solid var(--line)}
+.se-grid table,.se-grid td,.se-grid th{white-space:nowrap;border-collapse:separate;border-spacing:0;text-align:left;font-size:12px}
+.se-grid td,.se-grid th{min-width:85px;max-width:180px;height:30px;padding:4px 10px}
+.se-grid td{cursor:crosshair}
+.se-grid td:hover{outline:1px solid var(--green);outline-offset:-1px}
+.se-grid th{position:sticky;z-index:1;top:0}
+.se-grid tr th:first-child{left:0;min-width:44px;text-align:center}
+.se-grid thead th:first-child{z-index:2}
+.se-grid .se-current{background:var(--soft)}
+.se-grid .se-other{background:var(--slate)}
+.se-grid .se-head{font-weight:600;border-bottom:2px solid var(--line)}
+.se-grid .se-current.se-head{background:var(--green);color:white;border-color:var(--green)}

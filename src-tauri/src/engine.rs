@@ -1,10 +1,18 @@
 //! Local, read-only source indexing. A file is published by a single SQLite transaction.
+mod batch;
+mod manage;
 mod query;
+mod result;
+mod snapshot;
 use crate::parser;
+pub use manage::{exclude, load_rules, save_rules};
 use query::Query;
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     collections::HashSet,
     fs,
@@ -44,8 +52,8 @@ pub struct Page {
     pub has_more: bool,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
-#[serde(rename_all = "camelCase")]
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+#[serde(default, rename_all = "camelCase")]
 pub struct Hit {
     pub id: i64,
     pub file: String,
@@ -58,6 +66,22 @@ pub struct Hit {
     pub values: Vec<String>,
     pub pinned: bool,
     pub stale: bool,
+    pub group: String,
+    pub schema: String,
+    pub file_id: i64,
+    pub workspace_id: i64,
+    pub types: Vec<String>,
+    pub meta: Value,
+    pub matched_keywords: Vec<String>,
+    pub reasons: Vec<String>,
+    pub matched_columns: Vec<String>,
+    pub input_row: Option<usize>,
+    pub note: String,
+    pub group_name: String,
+    pub projection: Vec<String>,
+    pub state: String,
+    pub key_columns: Vec<String>,
+    pub captured_ms: i64,
 }
 
 fn now() -> i64 {
@@ -66,8 +90,8 @@ fn now() -> i64 {
         .unwrap_or_default()
         .as_millis() as i64
 }
-fn open(db: &Path) -> Fallible<Connection> {
-    let c = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+fn open(db: &Path) -> Fallible<crate::database::Pooled> {
+    let c = crate::database::connect(db)?;
     let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let ok=c.query_row(
         "SELECT 1 FROM app_meta WHERE singleton=1 AND app_name='ExcelQuickSearch' AND schema_version=4",
@@ -85,13 +109,15 @@ fn open(db: &Path) -> Fallible<Connection> {
 
 pub fn init(db: &Path) -> Res<()> {
     if db.try_exists().map_err(err)? {
-        open(db).map_err(err)?;
+        let c = open(db).map_err(err)?;
+        c.execute_batch("DELETE FROM file_versions WHERE state IN('staging','retired');")
+            .map_err(err)?;
     } else {
         if let Some(parent) = db.parent() {
             fs::create_dir_all(parent).map_err(err)?;
         }
         fs::File::create_new(db).map_err(err)?;
-        let c = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(err)?;
+        let c = crate::database::connect(db).map_err(err)?;
         c.execute_batch(include_str!("schema.sql")).map_err(err)?;
     }
     Ok(())
@@ -110,11 +136,13 @@ fn roots(c: &Connection) -> rusqlite::Result<Vec<Root>> {
 
 fn summary(c: &Connection) -> Fallible<Stats> {
     let files = c.query_row(
-        "SELECT COUNT(*) FROM files WHERE state!='missing'",
+        "SELECT COUNT(*) FROM files f JOIN workspaces w ON w.id=f.workspace_id WHERE f.state!='missing' AND w.enabled=1",
         [],
         |r| r.get(0),
     )?;
-    let rows = c.query_row("SELECT COUNT(*) FROM active_rows", [], |r| r.get(0))?;
+    let rows = c.query_row("SELECT COALESCE(sum((SELECT count(*) FROM rows r WHERE r.sheet_id=s.id)),0)
+        FROM workspaces w JOIN files f ON w.id=f.workspace_id JOIN sheets s ON s.version_id=f.active_version_id
+        WHERE w.enabled=1 AND f.state NOT IN('missing','protected')", [], |r| r.get(0))?;
     let mut q=c.prepare("SELECT root_path,error_msg FROM workspaces WHERE error_msg IS NOT NULL
          UNION ALL SELECT file_path,error_msg FROM files WHERE error_msg IS NOT NULL AND state!='missing'")?;
     let issues = q
@@ -136,12 +164,13 @@ fn summary(c: &Connection) -> Fallible<Stats> {
 }
 
 pub fn stats(db: &Path) -> Res<Stats> {
-    summary(&open(db).map_err(err)?).map_err(err)
+    summary(&*open(db).map_err(err)?).map_err(err)
 }
 
 pub fn remove(db: &Path, id: i64) -> Res<Stats> {
     let mut c = open(db).map_err(err)?;
     let tx = c.transaction().map_err(err)?;
+    tx.execute("DELETE FROM sheet_rules WHERE path_key IN (SELECT path_key FROM files WHERE workspace_id=?1)",[id]).map_err(err)?;
     tx.execute("DELETE FROM workspaces WHERE id=?1", [id])
         .map_err(err)?;
     tx.execute("UPDATE app_meta SET revision=revision+1", [])
@@ -158,7 +187,7 @@ fn key(s: &str) -> String {
     }
 }
 
-fn register(c: &Connection, root: &Path) -> Fallible<()> {
+fn canonical_path(root: &Path) -> Fallible<String> {
     let canonical = root.canonicalize()?;
     let raw = canonical.to_str().ok_or("目录名称无法表示")?;
     #[cfg(windows)]
@@ -169,13 +198,26 @@ fn register(c: &Connection, root: &Path) -> Fallible<()> {
     };
     #[cfg(windows)]
     let raw = normalized.as_str();
+    Ok(raw.to_owned())
+}
+fn register(c: &Connection, root: &Path) -> Fallible<()> {
+    let raw = canonical_path(root)?;
+    let raw = raw.as_str();
     if !Path::new(raw).is_dir() {
         return Err("请选择本机存在的文件夹".into());
     }
     let k = key(raw);
-    for other in roots(c)? {
-        let existing = key(&other.path);
+    let mut q = c.prepare("SELECT root_path FROM workspaces")?;
+    for path in q.query_map([], |r| r.get::<_, String>(0))? {
+        let existing = key(&path?);
         if existing == k {
+            if c.execute(
+                "UPDATE workspaces SET enabled=1 WHERE path_key=?1 AND enabled=0",
+                [&k],
+            )? > 0
+            {
+                bump(c)?;
+            }
             return Ok(());
         }
         if Path::new(&k).starts_with(&existing) || Path::new(&existing).starts_with(&k) {
@@ -186,6 +228,7 @@ fn register(c: &Connection, root: &Path) -> Fallible<()> {
         "INSERT INTO workspaces(root_path,path_key) VALUES(?1,?2)",
         params![raw, k],
     )?;
+    bump(c)?;
     Ok(())
 }
 
@@ -221,80 +264,217 @@ fn hash(s: &str) -> String {
     format!("{:x}", Sha256::digest(s.as_bytes()))
 }
 
-fn ingest(c: &mut Connection, id: i64, path: &Path) -> Fallible<bool> {
-    let (mtime, size) = signature(path)?;
-    let same: bool = c.query_row(
-        "SELECT EXISTS (SELECT 1 FROM files f JOIN file_versions v ON f.active_version_id=v.id
-      WHERE f.id=?1 AND f.state='ok' AND v.mtime_ns=?2 AND v.size_bytes=?3)",
-        params![id, mtime, size],
-        |r| r.get(0),
+static CANCEL: AtomicU64 = AtomicU64::new(0);
+pub fn cancel_all() {
+    CANCEL.fetch_add(1, Ordering::SeqCst);
+}
+fn ticket() -> u64 {
+    CANCEL.load(Ordering::SeqCst)
+}
+fn check(t: u64) -> Fallible<()> {
+    if ticket() != t {
+        Err("任务已取消".into())
+    } else {
+        Ok(())
+    }
+}
+fn bump(c: &Connection) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE app_meta SET revision=revision+1 WHERE singleton=1",
+        [],
+    )
+}
+fn revision(c: &Connection, args: &Value) -> Fallible<(String, i64)> {
+    let (db_id, rev): (String, i64) = c.query_row(
+        "SELECT db_id,revision FROM app_meta WHERE singleton=1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    if same {
+    if args["dbId"].as_str().is_some_and(|v| v != db_id)
+        || args["revision"].as_i64().is_some_and(|v| v != rev)
+    {
+        return Err("资料库或索引已更新，请刷新后重新选择".into());
+    }
+    Ok((db_id, rev))
+}
+fn list(v: &Value) -> &[Value] {
+    v.as_array().map_or(&[], Vec::as_slice)
+}
+fn strings(v: &Value) -> Vec<String> {
+    list(v)
+        .iter()
+        .filter_map(Value::as_str)
+        .map(String::from)
+        .collect()
+}
+fn text(v: &Value) -> &str {
+    v.as_str().unwrap_or_default()
+}
+fn yes(v: &Value) -> bool {
+    v.as_bool() == Some(true)
+}
+fn number(v: &Value) -> Fallible<i64> {
+    v.as_i64().ok_or_else(|| "参数缺少编号".into())
+}
+
+fn ingest(
+    c: &mut Connection,
+    id: i64,
+    path: &Path,
+    force: bool,
+    rules: Option<&Value>,
+    task: u64,
+) -> Fallible<bool> {
+    let (mtime, size) = signature(path)?;
+    let (old,k,same):(Option<i64>,String,bool)=c.query_row(
+        "SELECT active_version_id,path_key,COALESCE(f.state='ok' AND v.mtime_ns=?2 AND v.size_bytes=?3 AND v.rules_revision>=2,0)
+         FROM files f LEFT JOIN file_versions v ON f.active_version_id=v.id WHERE f.id=?1",
+        params![id,mtime,size],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+    if same && !force && rules.is_none() {
         return Ok(false);
     }
-    let blocks = std::panic::catch_unwind(|| parser::parse(path))
+    if path
+        .extension()
+        .is_some_and(|s| s.eq_ignore_ascii_case("et"))
+    {
+        return Err("请先通过 WPS 将 .et 文件转换为独立的 XLSX 副本".into());
+    }
+    let saved = load_rules(c, &k)?;
+    let config = rules.unwrap_or(&saved);
+    let blocks = std::panic::catch_unwind(|| parser::parse_with(path, config))
         .map_err(|_| "解析器无法处理此文件，已保留原索引")??;
+    check(task)?;
     let tx = c.transaction()?;
+    tx.execute(
+        "DELETE FROM file_versions WHERE file_id=?1 AND state='staging'",
+        [id],
+    )?;
     tx.execute("UPDATE files SET state='pending' WHERE id=?1", [id])?;
-    tx.execute("INSERT INTO file_versions(file_id,state,mtime_ns,size_bytes,built_ms) VALUES(?1,'staging',?2,?3,?4)",
-        params![id,mtime,size,now()])?;
+    tx.execute("INSERT INTO file_versions(file_id,state,mtime_ns,size_bytes,rules_revision,built_ms) VALUES(?1,'staging',?2,?3,2,?4)",params![id,mtime,size,now()])?;
     let v = tx.last_insert_rowid();
-    for b in blocks {
-        if b.headers.is_empty() || b.rows.is_empty() {
+    bump(&tx)?;
+    tx.commit()?;
+    let mut written = 0usize;
+    for mut b in blocks {
+        if b.headers.is_empty() {
             continue;
         }
-        let last = b.rows.iter().map(|(r, _)| *r).max().unwrap();
         let headers = serde_json::to_string(&b.headers)?;
-        tx.execute(
-            "INSERT INTO sheets(version_id,sheet_name,block_key,first_column_num,last_column_num,
-            header_row_num,header_depth,last_row_num,headers_json,schema_hash)
-            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-            params![
-                v,
-                b.sheet,
-                b.key,
-                b.first_col,
-                b.first_col + b.headers.len() as u32 - 1,
-                b.header_row,
-                b.depth,
-                last,
-                headers,
-                hash(&headers)
-            ],
-        )?;
-        let sheet = tx.last_insert_rowid();
-        let mut insert = tx.prepare(
-            "INSERT INTO rows(sheet_id,excel_row_num,values_json,row_digest,tokens)
-            VALUES(?1,?2,?3,?4,?5)",
-        )?;
+        let last = b.last_row.max(b.header_row + b.depth.saturating_sub(1));
+        let keys = serde_json::to_string(&b.key_columns)?;
+        let key_indices = manage::key_indices(&b.headers, &b.key_columns)?;
+        c.execute("INSERT INTO sheets(version_id,sheet_name,block_key,first_column_num,last_column_num,
+             header_row_num,header_depth,last_row_num,headers_json,schema_hash,key_columns_json,meta_json)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+             params![v,b.sheet,b.key,b.first_col,b.first_col+b.headers.len() as u32-1,b.header_row,b.depth,last,
+             headers,hash(&headers),keys,serde_json::to_string(&b.meta)?])?;
+        let sheet = c.last_insert_rowid();
+        let mut buffer = Vec::with_capacity(5000);
         for (row, values) in b.rows {
+            let mut meta = b.row_meta.remove(&row).unwrap_or_else(|| json!({}));
+            if yes(&b.meta["hiddenSheet"]) {
+                meta["hiddenSheet"] = true.into()
+            }
+            if b.meta["hiddenCols"].is_array() && meta["hiddenCols"].is_null() {
+                meta["hiddenCols"] = b.meta["hiddenCols"].clone();
+            }
+            buffer.push((row, values, meta));
+            if buffer.len() == 5000 {
+                written += write_chunk(c, sheet, &key_indices, &mut buffer, task)?;
+            }
+        }
+        written += write_chunk(c, sheet, &key_indices, &mut buffer, task)?;
+    }
+    check(task)?;
+    let tx = c.transaction()?;
+    let count:usize=tx.query_row("SELECT coalesce(sum((SELECT count(*) FROM rows WHERE sheet_id=s.id)),0) FROM sheets s WHERE version_id=?1",[v],|r|r.get(0))?;
+    if written != count || signature(path)? != (mtime, size) {
+        return Err("同步期间文件发生变动，请重试".into());
+    }
+    if tx.execute("UPDATE file_versions SET state='ready',built_ms=?2 WHERE id=?1 AND state='staging'",params![v,now()])?!=1||
+        tx.execute("UPDATE files SET active_version_id=?1,state='ok',error_msg=NULL,missing_since_ms=NULL,last_attempt_ms=?2 WHERE id=?3 AND active_version_id IS ?4",params![v,now(),id,old])?!=1{return Err("来源已更新，请重试".into())}
+    if let Some(prev) = old {
+        if tx.execute(
+            "UPDATE file_versions SET state='retired' WHERE id=?1 AND state='ready'",
+            [prev],
+        )? != 1
+        {
+            return Err("原版本已失效".into());
+        }
+    }
+    if let Some(config) = rules {
+        manage::persist_rules(&tx, &k, config)?;
+    }
+    bump(&tx)?;
+    tx.commit()?;
+    c.execute(
+        "DELETE FROM file_versions WHERE file_id=?1 AND state='retired'",
+        [id],
+    )?;
+    Ok(true)
+}
+
+fn write_chunk(
+    c: &mut Connection,
+    sheet: i64,
+    keys: &[usize],
+    buffer: &mut Vec<(u32, Vec<String>, Value)>,
+    task: u64,
+) -> Fallible<usize> {
+    if buffer.is_empty() {
+        return Ok(0);
+    }
+    check(task)?;
+    let len = buffer.len();
+    let tx = c.transaction()?;
+    {
+        let mut insert=tx.prepare("INSERT INTO rows(sheet_id,excel_row_num,values_json,cell_meta_json,row_digest,tokens,business_key) VALUES(?1,?2,?3,?4,?5,?6,?7)")?;
+        for (row, values, meta) in buffer.drain(..) {
             let data = serde_json::to_string(&values)?;
+            let key = manage::business_key(&values, keys);
             insert.execute(params![
                 sheet,
                 row,
                 data,
+                serde_json::to_string(&meta)?,
                 hash(&data),
-                query::tokens(&values)
+                query::tokens(&values, &meta),
+                key
             ])?;
         }
     }
-    if signature(path)? != (mtime, size) {
-        return Err("同步期间文件发生变动，请重试".into());
-    }
-    tx.execute("UPDATE file_versions SET state='ready' WHERE id=?1", [v])?;
-    tx.execute("UPDATE files SET active_version_id=?1,state='ok',error_msg=NULL,missing_since_ms=NULL,last_attempt_ms=?2 WHERE id=?3",
-        params![v,now(),id])?;
-    tx.execute(
-        "DELETE FROM file_versions WHERE file_id=?1 AND id!=?2",
-        params![id, v],
-    )?;
-    tx.execute("UPDATE app_meta SET revision=revision+1", [])?;
     tx.commit()?;
-    Ok(true)
+    Ok(len)
 }
 
-fn scan(db: &Path, add: Option<&Path>, progress: impl Fn(usize, usize, &str)) -> Fallible<Stats> {
+fn fail(c: &mut Connection, id: i64, message: &str) -> Fallible<()> {
+    let tx = c.transaction()?;
+    let state = if message.starts_with("加密或需要打开密码") {
+        "protected"
+    } else {
+        "error"
+    };
+    tx.execute("UPDATE files SET state=?1,error_msg=?2,last_attempt_ms=?3,
+        active_version_id=CASE WHEN ?1='protected' THEN NULL ELSE active_version_id END WHERE id=?4",params![state,message,now(),id])?;
+    tx.execute(
+        "DELETE FROM file_versions WHERE file_id=?1 AND state='staging'",
+        [id],
+    )?;
+    bump(&tx)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn scan(
+    db: &Path,
+    add: Option<&Path>,
+    force: bool,
+    progress: impl Fn(usize, usize, &str),
+) -> Fallible<Stats> {
     let mut c = open(db)?;
+    let task = ticket();
+    let pref = manage::prefs(&c)?;
+    let excluded: HashSet<String> = manage::excluded(&c)?;
     if let Some(path) = add {
         register(&c, path)?
     }
@@ -311,6 +491,7 @@ fn scan(db: &Path, add: Option<&Path>, progress: impl Fn(usize, usize, &str)) ->
                 .into_iter()
                 .filter_entry(visible)
             {
+                check(task)?;
                 let e = match entry {
                     Ok(e) => e,
                     Err(e) => {
@@ -329,7 +510,7 @@ fn scan(db: &Path, add: Option<&Path>, progress: impl Fn(usize, usize, &str)) ->
                     .to_ascii_lowercase();
                 if !matches!(
                     ext.as_str(),
-                    "xlsx" | "xls" | "xlsm" | "xlsb" | "ods" | "csv"
+                    "xlsx" | "xls" | "xlsm" | "xlsb" | "ods" | "csv" | "et"
                 ) {
                     continue;
                 }
@@ -338,6 +519,9 @@ fn scan(db: &Path, add: Option<&Path>, progress: impl Fn(usize, usize, &str)) ->
                     continue;
                 };
                 let k = key(full);
+                if excluded.contains(&k) {
+                    continue;
+                }
                 seen.insert(k);
                 files.push((w.id, e.into_path()));
             }
@@ -358,9 +542,25 @@ fn scan(db: &Path, add: Option<&Path>, progress: impl Fn(usize, usize, &str)) ->
                         "UPDATE files SET state='missing',missing_since_ms=?1 WHERE id=?2",
                         params![now(), id],
                     )?;
-                    tx.execute("UPDATE app_meta SET revision=revision+1", [])?;
+                    if !yes(&pref["keepHistory"]) {
+                        tx.execute("UPDATE files SET active_version_id=NULL WHERE id=?1", [id])?;
+                        tx.execute("DELETE FROM file_versions WHERE file_id=?1", [id])?;
+                    }
+                    bump(&tx)?;
                 }
             }
+        }
+        let target = if failure.is_some() {
+            "offline"
+        } else {
+            "online"
+        };
+        if tx.query_row(
+            "SELECT state!=?2 FROM workspaces WHERE id=?1",
+            params![w.id, target],
+            |r| r.get::<_, bool>(0),
+        )? {
+            bump(&tx)?;
         }
         tx.execute(
             "UPDATE workspaces SET state=?1,error_msg=?2,last_scan_ms=?3 WHERE id=?4",
@@ -380,6 +580,7 @@ fn scan(db: &Path, add: Option<&Path>, progress: impl Fn(usize, usize, &str)) ->
     files.sort();
     let (mut updated, mut skipped) = (0, 0);
     for (idx, (wid, path)) in files.iter().enumerate() {
+        check(task)?;
         let name = path.file_name().unwrap().to_string_lossy();
         progress(idx, files.len(), &name);
         let display = path.to_string_lossy();
@@ -394,18 +595,12 @@ fn scan(db: &Path, add: Option<&Path>, progress: impl Fn(usize, usize, &str)) ->
                 c.last_insert_rowid()
             }
         };
-        match ingest(&mut c, id, path) {
+        match ingest(&mut c, id, path, force, None, task) {
             Ok(true) => updated += 1,
             Ok(false) => skipped += 1,
             Err(e) => {
-                let message = e.to_string();
-                let protected = message.starts_with("加密或需要打开密码");
-                let tx = c.transaction()?;
-                tx.execute("UPDATE files SET state=?1,error_msg=?2,last_attempt_ms=?3,
-                   active_version_id=CASE WHEN ?1='protected' THEN NULL ELSE active_version_id END WHERE id=?4",
-                   params![if protected{"protected"}else{"error"},message,now(),id])?;
-                tx.execute("UPDATE app_meta SET revision=revision+1", [])?;
-                tx.commit()?;
+                fail(&mut c, id, &e.to_string())?;
+                check(task)?;
             }
         }
     }
@@ -417,129 +612,76 @@ fn scan(db: &Path, add: Option<&Path>, progress: impl Fn(usize, usize, &str)) ->
     })
 }
 
+pub fn rebuild(db: &Path, progress: impl Fn(usize, usize, &str)) -> Res<Stats> {
+    scan(db, None, true, progress).map_err(err)
+}
 pub fn sync(db: &Path, add: Option<&Path>, progress: impl Fn(usize, usize, &str)) -> Res<Stats> {
-    scan(db, add, progress).map_err(err)
-}
-
-fn hit(r: &rusqlite::Row<'_>) -> Fallible<Hit> {
-    let path: String = r.get(1)?;
-    let file = Path::new(&path)
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned();
-    Ok(Hit {
-        id: r.get(0)?,
-        file,
-        path,
-        sheet: r.get(2)?,
-        block: r.get(3)?,
-        row: r.get(4)?,
-        first_col: r.get(5)?,
-        headers: serde_json::from_str(&r.get::<_, String>(6)?)?,
-        values: serde_json::from_str(&r.get::<_, String>(7)?)?,
-        pinned: r.get(8)?,
-        stale: r.get(9)?,
-    })
-}
-
-const RECORD_MATCH:&str="p.kind='pin' AND p.path_key=a.path_key AND p.sheet_name=a.sheet_name AND
- p.block_key=a.block_key AND p.excel_row_num=a.excel_row_num AND p.row_digest=a.row_digest AND p.schema_hash=a.schema_hash";
-
-fn find(db: &Path, text: &str, offset: usize, limit: usize) -> Fallible<Page> {
-    let filter = Query::parse(text)?;
-    let limit = limit.clamp(1, 1000);
-    let c = open(db)?;
-    let grams = filter.fts();
-    let sql = format!(
-        "SELECT a.row_id,a.file_path,a.sheet_name,a.block_key,a.excel_row_num,a.first_column_num,
-        a.headers_json,a.values_json,EXISTS(SELECT 1 FROM snapshots p WHERE {RECORD_MATCH}),
-        (a.file_state!='ok' OR a.workspace_state!='online') FROM active_rows a {}",
-        if grams.is_some() {
-            "JOIN rows_fts ON rows_fts.rowid=a.row_id WHERE rows_fts MATCH ?1 ORDER BY rows_fts.rowid"
-        } else {
-            "ORDER BY a.row_id"
-        }
-    );
-    let mut q = c.prepare(&sql)?;
-    let mut rows = q.query(rusqlite::params_from_iter(grams.as_ref()))?;
-    let mut items = vec![];
-    let mut skip = offset;
-    while let Some(r) = rows.next()? {
-        let row = hit(r)?;
-        if !filter.accepts(&row) {
-            continue;
-        }
-        if skip > 0 {
-            skip -= 1;
-            continue;
-        }
-        if items.len() == limit {
-            return Ok(Page {
-                items,
-                has_more: true,
-            });
-        }
-        items.push(row);
-    }
-    Ok(Page {
-        items,
-        has_more: false,
-    })
+    scan(db, add, false, progress).map_err(err)
 }
 
 pub fn search(db: &Path, query: &str, offset: usize, limit: usize) -> Res<Page> {
-    find(db, query, offset, limit).map_err(err)
+    let v = command(
+        db,
+        "search",
+        json!({"query":query,"offset":offset,"limit":limit,"quick":true}),
+    )?;
+    serde_json::from_value(v).map_err(err)
 }
-
 pub fn pins(db: &Path) -> Res<Vec<Hit>> {
-    let c = open(db).map_err(err)?;
-    let mut q = c
-        .prepare(&format!(
-            "SELECT p.id,p.file_path,p.sheet_name,p.block_key,p.excel_row_num,p.first_column_num,
-       p.headers_json,p.values_json,1, NOT EXISTS(SELECT 1 FROM active_rows a WHERE {RECORD_MATCH}
-       AND a.file_state='ok' AND a.workspace_state='online')
-       FROM snapshots p WHERE p.kind='pin' ORDER BY p.id DESC"
-        ))
-        .map_err(err)?;
-    let mut rows = q.query([]).map_err(err)?;
-    let mut result = vec![];
-    while let Some(r) = rows.next().map_err(err)? {
-        result.push(hit(r).map_err(err)?)
-    }
-    Ok(result)
+    serde_json::from_value(command(db, "snapshots", json!({"kind":"pin"}))?).map_err(err)
 }
-
 pub fn pin(db: &Path, row_id: i64) -> Res<()> {
-    let c = open(db).map_err(err)?;
-    let n=c.execute("INSERT INTO snapshots(kind,group_name,dedup_key,path_key,file_path,sheet_name,block_key,excel_row_num,
-        first_column_num,row_digest,schema_hash,headers_json,values_json,cell_meta_json,captured_ms,updated_ms)
-        SELECT 'pin','默认对照',excel_row_num||':'||row_digest||':'||schema_hash,path_key,file_path,sheet_name,block_key,
-        excel_row_num,first_column_num,row_digest,schema_hash,headers_json,values_json,cell_meta_json,?2,?2
-        FROM active_rows WHERE row_id=?1 ON CONFLICT DO NOTHING",
-        params![row_id,now()]).map_err(err)?;
-    if n == 0
-        && !c
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM active_rows WHERE row_id=?1)",
-                [row_id],
-                |r| r.get::<_, bool>(0),
-            )
-            .map_err(err)?
-    {
-        return Err("原行已更新，请重新查询".into());
-    }
-    Ok(())
+    command(
+        db,
+        "add",
+        json!({"kind":"pin","selection":{"ids":[row_id]}}),
+    )
+    .map(|_| ())
 }
-
 pub fn unpin(db: &Path, pin_id: i64) -> Res<()> {
-    open(db)
-        .map_err(err)?
-        .execute("DELETE FROM snapshots WHERE kind='pin' AND id=?1", [pin_id])
-        .map_err(err)?;
-    Ok(())
+    command(db, "delete", json!({"kind":"pin","ids":[pin_id]})).map(|_| ())
 }
-
+pub fn selected(db: &Path, args: Value) -> Res<Vec<Hit>> {
+    let mut c = open(db).map_err(err)?;
+    let tx = c.transaction().map_err(err)?;
+    result::run(&tx, &args, "select").map(|v| v.1).map_err(err)
+}
+pub fn command(db: &Path, op: &str, args: Value) -> Res<Value> {
+    exec(db, op, &args).map_err(err)
+}
+fn exec(db: &Path, op: &str, args: &Value) -> Fallible<Value> {
+    if op == "cancel" {
+        cancel_all();
+        return Ok(Value::Null);
+    }
+    if op == "rebuild" {
+        return Ok(json!(scan(db, None, true, |_, _, _| {})?));
+    }
+    let mut c = open(db)?;
+    revision(&c, args)?;
+    match op {
+        "relocate" => {
+            manage::dispatch(&mut c, op, args)?;
+            drop(c);
+            Ok(json!(scan(db, None, false, |_, _, _| {})?))
+        }
+        "get" | "set" | "workspaces" | "catalog" | "retry" | "toggle" | "rules" | "keys"
+        | "preview" | "review" => manage::dispatch(&mut c, op, args),
+        "search" | "batch" | "ids" | "select" | "summarize" => {
+            let tx = c.transaction()?;
+            let (reply, hits) = result::run(&tx, args, op)?;
+            if op == "select" {
+                Ok(json!(hits))
+            } else {
+                Ok(reply)
+            }
+        }
+        "snapshots" | "add" | "edit" | "reorder" | "delete" | "check" | "refresh" => {
+            snapshot::dispatch(&mut c, op, args)
+        }
+        _ => Err("未知操作".into()),
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -694,3 +836,6 @@ mod tests {
         assert!(!pins(&db).unwrap()[0].stale);
     }
 }
+
+#[cfg(test)]
+mod validation;

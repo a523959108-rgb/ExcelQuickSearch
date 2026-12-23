@@ -1,26 +1,32 @@
 # ExcelQuickSearch
 
-Windows 本地表格检索、图钉对照和带列头导出。面向 Excel 和 WPS 用户，首先在 Windows 11 x64 验收。
+Windows 本地表格检索、批量对账、图钉对照和带列头导出。数据保存在本机，日常搜索和导出无需安装办公软件。以 Windows 11 x64 为主，支持调用 Excel 和 WPS 表格。
 
-## 下载 Windows x64 预览版
+## 试用 0.2.0
 
-在 [GitHub Actions](https://github.com/a523959108-rgb/ExcelQuickSearch/actions/workflows/windows.yml) 打开最近一次绿色通过的运行，在 **Artifacts** 下载 `ExcelQuickSearch-Windows-x64-序号`。私有仓库需要登录有权限的账号。解压后可直接运行 `ExcelQuickSearch.exe`，也可选用 `*-setup.exe` 安装。两者使用同一套应用数据，均需 WebView2。详见 [Windows 使用说明](docs/Windows-preview.txt)。
+- [便携包（含模拟样表）](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.2.0/ExcelQuickSearch-0.2.0-x64-portable.zip) · [安装包](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.2.0/ExcelQuickSearch-0.2.0-x64-setup.exe) · [发布记录和校验值](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.2.0)
+- 解压到本机可写目录，运行 `ExcelQuickSearch.exe`，新建索引库，添加 `samples/01_索引源`。搜索「云岚」应有 5 行。试着钉住合同 HT-001，然后换词查询。
+- 当前程序未签名。便携版需 WebView2，安装版可在线补装。升级前备份旧库。请先用合成样本验证本机 Excel、WPS 的复制、跳转与文件重开。详见 [Windows 使用说明](docs/Windows-guide.txt)。
 
-**预览版 0.1.0 未签名，索引库未加密。请先用本仓库的模拟样本试用。** 3.1 是目标需求文档版本，当前发布范围如下。
+### 工作流程
 
-- 新建或打开本地资料库，添加多个目录、手动增量同步、跳过未修改文件，重启后恢复索引与图钉。
-- 只读解析 XLSX、XLSM、XLS、XLSB、ODS、CSV。按有意义的空列自动区分并排表块，XLSX 支持常见合并格、补零编号及缓存日期。复杂格式和特殊工作簿需另行核对。
-- 搜索支持中文单字、英文和编号片段、`客户:云岚`、`服务器 -停用`、`北京|上海`、`file:合同`、`sheet:项目`。结果每页 200 行，支持按来源查看、选择、图钉和字段详情。
-- 按可见列复制或导出选中行。XLSX 使用文本保存显示值，保留编号，带表头、筛选和冻结。CSV 有 UTF-8 BOM，请将长编号按文本导入。导出只新建文件。双击通过系统关联打开源表。
-- 后续范围包括加密库与迁移、后台实时监听、手动表块规则、按业务键追踪图钉、批量回填、全量导出及原生 COM 精准定位。真实 Excel / WPS 互操作和百万行速度尚待专项验收。
+1. **管理资料库**。可选 SQLCipher 加密或普通库，支持手动锁定、备份恢复、迁移和压缩。添加多个本地来源，重启沿用索引，支持监听及定时增量同步。
+2. **调整表格**。识别 XLSX、XLSM、XLS、XLSB、ODS、CSV。按表块处理多层表头、合并区域和同页多表。可手动指定数据范围、表头及业务键。
+3. **查找与对账**。支持 `客户:云岚`、`服务器 -停用`、`北京|上海`、`file:合同`、`sheet:项目` 和别名。批量查询可查看所有明细，或按输入顺序回填并核对未命中清单。
+4. **对照与收集**。钉住基线值，按设置的业务键核对原表。收集不同查询的选区，调整列序，复用检索条件和模板。
+5. **复制和导出**。支持表格、聊天卡片、Markdown 和自定义格式。按当前列、筛选及排序导出 XLSX 或 UTF-8 BOM CSV。另存为新文件，避免覆盖源表。
+
+### 限制
+
+公式读取已保存的缓存值。旧格式的合并、隐藏和数字样式需核对。加密 XLSX 的临时查阅仅限可见工作表共 10 万格，ET 转换需本机 WPS。原表定位依赖套件自动化接口及本机策略。对大范围命中先显示首批，再完成总数计算。大批量导出前需留足内存和磁盘。导出及剪贴板内容不会随库加密。
 
 ## GitHub 云编译
 
-推送到 `main` 或发起指向它的 PR 会触发 [Windows x64 工作流](.github/workflows/windows.yml)，仅文档变化除外。也可在 Actions 页选 **Run workflow**。运行时校验 DDL、样本和 TypeScript，使用锁文件构建 Tauri 2，执行 Rust 测试，并以 `--self-test` 运行实际 EXE。在临时目录验证 CSV → SQLite FTS5 → 检索 → 图钉 → XLSX 回读。通过后上传 EXE、NSIS 安装包、提交号和 SHA-256 校验清单，保留 30 天。
+推送到 main 或发起指向它的 PR 会触发 [Windows x64 工作流](.github/workflows/windows.yml)，仅文档变化除外。可从 [Actions](https://github.com/a523959108-rgb/ExcelQuickSearch/actions/workflows/windows.yml) 手动运行。工作流核对数据契约和样表，构建 Tauri 桌面程序，执行 Rust 测试和实际 EXE 的 `--self-test`。再生成百万行测试数据，分别验证普通与加密库。通过后上传程序、安装包、便携包、构建号和 SHA-256 清单。
 
 ## 开发
 
-Windows 开发环境采用 Node.js 22、Rust stable MSVC、Visual Studio C++ 工具和 WebView2。在仓库根目录运行 `npm ci`、`npm run tauri dev`。只检查核心可执行 `cargo test --locked --manifest-path src-tauri/Cargo.toml --lib`。预览版桌面命令见 `src/data.ts` 与 `src-tauri/src/desktop.rs`。开发附件描述完整的目标契约。
+Windows 需 Node.js 22、Rust stable MSVC、Visual Studio C++ 工具、Perl、NASM 和 WebView2。运行 `npm ci`、`npm run tauri dev`。核心测试见 `cargo test --locked --manifest-path src-tauri/Cargo.toml --lib`。生成压力样本后执行 `cargo test --release --locked --manifest-path src-tauri/Cargo.toml --lib engine::validation::million_rows -- --ignored --exact --nocapture`，环境变量 `EQS_BENCH_ENCRYPTED=1` 启用加密。测试计时范围为引擎调用，界面和办公套件需另测。3.1 为目标需求版本，桌面实现的调用接口见 src/data.ts 和 src-tauri/src/desktop.rs。
 
 ## 项目资料
 
