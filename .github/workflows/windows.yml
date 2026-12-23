@@ -1,0 +1,87 @@
+name: Windows x64
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+  pull_request:
+    branches: [main]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+
+permissions:
+  contents: read
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    env:
+      PYTHONUTF8: '1'
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: '0'
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - name: Check schema, contracts and sample answers
+        run: |
+          if ((Get-FileHash contracts/schema.sql).Hash -ne (Get-FileHash src-tauri/src/schema.sql).Hash) { throw 'Schema mismatch' }
+          python contracts/verify_schema.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python contracts/verify_samples.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python samples/04_同页双表/复核样本.py
+      - name: Prepare MSVC Rust and frontend
+        run: |
+          rustup default stable-x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustc --version
+          npm ci --no-fund --no-audit
+      - uses: actions/cache@v4
+        with:
+          key: eqs-win-release-${{ hashFiles('src-tauri/Cargo.lock', 'src-tauri/Cargo.toml') }}-v1
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            src-tauri/target/release/deps
+            src-tauri/target/release/build
+            src-tauri/target/release/.fingerprint
+      - name: Compile desktop and package NSIS
+        run: npm run tauri -- build --ci --bundles nsis -- --locked
+      - name: Test Windows engine and bundled executable
+        run: |
+          cargo test --manifest-path src-tauri/Cargo.toml --release --features custom-protocol --locked --lib
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $exe = Resolve-Path 'src-tauri/target/release/ExcelQuickSearch.exe'
+          $run = Start-Process -FilePath $exe.Path -ArgumentList '--self-test' -Wait -PassThru
+          if ($run.ExitCode -ne 0) { throw 'Executable self-test failed' }
+      - name: Prepare downloads
+        run: |
+          $setup = @(Get-ChildItem 'src-tauri/target/release/bundle/nsis/*-setup.exe')
+          if ($setup.Count -ne 1) { throw 'Missing or ambiguous Windows installer' }
+          New-Item -ItemType Directory -Path package | Out-Null
+          Copy-Item 'src-tauri/target/release/ExcelQuickSearch.exe' package/
+          Copy-Item $setup[0].FullName package/
+          Copy-Item docs/Windows-preview.txt package/
+          Get-ChildItem package/*.exe | ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash)  $($_.Name)" } | Set-Content package/SHA256SUMS.txt -Encoding ascii
+          "Built from $env:GITHUB_SHA" | Set-Content package/BUILD.txt -Encoding ascii
+      - uses: actions/upload-artifact@v6
+        with:
+          name: ExcelQuickSearch-Windows-x64-${{ github.run_number }}
+          path: package/
+          if-no-files-found: error
+          retention-days: 30

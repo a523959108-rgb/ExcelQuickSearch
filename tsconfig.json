@@ -1,0 +1,8 @@
+{
+  "compilerOptions": {
+    "target":"ES2022", "lib":["ES2022","DOM","DOM.Iterable"], "skipLibCheck":true,
+    "module":"ESNext", "moduleResolution":"Bundler", "strict":true,
+    "isolatedModules":true, "jsx":"react-jsx", "resolveJsonModule":true, "noEmit":true
+  },
+  "include":["src","contracts/ipc.ts"]
+}

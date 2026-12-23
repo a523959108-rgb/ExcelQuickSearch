@@ -1,0 +1,6 @@
+{
+  "identifier":"main-window",
+  "description":"Only local events are exposed to the main window. The Rust host manages dialogs and file access.",
+  "windows":["main"],
+  "permissions":["core:event:allow-listen","core:event:allow-unlisten"]
+}
