@@ -62,6 +62,14 @@ jobs:
             src-tauri/target/release/.fingerprint
       - name: Compile desktop and package NSIS
         run: npm run tauri -- build --ci --bundles nsis -- --locked
+      - name: Verify portable runtime dependencies
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          $deps = & $dumpbin.FullName /dependents src-tauri/target/release/ExcelQuickSearch.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (-not ($deps -match 'kernel32.dll')) { throw 'Cannot inspect EXE dependencies' }
+          if ($deps -match '(msvcp|vcruntime|concrt)[0-9]+.*\.dll') { throw 'Executable requires a separate Visual C++ runtime' }
       - name: Test Windows engine and bundled executable
         run: |
           cargo test --manifest-path src-tauri/Cargo.toml --release --features custom-protocol --locked --lib
@@ -69,17 +77,6 @@ jobs:
           $exe = Resolve-Path 'src-tauri/target/release/ExcelQuickSearch.exe'
           $run = Start-Process -FilePath $exe.Path -ArgumentList '--self-test' -Wait -PassThru
           if ($run.ExitCode -ne 0) { throw 'Executable self-test failed' }
-      - name: Validate one million rows and reconcile 500 IDs
-        run: |
-          python tools/generate_stress.py
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          foreach ($encrypted in 0, 1) {
-            $env:EQS_BENCH_ENCRYPTED = "$encrypted"
-            cargo test --manifest-path src-tauri/Cargo.toml --release --features custom-protocol --locked --lib engine::validation::million_rows -- --ignored --exact --nocapture
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          }
-      - name: Check 1000 unchanged files and search during a 500000-row XLSX import
-        run: cargo test --manifest-path src-tauri/Cargo.toml --release --features custom-protocol --locked --lib engine::validation::large_workbook_while_searching -- --ignored --exact --nocapture
       - name: Prepare downloads
         run: |
           $setup = @(Get-ChildItem 'src-tauri/target/release/bundle/nsis/*-setup.exe')
@@ -105,3 +102,14 @@ jobs:
           path: package/
           if-no-files-found: error
           retention-days: 30
+      - name: Validate one million rows and reconcile 500 IDs
+        run: |
+          python tools/generate_stress.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($encrypted in 0, 1) {
+            $env:EQS_BENCH_ENCRYPTED = "$encrypted"
+            cargo test --manifest-path src-tauri/Cargo.toml --release --features custom-protocol --locked --lib engine::validation::million_rows -- --ignored --exact --nocapture
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+      - name: Check 1000 unchanged files and search during a 500000-row XLSX import
+        run: cargo test --manifest-path src-tauri/Cargo.toml --release --features custom-protocol --locked --lib engine::validation::large_workbook_while_searching -- --ignored --exact --nocapture

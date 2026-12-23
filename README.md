@@ -22,7 +22,7 @@ Windows 本地表格检索、批量对账、图钉对照和带列头导出。数
 
 ## GitHub 云编译
 
-推送到 main 或发起指向它的 PR 会触发 [Windows x64 工作流](.github/workflows/windows.yml)，仅文档变化除外。可从 [Actions](https://github.com/a523959108-rgb/ExcelQuickSearch/actions/workflows/windows.yml) 手动运行。工作流核对数据契约和样表，构建 Tauri 桌面程序，执行 Rust 测试和实际 EXE 的 `--self-test`。再生成百万行测试数据，分别验证普通与加密库。另测 1,000 个未变文件跳过和导入单张 50 万行 XLSX 时的并发检索。通过后上传程序、安装包、便携包、构建号和 SHA-256 清单。
+推送到 main 或发起指向它的 PR 会触发 [Windows x64 工作流](.github/workflows/windows.yml)，仅文档变化除外。可从 [Actions](https://github.com/a523959108-rgb/ExcelQuickSearch/actions/workflows/windows.yml) 手动运行。工作流核对数据契约和样表，构建 Tauri 桌面程序，检查 EXE 的运行库依赖，执行 Rust 测试和实际 EXE 的 `--self-test`。随后上传待验证的程序、安装包、便携包、构建号和 SHA-256 清单供并行试机。再生成百万行测试数据，分别验证普通与加密库。另测 1,000 个未变文件跳过和导入单张 50 万行 XLSX 时的并发检索。以全部测试通过后的 Release 为下载入口。
 
 ## 开发
 

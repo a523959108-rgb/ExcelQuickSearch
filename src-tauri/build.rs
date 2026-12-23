@@ -5,6 +5,9 @@ fn main() {
         println!("cargo:rerun-if-changed=native/office.cpp");
         cc::Build::new()
             .cpp(true)
+            // The standalone C++ COM bridge owns and destroys its own STL objects.
+            // A plain Windows installation may not have MSVCP140.dll.
+            .static_crt(true)
             .file("native/office.cpp")
             .flag_if_supported("/std:c++17")
             .flag_if_supported("/EHsc")
