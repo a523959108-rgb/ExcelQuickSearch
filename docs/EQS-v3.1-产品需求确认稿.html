@@ -1,0 +1,343 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'; base-uri 'none'; connect-src 'none';">
+<meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#ffffff">
+<title>ExcelQuickSearch 3.1 · Windows 版产品需求 · 确认稿</title>
+<style>:root{
+  --font:"Inter","Segoe UI",-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei UI","Microsoft YaHei","Noto Sans CJK SC",Arial,sans-serif;
+  --mono:ui-monospace,"SFMono-Regular",Consolas,"Liberation Mono",monospace;
+  --ink:#172c28;--body:#2f413e;--muted:#5d6f69;--green:#086044;--green-dark:#064c36;--paper:#fff;
+  --base:#f7f9f8;--washed:#edf7f2;--line:#dfe7e3;--line2:#e9eeec;--rail:284px;
+  --bar:68px;--pick:0px;--frame:1260px;--gutter:28px;--space:clamp(38px,5.2vw,76px);
+  --offset:calc(var(--bar) + var(--pick) + 16px)
+}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+html{scroll-padding-top:var(--offset);color-scheme:light;scrollbar-gutter:stable;-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--paper);color:var(--body);font:16px/1.85 var(--font);overflow-wrap:anywhere}
+button,select{font:inherit;color:inherit}
+button,a,select{touch-action:manipulation}
+a{color:var(--green);text-underline-offset:.19em;text-decoration-thickness:1px;text-decoration-color:#76ac97}
+a:hover{text-decoration-color:currentColor;color:var(--green-dark)}
+strong{font-weight:650;color:var(--ink)}
+p,section,h1,h2,h3{margin:0}
+svg{flex:none}
+.ic{width:17px;height:17px;fill:none;stroke:currentColor;stroke-linecap:round;stroke-linejoin:round;stroke-width:1.8}
+button,footer a{border:1px solid transparent;cursor:pointer;border-radius:7px;padding:8px 14px;font-size:14px;
+  min-height:38px;line-height:1.3;font-weight:550;background:transparent;color:#40514c;
+  display:inline-flex;align-items:center;justify-content:center;gap:8px;white-space:nowrap;text-decoration:none}
+button:hover,footer a:hover{background:#eef3f0;color:var(--ink)}
+button:active{background:var(--line)}
+button.secondary{border-color:#cddbd5}
+button.primary{background:var(--green);color:#fff}
+button.primary:hover{background:var(--green-dark)}
+button.primary:active{background:#003e2b}
+:focus-visible,.picker:focus-within{outline:3px solid #238d89;outline-offset:2px}
+[tabindex="-1"]:focus{outline:0}
+.skip{position:fixed;background:white;padding:10px;z-index:20;left:var(--gutter);top:-100px}
+.skip:focus{top:0}
+.top{height:var(--bar);position:sticky;top:0;background:var(--paper);z-index:10;border-bottom:1px solid var(--line)}
+.bar,.page{width:100%;max-width:var(--frame);margin:0 auto;padding:0 var(--gutter)}
+.bar,.brand,.bar-actions{display:flex;align-items:center}
+.bar{height:100%;justify-content:space-between;gap:16px}
+.brand{gap:10px;line-height:1.3;color:var(--ink);text-decoration:none;letter-spacing:-.6px;font-family:"Segoe UI",Arial,sans-serif;font-size:20px;font-weight:700}
+.version{color:var(--green);font:600 13px var(--mono);letter-spacing:0;margin-left:-3px}
+.bar-actions{gap:9px}
+.progress{position:absolute;bottom:-1px;background:#26916a;height:2px;width:100%;transform-origin:left;transform:scaleX(0)}
+.page{display:grid;grid-template-columns:var(--rail) minmax(0,1fr);gap:var(--space);align-items:start}
+.rail{position:sticky;top:var(--bar);height:calc(100vh - var(--bar));height:calc(100dvh - var(--bar));border-right:1px solid var(--line2);padding:32px 20px 24px 0}
+.rail nav{display:flex;flex-direction:column;height:100%;gap:12px}
+.toc-caption{display:flex;justify-content:space-between;gap:6px;align-items:center;font-size:13px;font-weight:650;color:var(--muted);padding:0 12px}
+.toc-caption span,.count{font-size:12px;font-weight:500;color:var(--muted)}
+.toc-list{display:flex;flex-direction:column;gap:2px;overflow-y:auto;scrollbar-width:thin;scrollbar-color:#d3ded8 transparent;padding:3px 6px 4px 3px;margin-left:-3px}
+.toc-link{position:relative;display:flex;align-items:baseline;gap:12px;padding:9px 10px 9px 12px;color:#465852;line-height:1.55;
+  font-size:14px;text-decoration:none;border-radius:0 6px 6px 0}
+.num{font:12px var(--mono);color:#74847e;flex:none}
+.toc-link span:nth-child(2){text-wrap:balance}
+.toc-link .ic{align-self:center;width:15px;height:15px;color:var(--green)}
+.toc-link .ic:last-child{margin-left:auto;visibility:hidden}
+.toc-link.answered .ic:last-child{visibility:visible}
+.toc-link:hover{background:var(--base)}
+.toc-link[aria-current]{background:#eaf4ef;color:var(--green);font-weight:650}
+.toc-link[aria-current] .num{color:var(--green)}
+.toc-link[aria-current]:before{content:"";position:absolute;top:5px;bottom:5px;left:0;width:3px;border-radius:0 2px 2px 0;background:var(--green)}
+.picker{display:none}
+article{padding:51px 0 36px;max-width:815px;min-width:0;width:100%}
+.intro{padding-bottom:31px;border-bottom:1px solid var(--line)}
+.eyebrow{display:flex;align-items:center;gap:9px;color:var(--green);font:600 12px/1.5 var(--font);letter-spacing:.08em;margin-bottom:10px}
+.eyebrow span:last-child{border-left:1px solid #abc0b5;padding-left:10px;margin-left:1px;font-weight:550;letter-spacing:.07em}
+h1,h2,h3{font-weight:700;color:var(--ink);text-wrap:pretty;line-height:1.4}
+h1{font-size:clamp(31px,3.05vw,42px);letter-spacing:-.045em}
+.intro>p{font-size:16px;line-height:1.68;color:var(--muted);margin-top:10px}
+h2{font-size:24px;letter-spacing:-.02em;display:flex;align-items:baseline;gap:13px}
+h2 .counter{flex:none;white-space:nowrap;color:var(--green);font:550 17px var(--mono);letter-spacing:-.01em}
+h3{font-size:18px;margin-top:25px;line-height:1.65}
+section{padding:36px 0 40px;border-bottom:1px solid var(--line);min-width:0}
+.chapter>p,.callout{margin-top:14px}
+.chapter h3+p{margin-top:7px}
+.chapter h2+h3{margin-top:19px}
+.callout{color:#214d3d;background:#eff7f3;padding:15px 18px;border-left:3px solid #19815e;line-height:1.8;border-radius:0 5px 5px 0}
+code{font:90%/1.65 var(--mono);color:#204739;background:#f1f4f3;border-radius:3px;padding:2px 4px}
+.grid{max-width:100%;border:1px solid var(--line);border-radius:7px;overflow-x:auto;-webkit-overflow-scrolling:touch;margin-top:17px}
+table{table-layout:fixed;border-collapse:collapse;width:100%;min-width:calc(var(--cols)*122px);font-size:14.5px;line-height:1.75}
+.n2 table{min-width:0}.n3 table{min-width:425px}.n4 table{min-width:568px}
+td,th{vertical-align:top;text-align:left;padding:12px 15px;line-break:auto;word-break:normal;overflow-wrap:anywhere}
+th{background:#f1f5f3;color:var(--ink);font-weight:650;font-size:14px}
+td{border-top:1px solid var(--line)}
+th+th,td+td{border-left:1px solid var(--line2)}
+td:first-child{color:#264438;font-weight:550}
+tbody tr:hover{background:#f7fbf9}
+footer{display:flex;align-items:center;gap:12px;justify-content:space-between;padding:28px 0}
+footer a{color:var(--green)}
+.toc-link .ic:last-child{visibility:visible}
+.decision{padding:30px 0 32px}
+.decision h2{font-size:21px}
+.decision dl{display:grid;grid-template-columns:5em minmax(0,1fr);gap:12px 9px;margin:16px 0 0 0;line-height:1.8}
+.decision dt{font-weight:600;font-size:14px;line-height:2;color:var(--muted)}
+.decision dd{margin:0}
+.decision ul{display:flex;flex-wrap:wrap;gap:5px 18px;list-style:none;padding:0;margin:0}
+.decision li{display:flex;gap:6px;align-items:baseline;color:var(--green);font-weight:550}
+.decision li .ic{height:15px;width:15px;stroke-width:2.5;transform:translateY(2px)}
+@media(min-width:951px) and (max-width:1140px){
+  :root{--rail:242px;--gutter:22px;--space:36px}
+  .rail{padding-right:14px}
+  .toc-link{font-size:13.5px;gap:8px}
+  td,th{padding:11px 12px}
+}
+@media(max-width:950px){
+  :root{--pick:46px;--bar:61px;--gutter:clamp(18px,4.5vw,40px);--frame:895px}
+  .rail{display:none}
+  .page{display:block}
+  .picker{display:flex;align-items:center;gap:10px;position:sticky;top:var(--bar);z-index:5;height:var(--pick);
+     background:white;border-bottom:1px solid var(--line);color:var(--green);font-weight:550;font-size:14px}
+  .picker-title{text-overflow:ellipsis;white-space:nowrap;overflow:hidden;flex:1}
+  .picker select{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer;font-size:16px}
+  button,footer a{min-height:44px}
+  article{padding:34px 0 25px}
+  .bar-actions{gap:4px}
+  #print{padding:8px 10px}
+}
+.mobile-key{display:none}
+@media screen and (max-width:630px){
+  :root{--bar:60px;--gutter:18px}
+  .brand{gap:7px;font-size:17px}
+  .brand>svg{width:28px;height:28px}
+  .version{font-size:12px;margin-left:-2px}
+  .bar{gap:6px}
+  #print{display:none}
+  .bar button{padding:8px 11px;gap:6px;font-size:13px}
+  .bar .ic{width:16px;height:16px}
+  body{font-size:15.5px;line-height:1.82}
+  .intro{padding-bottom:22px}
+  .intro>p{font-size:15px}
+  .eyebrow{font-size:11px}
+  article{padding:28px 0 20px}
+  h1{font-size:29px}
+  h2,.decision h2{font-size:20px;gap:9px}
+  h2 .counter{font-size:15px}
+  h3{font-size:17px;margin-top:20px}
+  section,.decision{padding:26px 0}
+  .callout{padding:12px 14px}
+  .grid{border-radius:5px}
+  .grid table{font-size:14px}
+  .grid.n2 table{min-width:0}
+  .grid:not(.n2) table,.grid:not(.n2) tbody,.grid:not(.n2) tr{display:block;min-width:0}
+  .grid:not(.n2) thead{position:absolute;width:1px;height:1px;clip:rect(0 0 0 0);clip-path:inset(50%);overflow:hidden}
+  .grid:not(.n2) colgroup{display:none}
+  .grid:not(.n2) td{display:grid;grid-template-columns:minmax(57px,24%) 1fr;gap:10px;align-items:baseline;border:0;padding:6px 12px}
+  .grid:not(.n2) td:first-child{background:#f1f5f3;padding-block:9px}
+  .grid:not(.n2) tr+tr td:first-child{border-top:1px solid var(--line)}
+  .grid:not(.n2) td:last-child{padding-bottom:11px}
+  .grid:not(.n2) td:nth-child(2){padding-top:11px}
+  .grid:not(.n2) .mobile-key{display:block;font-size:13px;color:var(--muted)}
+  .grid.n2 col:first-child{width:31%!important}
+  .grid.n2 col:last-child{width:69%!important}
+  th,td{padding:10px 11px}
+  .decision dl{display:block}
+  .decision dt{margin-top:12px}
+  .decision ul{gap:4px 14px}
+  footer{padding:18px 0}
+  footer a,footer button{padding-inline:8px}
+}
+@media(max-width:370px){
+  :root{--gutter:13px}
+  .brand{font-size:15px}
+  .brand>svg{width:24px;height:24px}
+  .bar button{padding-inline:9px}
+  .version,.bar-actions .ic{display:none}
+}
+@media print{
+  @page{size:A4;margin:17mm 16mm}
+  body{font-size:10.5pt;line-height:1.66;color:black;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+  .top,.rail,.picker,.skip,footer,button,.progress{display:none!important}
+  .decision{break-inside:avoid;padding-block:12pt}
+  .decision h2{font-size:13pt}
+  .decision dl{margin-top:6pt;gap:5pt}
+  .decision dt{font-size:10pt}
+  .page,article{display:block;width:100%;max-width:none;padding:0}
+  .intro{padding-bottom:14pt}
+  .intro>p{font-size:10pt}
+  section{padding:15pt 0 17pt}
+  h1{font-size:22pt}
+  h2{font-size:15pt}
+  h3{font-size:12pt}
+  h1,h2,h3,thead{break-after:avoid}
+  .grid{overflow:visible;border-radius:0;border:none}
+  table,.grid table,.grid.n2 table,.n3 table,.n4 table{min-width:0;width:100%;font-size:9pt}
+  td,th{font-size:9pt;line-height:1.55;padding:5pt 6pt;border:1px solid #d5dfda}
+  tr,.callout{break-inside:avoid}
+  a{color:inherit;text-decoration:none}
+  a[href^="http"]::after{content:" (" attr(href) ")";font-size:8pt;color:var(--muted)}
+}
+</style>
+</head>
+<body>
+<a class="skip" href="#start">跳到正文</a>
+<header class="top">
+  <div class="bar">
+    <a class="brand" href="#start" title="回到文档首页">
+      <svg width="35" height="35" viewBox="0 0 36 36" fill="none" aria-hidden="true">
+        <rect x="1" y="1" width="34" height="34" rx="8" fill="#096547"/>
+        <path d="M8 8.5H27M8 14H26M8 19.5H14M8 25H14M8 8.5V25M14.5 8.5V14M26 8.5V14" stroke="#b9ecd4" stroke-linecap="round" stroke-width="1.65"/>
+        <circle cx="21.6" cy="21.5" r="5.5" fill="#096547" stroke="white" stroke-width="2.4"/>
+        <path d="m26 25.8 3.2 3.2" stroke="white" stroke-width="2.7" stroke-linecap="round"/>
+      </svg>
+      <span>ExcelQuickSearch</span><span class="version">3.1</span>
+    </a>
+    <div class="bar-actions">
+      <button id="print" title="打印当前页面" aria-label="打印当前页面"><svg aria-hidden="true" class="ic" viewBox="0 0 24 24"><rect x="5" y="13" width="14" height="9" rx="1.5"/><path d="M6 7V2h12v5M5 17H3a1 1 0 0 1-1-1v-6a3 3 0 0 1 3-3h14a3 3 0 0 1 3 3v6a1 1 0 0 1-1 1h-2M6 10h1"/></svg><span>打印</span></button>
+      <button class="primary" data-go="decisions"><svg aria-hidden="true" class="ic" viewBox="0 0 24 24"><path d="m2 6 2.5 2.5L9 3m-7 13 2.5 2.5L9 13M13 6h9M13 16h9"/></svg><span>查看决定</span></button>
+      <button class="primary" data-go="doc" hidden><svg aria-hidden="true" class="ic" viewBox="0 0 24 24"><path d="M12 6C9 4 6 3 2 4v15c4-1 7 0 10 2 3-2 6-3 10-2V4c-4-1-7 0-10 2Zm0 0v15"/></svg><span>返回正文</span></button>
+    </div>
+  </div>
+  <div class="progress" aria-hidden="true"></div>
+</header>
+<main>
+  <div class="page" id="doc">
+    <aside class="rail"><nav aria-label="文档目录"><div class="toc-caption">文档目录<span>18 章</span></div><div class="toc-list"><a class="toc-link" href="#ch1" data-target="ch1"><span class="num">01</span><span>产品范围与使用场景</span></a><a class="toc-link" href="#ch2" data-target="ch2"><span class="num">02</span><span>工作台与首次使用</span></a><a class="toc-link" href="#ch3" data-target="ch3"><span class="num">03</span><span>数据库、工作区与同步</span></a><a class="toc-link" href="#ch4" data-target="ch4"><span class="num">04</span><span>表格解析与原值保留</span></a><a class="toc-link" href="#ch5" data-target="ch5"><span class="num">05</span><span>单框搜索与组合条件</span></a><a class="toc-link" href="#ch6" data-target="ch6"><span class="num">06</span><span>字段别名与扩展匹配</span></a><a class="toc-link" href="#ch7" data-target="ch7"><span class="num">07</span><span>结果视图与表格选择</span></a><a class="toc-link" href="#ch8" data-target="ch8"><span class="num">08</span><span>批量检索与按序对账</span></a><a class="toc-link" href="#ch9" data-target="ch9"><span class="num">09</span><span>图钉快照与差异对照</span></a><a class="toc-link" href="#ch10" data-target="ch10"><span class="num">10</span><span>收集区、标签页与收藏</span></a><a class="toc-link" href="#ch11" data-target="ch11"><span class="num">11</span><span>复制方式与快捷键</span></a><a class="toc-link" href="#ch12" data-target="ch12"><span class="num">12</span><span>按界面选区保存新表</span></a><a class="toc-link" href="#ch13" data-target="ch13"><span class="num">13</span><span>Windows 与两套办公软件</span></a><a class="toc-link" href="#ch14" data-target="ch14"><span class="num">14</span><span>加密、备份与数据恢复</span></a><a class="toc-link" href="#ch15" data-target="ch15"><span class="num">15</span><span>技术架构与数据一致性</span></a><a class="toc-link" href="#ch16" data-target="ch16"><span class="num">16</span><span>性能目标与测量方法</span></a><a class="toc-link" href="#ch17" data-target="ch17"><span class="num">17</span><span>样表操作与验收答案</span></a><a class="toc-link" href="#ch18" data-target="ch18"><span class="num">18</span><span>开发顺序与发布条件</span></a></div></nav></aside><label class="picker"><svg aria-hidden="true" class="ic" viewBox="0 0 24 24"><path d="M7 6h15M7 12h15M7 18h15M2 6h.1M2 12h.1M2 18h.1"/></svg><span class="picker-title">文档目录</span><svg aria-hidden="true" class="ic" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg><select aria-label="选择文档目录"><option value="ch1">01　产品范围与使用场景</option><option value="ch2">02　工作台与首次使用</option><option value="ch3">03　数据库、工作区与同步</option><option value="ch4">04　表格解析与原值保留</option><option value="ch5">05　单框搜索与组合条件</option><option value="ch6">06　字段别名与扩展匹配</option><option value="ch7">07　结果视图与表格选择</option><option value="ch8">08　批量检索与按序对账</option><option value="ch9">09　图钉快照与差异对照</option><option value="ch10">10　收集区、标签页与收藏</option><option value="ch11">11　复制方式与快捷键</option><option value="ch12">12　按界面选区保存新表</option><option value="ch13">13　Windows 与两套办公软件</option><option value="ch14">14　加密、备份与数据恢复</option><option value="ch15">15　技术架构与数据一致性</option><option value="ch16">16　性能目标与测量方法</option><option value="ch17">17　样表操作与验收答案</option><option value="ch18">18　开发顺序与发布条件</option></select></label>
+    <article>
+      <div class="intro" id="start" tabindex="-1">
+        <div class="eyebrow"><span>EXCELQUICKSEARCH</span><span>v3.1</span><span>确认稿</span></div>
+        <h1>Windows 版产品需求</h1>
+        <p>面向 Excel 和 WPS 表格的本地检索、对照与导出</p>
+      </div>
+      <section id="ch1" class="chapter" tabindex="-1"><h2><span class="counter">01</span>产品范围与使用场景</h2><p><strong>在 Windows 11 上，先用本机文件夹建立可反复查询的资料库。</strong> 日常以 Excel 为主。跨表查找客户、合同、订单、项目和负责人，固定需要对照的记录，按当前列序复制或生成新表。</p><h3>一次完整的查表任务</h3><p>输入“客户:云岚”，在客户、合同和项目表中找到 5 行。把合同 HT-001 钉在右侧，接着查另一家客户。把两次查询挑出的行加入收集区，隐藏内部备注，调整列序，再生成带列头的新表。</p><p>原表重新排序后，用户能看到 HT-001 从第 5 行移动到第 8 行、金额从 120,000 元变为 135,000 元。只有用户确认更新，图钉中的原金额才会改变。</p><h3>已确定的交付范围</h3><div class="grid n2" role="region" aria-label="主题、产品决定" tabindex="0"><table style="--cols:2"><colgroup><col style="width:21.002%"><col style="width:78.998%"></colgroup><thead><tr><th scope="col">主题</th><th scope="col">产品决定</th></tr></thead><tbody><tr><td><span class="mobile-key" aria-hidden="true">主题</span><span>平台</span></td><td><span class="mobile-key" aria-hidden="true">产品决定</span><span>仅做 Windows 10 / 11 x64 桌面版。主验收环境为 Windows 11 与 Excel。WPS 单装和两套软件同时安装也须分别通过验收。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">主题</span><span>数据</span></td><td><span class="mobile-key" aria-hidden="true">产品决定</span><span>本机建库，多文件夹和多工作表统一搜索。索引位置可选，重启免重导。源文件只读，应用不回写源表。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">主题</span><span>工作方式</span></td><td><span class="mobile-key" aria-hidden="true">产品决定</span><span>单人使用，每个数据库独立。检索、核对、导出可离线完成。共享目录可作数据源，不提供多人共写库。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">主题</span><span>本版边界</span></td><td><span class="mobile-key" aria-hidden="true">产品决定</span><span>不做 macOS、网页服务、云同步、在线协作、通用联表建模和公式计算引擎。回填结果另存或复制。</span></td></tr></tbody></table></div><h3>本次确认的使用习惯</h3><p>不同表可以用不同编号识别记录。同页多表要分开查。批量检索和按序回填按库记住上次选择。日常输出保留 Excel / WPS 粘贴、聊天卡片和带列头的新表三个快捷入口。</p><div class="callout">本稿已纳入 9 项评审反馈，其余沿用 3.0 推荐方案。第 17 章给出样本预期。实际数据量和公司制度尚未确定，性能数字均为待测目标。</div></section><section id="ch2" class="chapter" tabindex="-1"><h2><span class="counter">02</span>工作台与首次使用</h2><p><strong>首次使用只需要选库和选文件夹。</strong> 启动时提供“新建索引库”“打开已有库”。新建时推荐本机可写目录，允许改盘符、库名和加密选项。优先添加本机文件夹。扫描时显示文件总数、完成数及待处理原因。</p><h3>主窗口布局</h3><div class="grid n2" role="region" aria-label="区域、常驻内容和交互" tabindex="0"><table style="--cols:2"><colgroup><col style="width:21.002%"><col style="width:78.998%"></colgroup><thead><tr><th scope="col">区域</th><th scope="col">常驻内容和交互</th></tr></thead><tbody><tr><td><span class="mobile-key" aria-hidden="true">区域</span><span>顶部检索栏</span></td><td><span class="mobile-key" aria-hidden="true">常驻内容和交互</span><span>默认高 56 像素。提供单搜和批量入口，批量栏按库恢复模式。常用字段可快速插入条件。保留清空、语法、范围、历史与收藏。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">区域</span><span>查询标签页</span></td><td><span class="mobile-key" aria-hidden="true">常驻内容和交互</span><span>每页独立保留关键词、文件范围、分组、列筛选、排序、勾选和滚动位置。标签标题可改名，后台页显示更新提示。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">区域</span><span>结果表格</span></td><td><span class="mobile-key" aria-hidden="true">常驻内容和交互</span><span>默认按相同表头合并，可切换为按来源分组或紧凑摘要。行首有复选框和图钉，单击详情可查看全部字段。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">区域</span><span>图钉对照区</span></td><td><span class="mobile-key" aria-hidden="true">常驻内容和交互</span><span>第一条钉住后默认顶部展开，可折叠、改为右侧分屏或全屏。位置和尺寸可调整并记住。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">区域</span><span>收集区</span></td><td><span class="mobile-key" aria-hidden="true">常驻内容和交互</span><span>底部常驻数量按钮。展开后显示本次准备交付的记录，可与图钉同时存在。工具栏始终写明当前操作对象。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">区域</span><span>状态栏</span></td><td><span class="mobile-key" aria-hidden="true">常驻内容和交互</span><span>默认高 26 像素。显示当前库路径、来源健康状态、最近同步时间、首屏耗时和结果计数。点击可查看详细信息。</span></td></tr></tbody></table></div><h3>布局与操作反馈</h3><p>最小窗口 1024 × 680。窄屏将低频操作收至“更多”，保留查询、复制、下载。宽屏右栏初始占 38%。支持浅色、深色和跟随系统，在 100%、125%、150% 缩放下验证。</p><p>未添加文件夹时显示添加入口。无匹配时提示放宽筛选。文件不可用时分别列出需密码、占用、离线和解析失败数量，提示“仅在已读取范围内查询”。差异和错误同时显示文字、图标与颜色。</p><div class="callout">本页验收　选库后能在同一窗口完成搜索、图钉对照、收集和保存。首次扫描期间可搜索已完成的文件，并看到覆盖范围。</div></section><section id="ch3" class="chapter" tabindex="-1"><h2><span class="counter">03</span>数据库、工作区与同步</h2><p><strong>数据库与表格文件夹分开管理。</strong> 默认库位于 %LOCALAPPDATA% 下的 ExcelQuickSearch 数据目录，可新建到其他本地磁盘。普通版引导配置为 %APPDATA%\ExcelQuickSearch\bootstrap.json。便携版通过同目录 portable.flag 启用相对路径，配置及默认库分别放在程序旁的 bootstrap.json 和 data 目录，目录不可写时让用户重新选择。</p><h3>FR-01　启动与库管理</h3><p>重启先打开上次的库，解锁后可用历史索引、手动表头、别名、图钉和收集记录。启动比对与实时监听是两个独立开关，默认开启。库被移动时提供“重新定位”和“新建”，不自动覆盖。设置页可切库、迁移、备份、恢复、压缩和强制重建。</p><h3>FR-02　每个来源的处理规则</h3><div class="grid n2" role="region" aria-label="来源状态、索引与用户可见行为" tabindex="0"><table style="--cols:2"><colgroup><col style="width:23.722%"><col style="width:76.278%"></colgroup><thead><tr><th scope="col">来源状态</th><th scope="col">索引与用户可见行为</th></tr></thead><tbody><tr><td><span class="mobile-key" aria-hidden="true">来源状态</span><span>新增或变更</span></td><td><span class="mobile-key" aria-hidden="true">索引与用户可见行为</span><span>递归扫描。保存事件合并 2 秒，确认文件稳定后构建新版本。完成前保留旧结果并标注“正在更新”。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">来源状态</span><span>未变更</span></td><td><span class="mobile-key" aria-hidden="true">索引与用户可见行为</span><span>按规范化路径、大小、修改时间和解析规则版本比对。常规扫描不重复解析。支持强制校验内容及单文件重试。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">来源状态</span><span>暂时不可访问</span></td><td><span class="mobile-key" aria-hidden="true">索引与用户可见行为</span><span>共享盘断线、介质拔出、无权限或枚举不完整时保留上次成功版本，显示时间与离线标志，可选择仅看在线数据。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">来源状态</span><span>锁定或需密码</span></td><td><span class="mobile-key" aria-hidden="true">索引与用户可见行为</span><span>独占时保留旧版并标注时间，释放后重试。文件变为加密时立即从常规结果排除，按第 13 章提示。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">来源状态</span><span>确认已删除</span></td><td><span class="mobile-key" aria-hidden="true">索引与用户可见行为</span><span>在根目录可用且完整扫描确认后移出默认结果。可开启历史留存并单独检索。保留图钉和收集快照。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">来源状态</span><span>禁用或移除</span></td><td><span class="mobile-key" aria-hidden="true">索引与用户可见行为</span><span>禁用后停止监听并隐藏结果，可恢复。移除前列出影响数量，确认后清理索引，保留独立快照和源文件。</span></td></tr></tbody></table></div><h3>来源健康检查</h3><p>默认选本机硬盘，另支持共享目录、NAS、已落地同步目录和移动盘。重复或嵌套路径提示合并范围，避免重复入库。监听异常时每 5 分钟比对一次，间隔可调。根目录迁移后可手动重定位并核对原记录。工作区可按失败类型查看文件、错误、上次成功时间、行数和重试入口。</p><div class="callout">默认跳过锁文件、点开头文件、隐藏或系统文件及应用临时目录。保存至监听目录时提示并默认排除本次输出，防止重复入库。</div></section><section id="ch4" class="chapter" tabindex="-1"><h2><span class="counter">04</span>表格解析与原值保留</h2><p><strong>FR-03　按表块识别记录。</strong> 一个工作表可有多个独立矩形表块，保留原始行号、列坐标和表块名称。Excel 从第 1 行开始。CSV 按含表头的逻辑记录编号，另记物理起始行。</p><h3>同页多表和多层列头</h3><p>优先应用已保存的范围。根据空白分隔、合并标题和表头变化建议左右或上下分块，预览时框出边界。每块检查起始 15 行，按非空率、文本占比、唯一性、下行类型变化及行位置评分。并列取较早行。</p><p>“修正表头”先显示 20 行，支持继续浏览和输入坐标。可拖框拆分、合并或命名表块，禁止重叠。各块分别选无表头、单行或多行。多层列名用“合同 / 金额”拼接。低置信时保留原行、用列字母命名并提示复核。规则按文件、工作表和表块保存，可恢复自动识别并重建。</p><p>只在块内合并区补空格并标注继承。块首 5 行跨宽度六成以上的标题横幅默认跳过，手动指定的多级列头优先。空列名按列字母命名，重名加 _2、_3 并避开现有名称。跳过全空数据行。</p><h3>值、格式与可见性</h3><div class="grid n2" role="region" aria-label="内容、检索和输出规则" tabindex="0"><table style="--cols:2"><colgroup><col style="width:21.002%"><col style="width:78.998%"></colgroup><thead><tr><th scope="col">内容</th><th scope="col">检索和输出规则</th></tr></thead><tbody><tr><td><span class="mobile-key" aria-hidden="true">内容</span><span>编号与金额</span></td><td><span class="mobile-key" aria-hidden="true">检索和输出规则</span><span>保存原值、类型、显示文本。文本编号逐位保留，补零编码按显示值查找、复制和导出。疑似已丢精度时提示核实。金额保留数值。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">内容</span><span>日期、公式</span></td><td><span class="mobile-key" aria-hidden="true">检索和输出规则</span><span>按工作簿日期系统展示标准日期或时间。默认搜索已保存的公式结果，可选索引公式文字。缺少缓存标“无保存结果”，不填零。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">内容</span><span>隐藏内容</span></td><td><span class="mobile-key" aria-hidden="true">检索和输出规则</span><span>默认检索被筛选或隐藏的行列并标识来源。隐藏工作表默认不纳入，可按来源开启。支持仅查原表可见区域，缺少可见性信息时明确提醒。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">内容</span><span>CSV 编码</span></td><td><span class="mobile-key" aria-hidden="true">检索和输出规则</span><span>优先检查 BOM、UTF-8，再尝试 GB18030 / GBK。预览可手选编码、分隔符和表头，正确处理引号、逗号和换行。</span></td></tr></tbody></table></div><div class="callout">同一物理行上的两个表块各算一条。检索、计数、图钉和导出均分开处理。健康检查列出空表、歧义和解析错误，允许修正规则。</div></section><section id="ch5" class="chapter" tabindex="-1"><h2><span class="counter">05</span>单框搜索与组合条件</h2><p><strong>FR-04　默认按单元格内容包含匹配。</strong> 中文输入法组词期间不发请求，输入结束 150 毫秒后查询，Enter 立即执行。新请求取消或忽略旧响应，空输入回到最近查询和范围选择。可直接按工作区、文件、工作表或表块限定范围。</p><h3>用户可直接输入的语法</h3><div class="grid n2" role="region" aria-label="输入示例、应返回的行" tabindex="0"><table style="--cols:2"><colgroup><col style="width:31.260%"><col style="width:68.740%"></colgroup><thead><tr><th scope="col">输入示例</th><th scope="col">应返回的行</th></tr></thead><tbody><tr><td><span class="mobile-key" aria-hidden="true">输入示例</span><span>云岚 华东</span></td><td><span class="mobile-key" aria-hidden="true">应返回的行</span><span>两个词都在同一表块的同一行内，可以分布于不同列。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">输入示例</span><span>北京 | 上海</span></td><td><span class="mobile-key" aria-hidden="true">应返回的行</span><span>包含任一城市。OR 的优先级低于空格表示的 AND。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">输入示例</span><span>服务器 -停用</span></td><td><span class="mobile-key" aria-hidden="true">应返回的行</span><span>含“服务器”，且该行任一列都不含“停用”。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">输入示例</span><span>&quot;华东 大区&quot;</span></td><td><span class="mobile-key" aria-hidden="true">应返回的行</span><span>同一单元格含完整短语，保留内部空格。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">输入示例</span><span>客户:云岚</span></td><td><span class="mobile-key" aria-hidden="true">应返回的行</span><span>仅检查客户字段集合。限定字段不存在的表不参与。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">输入示例</span><span>合同编号:=HT-001</span></td><td><span class="mobile-key" aria-hidden="true">应返回的行</span><span>整格等于 HT-001，排除 HT-0010。编号中间的连字符保留。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">输入示例</span><span>项目:北辰 负责人:唐棠</span></td><td><span class="mobile-key" aria-hidden="true">应返回的行</span><span>两项必须属于同一条项目记录。点击常用字段可插入对应前缀。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">输入示例</span><span>file:合同 sheet:清单</span></td><td><span class="mobile-key" aria-hidden="true">应返回的行</span><span>文件名含“合同”且工作表名含“清单”。可与内容条件组合。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">输入示例</span><span>客户:云岚 金额:500</span></td><td><span class="mobile-key" aria-hidden="true">应返回的行</span><span>在同一行按各自列匹配。金额默认按文本包含，整格匹配需使用等号。</span></td></tr></tbody></table></div><h3>组合规则与错误提示</h3><p>支持括号和显式大写 AND、OR、NOT。先处理引号与括号，再处理排除、并且、或者。用双引号包住需按字面处理的特殊符号，内部引号用反斜杠转义。语法错误在原位指出位置并保留上一次结果，禁用基于错误表达式的导出。</p><p>内容匹配时将全角英数符号和空格转半角、英文转小写，输出保留原文。精确匹配忽略首尾空白，内部字符不合并，编码不会转成数值。排除项、来源条件和每个组合分支均要复核。</p><div class="callout">验收　A 列为“云”、B 列为“岚”时，搜索“云岚”不得命中。搜索“云 岚”应命中。单字、两位数字、带连字符的单号和超长编码尾部均不得漏查。</div></section><section id="ch6" class="chapter" tabindex="-1"><h2><span class="counter">06</span>字段别名与扩展匹配</h2><p><strong>FR-05　先返回直接匹配的结果，再由用户决定是否放宽条件。</strong> 普通搜索使用连续子串。下列扩展均提供独立开关和命中原因，配置按库保存。</p><h3>同一个字段在不同文件里有不同名称</h3><p>搜索框常驻“客户、合同号、订单号、项目、负责人”快捷项。“字段管理”建议把客户名称、客户全称、公司名称映射到客户，把合同编号映射到合同号。确认后生效，合同号和订单号分开配置。未配置的列条件按表头包含匹配，也能精确指定原列。</p><p>映射可限定工作区或表块，局部配置优先。同一表存在多个对应列时搜索取任一命中并高亮原列。合并输出前若多列指向一个目标字段，要求指定来源或保留分列。调整映射只更新查询规则，不覆盖源列名。</p><h3>扩展匹配方式</h3><div class="grid n3" role="region" aria-label="方式、使用示例、默认与限制" tabindex="0"><table style="--cols:3"><colgroup><col style="width:17.357%"><col style="width:17.357%"><col style="width:65.286%"></colgroup><thead><tr><th scope="col">方式</th><th scope="col">使用示例</th><th scope="col">默认与限制</th></tr></thead><tbody><tr><td><span class="mobile-key" aria-hidden="true">方式</span><span>不连续匹配</span></td><td><span class="mobile-key" aria-hidden="true">使用示例</span><span>云岚公司</span></td><td><span class="mobile-key" aria-hidden="true">默认与限制</span><span>按字序在同一单元格内查找，可命中“云岚科技有限公司”。默认关闭。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">方式</span><span>全拼与首字母</span></td><td><span class="mobile-key" aria-hidden="true">使用示例</span><span>yunlan、ylkj</span></td><td><span class="mobile-key" aria-hidden="true">默认与限制</span><span>提供本地拼音索引，可限定名称列。多音字允许手工词典校正，标识拼音命中。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">方式</span><span>企业简称</span></td><td><span class="mobile-key" aria-hidden="true">使用示例</span><span>云岚科技</span></td><td><span class="mobile-key" aria-hidden="true">默认与限制</span><span>支持本地简称词典及常见企业后缀处理。多个企业共用简称时列出全部候选。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">方式</span><span>容错搜索</span></td><td><span class="mobile-key" aria-hidden="true">使用示例</span><span>云蓝科技</span></td><td><span class="mobile-key" aria-hidden="true">默认与限制</span><span>至少 4 字的名称可建议相差 1 字的近似项。标出差异，编号、金额和证件字段禁用。</span></td></tr></tbody></table></div><h3>哪些结果能用于对账</h3><p>精确对账禁用近似、拼音、简称和不连续匹配。扩展结果独立显示数量，默认排除在正式对账和导出范围之外。可由用户逐项确认，再加入收集区。单条记录多种方式命中时合并展示全部原因。</p><div class="callout">验收　关闭扩展后，别名只影响查哪些列。开启扩展后能看到“为什么匹配”，关闭后恢复原结果数。设置简称后仍需逐条确认同名客户的身份。</div></section><section id="ch7" class="chapter" tabindex="-1"><h2><span class="counter">07</span>结果视图与表格选择</h2><p><strong>FR-06　屏幕一次取 200 行，筛选、排序、全选和导出作用于完整结果。</strong> 默认按列名与顺序相同的表头分组，每组可折叠。按来源分组时细分至文件、工作表及表块。来源列可收起，明细始终保留出处。</p><h3>两种浏览方式</h3><p>分组表格使用虚拟滚动。列头可拖动、调宽、隐藏、恢复、隐藏全空列。判空基于全组筛选后数据。列配置按库与表头结构记忆。支持列内包含、整格筛选，多列取交集。单列可按数字、文本或日期升降序，空值置后，同值按来源与原行号稳定排序。</p><p>紧凑摘要显示文件、工作表、表块、原始坐标与高亮命中字段。单击打开详情抽屉，可逐格复制、钉住、收集或打开原表。双击行直接定位原表。切视图保留筛选和选中项。</p><h3>选择与统计</h3><div class="grid n2" role="region" aria-label="操作、结果与边界" tabindex="0"><table style="--cols:2"><colgroup><col style="width:21.002%"><col style="width:78.998%"></colgroup><thead><tr><th scope="col">操作</th><th scope="col">结果与边界</th></tr></thead><tbody><tr><td><span class="mobile-key" aria-hidden="true">操作</span><span>行复选框</span></td><td><span class="mobile-key" aria-hidden="true">结果与边界</span><span>支持跨组勾选、组内全选与反选。Shift 连选跨越未加载页。全选后可逐条排除。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">操作</span><span>拖动选区</span></td><td><span class="mobile-key" aria-hidden="true">结果与边界</span><span>拖出矩形，Shift 延伸，Ctrl 追加不相邻的区域。拖至边缘自动滚动。点击列头选择柄选中筛选后的整列。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">操作</span><span>多块选择</span></td><td><span class="mobile-key" aria-hidden="true">结果与边界</span><span>同行同列重叠只取一次。按原顺序保留选中行、列的并集，未选交叉格留空。跨组独立生成表头。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">操作</span><span>状态栏</span></td><td><span class="mobile-key" aria-hidden="true">结果与边界</span><span>显示行数、来源表数、非空格数、数值个数、合计与平均。只统计数值类型，排除文本编号和空值。不同单位分开统计。</span></td></tr></tbody></table></div><p>筛选或排序改变前将选区固定到原记录和字段。若新筛选遮住已选行，显示“已选 10 行，其中 4 行被筛除”，复制或保存前明确选全部 10 行还是当前 6 行。新搜索默认清空临时选择，收集和图钉不变。</p><div class="callout">验收　命中 245 行时无需加载第 2 页就能筛出全部 49 条华东记录。全选后排除 1 行导出，应得到 48 条及表头。</div></section><section id="ch8" class="chapter" tabindex="-1"><h2><span class="counter">08</span>批量检索与按序对账</h2><p><strong>FR-07　同一清单可切换“查所有相关行”和“按原序回填”。</strong> 每个库首次打开批量功能时选择前者。切换即记住模式，重启后恢复，切库互不影响。不自动重跑上次查询。</p><h3>输入与匹配</h3><p>先预览拆分结果和有效词数。支持一次输入 1 至 2,000 个非空项，超出时建议拆批，不静默截断。默认按换行拆分，可选制表符、中英文逗号与分号。回填模式默认按单列粘贴，多列时提示选取关键词列。保留输入原文和行序，匹配时去掉首尾空白并按第 5 章统一字符格式。</p><div class="grid n3" role="region" aria-label="规则、批量检索、按原序回填" tabindex="0"><table style="--cols:3"><colgroup><col style="width:16.289%"><col style="width:37.049%"><col style="width:46.662%"></colgroup><thead><tr><th scope="col">规则</th><th scope="col">批量检索</th><th scope="col">按原序回填</th></tr></thead><tbody><tr><td><span class="mobile-key" aria-hidden="true">规则</span><span>默认匹配</span></td><td><span class="mobile-key" aria-hidden="true">批量检索</span><span>包含，可改整格</span></td><td><span class="mobile-key" aria-hidden="true">按原序回填</span><span>整格，可改包含并提示风险</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">规则</span><span>检索范围</span></td><td><span class="mobile-key" aria-hidden="true">批量检索</span><span>跨表，可限字段</span></td><td><span class="mobile-key" aria-hidden="true">按原序回填</span><span>指定匹配列和要带回的列，可限定来源</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">规则</span><span>重复项</span></td><td><span class="mobile-key" aria-hidden="true">批量检索</span><span>词去重，同一来源行展示一次</span></td><td><span class="mobile-key" aria-hidden="true">按原序回填</span><span>每次出现均占一行，标记重复</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">规则</span><span>空行及未命中</span></td><td><span class="mobile-key" aria-hidden="true">批量检索</span><span>忽略空行，未命中可单独复制</span></td><td><span class="mobile-key" aria-hidden="true">按原序回填</span><span>保留原位置，返回值留空，附状态</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">规则</span><span>一对多</span></td><td><span class="mobile-key" aria-hidden="true">批量检索</span><span>列出全部相关行</span></td><td><span class="mobile-key" aria-hidden="true">按原序回填</span><span>仅唯一命中才填值。多条时主表留空并标数量，明细全部列出。</span></td></tr></tbody></table></div><h3>输出与对账</h3><p>每条命中记录携带命中关键词数组，显示时按输入顺序排列。统计分别给出输入行数、去重词数、命中词数、未命中词数和不同来源行数。未命中清单按首次出现顺序去重，支持一键复制。存在失败或离线来源时标明范围不完整。</p><p>回填主表带原序号、原词、状态、命中数和返回列。明细按原序号展开全部命中行，含重复输入对应的明细。支持只复制回填列。中间空行保留，末尾单个换行不额外造行。</p><div class="callout">验收　合同清单的 5 项输入依次命中 2、1、0、2、1 条。回填 5 行、明细 6 行、去重后 4 条。切到回填并重启，原库应恢复回填，新库仍为查所有相关行。</div></section><section id="ch9" class="chapter" tabindex="-1"><h2><span class="counter">09</span>图钉快照与差异对照</h2><p><strong>FR-08　图钉保留当时看到的值。</strong> 结果行、详情抽屉或批量选择都能添加。保存来源、表块、真实行号、列头、原值、显示值、匹配词、时间、业务键、分组、顺序和备注。同组重复提示定位已有图钉。</p><h3>两种方向对照</h3><p>顶部、右侧、全屏或折叠状态均可切换。按表头分组时支持拖动排序、修改分组和备注、筛选、单条移除或确认清空当前组。可切换非空字段卡片，支持选择、复制、成表和跳转。</p><p>选定两条及以上记录可横向逐行或转置逐字段对照。转置时一列一条记录，首列固定字段名。可指定基准、只看不同项。按原列名或确认过的别名对齐。区分“字段不存在”“有字段但为空”“值不同”。相同单位数值显示差额。</p><h3>核对原表最新值</h3><p>按文件、工作表和表块分别设识别字段。合同或订单可用编号，客户或项目可用编码，重复订单可用“订单号＋明细行号”。明细行号是业务字段。显示空值数及重复数，补零编码保留前导零。核对前检查同步状态，仅在原表块中确认唯一记录。物理行号只辅助定位。</p><div class="grid n2" role="region" aria-label="核对结果、界面行为" tabindex="0"><table style="--cols:2"><colgroup><col style="width:21.002%"><col style="width:78.998%"></colgroup><thead><tr><th scope="col">核对结果</th><th scope="col">界面行为</th></tr></thead><tbody><tr><td><span class="mobile-key" aria-hidden="true">核对结果</span><span>一致或移行</span></td><td><span class="mobile-key" aria-hidden="true">界面行为</span><span>标明一致或新旧位置，可跳到已确认的新行。移动且值改变时同时显示两项。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">核对结果</span><span>有变化</span></td><td><span class="mobile-key" aria-hidden="true">界面行为</span><span>并排显示原值与新值，高亮变更字段。逐条确认后刷新快照，保留用户备注、排序和分组。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">核对结果</span><span>无法唯一确认</span></td><td><span class="mobile-key" aria-hidden="true">界面行为</span><span>无可靠键、键重复、表块改变时列出候选，允许手动重新关联。禁止自动覆盖。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">核对结果</span><span>已缺失</span></td><td><span class="mobile-key" aria-hidden="true">界面行为</span><span>同步成功后确认原记录不存在，保留历史快照。允许重新关联或移除。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">核对结果</span><span>暂不能核对</span></td><td><span class="mobile-key" aria-hidden="true">界面行为</span><span>离线、同步中或解析失败时展示最后成功时间，提供重试，不能报成删除。</span></td></tr></tbody></table></div><div class="callout">验收　HT-001 移到第 8 行，金额增加 15,000 元。第 5 行的新合同不能顶替它。刷新前旧快照不变，刷新时再次核验候选版本。</div></section><section id="ch10" class="chapter" tabindex="-1"><h2><span class="counter">10</span>收集区、标签页与收藏</h2><p><strong>用户可以先后查不同的词，把选中的数据放在一起，再一次整理和交付。</strong> 同一条记录可以同时用于对照与收集，取消其一不影响另一处。</p><div class="grid n3" role="region" aria-label="区域、保存什么、换词和重启后" tabindex="0"><table style="--cols:3"><colgroup><col style="width:19.067%"><col style="width:43.368%"><col style="width:37.564%"></colgroup><thead><tr><th scope="col">区域</th><th scope="col">保存什么</th><th scope="col">换词和重启后</th></tr></thead><tbody><tr><td><span class="mobile-key" aria-hidden="true">区域</span><span>查询标签页</span></td><td><span class="mobile-key" aria-hidden="true">保存什么</span><span>检索条件、范围、分组、筛选和排序</span></td><td><span class="mobile-key" aria-hidden="true">换词和重启后</span><span>切页保留进度，重启可恢复条件并重新检索</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">区域</span><span>图钉区</span></td><td><span class="mobile-key" aria-hidden="true">保存什么</span><span>用于核对的原值和来源快照</span></td><td><span class="mobile-key" aria-hidden="true">换词和重启后</span><span>独立保留，手动更新</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">区域</span><span>收集区</span></td><td><span class="mobile-key" aria-hidden="true">保存什么</span><span>准备交付的行、选区与列顺序</span></td><td><span class="mobile-key" aria-hidden="true">换词和重启后</span><span>按清单保留，可继续追加</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">区域</span><span>收藏</span></td><td><span class="mobile-key" aria-hidden="true">保存什么</span><span>命名查询、范围和视图设置</span></td><td><span class="mobile-key" aria-hidden="true">换词和重启后</span><span>重放条件，显示最新结果</span></td></tr></tbody></table></div><h3>FR-09　跨次搜索收集</h3><p>“加入收集”接受行或矩形选区。完整快照只在本地保存，默认输出当时选中的字段。支持建立命名清单、改名、备注、移出、全选、排序、隐藏列和清空确认。按同一文件、工作表、表块与可信业务键去重，缺少键时用原位置与内容摘要辅助判断。</p><p>同一记录再次加入时可跳过、补充选中字段或另存一份。出现同键不同值时，展示两版差异并要求选择。导出成功后保留清单，用户可主动清理。清空搜索、删除索引文件或取消图钉不清空收集。</p><h3>FR-10　多标签、历史与收藏</h3><p>支持新建、复制、重命名、关闭和恢复标签。保存条件后重启重新执行，失效来源提示重新绑定，不继承旧勾选。切库时关闭旧库视图并隔离设置。</p><p>默认保留最近 50 条单搜，仅记录主动执行或选取过结果的查询，连续相同条件合并。可关闭、单删、全清。批量原文默认不写历史，用户可明确保存为本库清单。收藏可改名、分组和删除，模板不包含密码。受密码保护的临时会话不写历史或快照。</p><div class="callout">验收　在两个标签分别查 A 和 B，各选一行加入同一清单。关闭软件再打开，能找回两行并按选定列导出。删除一个标签不影响清单。</div></section><section id="ch11" class="chapter" tabindex="-1"><h2><span class="counter">11</span>复制方式与快捷键</h2><p><strong>FR-11　按焦点确定复制对象。</strong> 编辑框内优先复制所选文字。表格内依次取活动单元格选区、勾选行、当前单元格。图钉区和收集区独立选择，按钮始终显示范围和行数，不跨区混入。</p><h3>默认使用 Excel / WPS，工具栏可一键切换</h3><div class="grid n2" role="region" aria-label="模式、输出内容" tabindex="0"><table style="--cols:2"><colgroup><col style="width:24.009%"><col style="width:75.991%"></colgroup><thead><tr><th scope="col">模式</th><th scope="col">输出内容</th></tr></thead><tbody><tr><td><span class="mobile-key" aria-hidden="true">模式</span><span>Excel / WPS</span></td><td><span class="mobile-key" aria-hidden="true">输出内容</span><span>同时写入制表符分列的 Unicode 文本和 HTML 表格。默认带列头，可关。含制表、双引号或换行的字段用双引号包围，内部双引号写两次。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">模式</span><span>微信 / 钉钉 / 飞书</span></td><td><span class="mobile-key" aria-hidden="true">输出内容</span><span>复制纯文本卡片。按可见列顺序逐行显示字段名和值，跳过空字段，多条记录加分隔线。可附来源。只写剪贴板，由用户选择粘贴位置。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">模式</span><span>Markdown</span></td><td><span class="mobile-key" aria-hidden="true">输出内容</span><span>输出带标题及分隔行的标准表格。转义竖线，将格内换行转为 &lt;br&gt;。该模式标题必选。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">模式</span><span>自定义</span></td><td><span class="mobile-key" aria-hidden="true">输出内容</span><span>选择分隔符或模板，如 {{合同编号}} / {{客户全称}}。按列名取值，缺失字段先提示并预览，可命名保存到本库。</span></td></tr></tbody></table></div><h3>Windows 剪贴板</h3><p>一次打开剪贴板后清空一次，写 CF_UNICODETEXT 与注册的 HTML Format。按 <a href="https://learn.microsoft.com/windows/win32/dataxchg/html-clipboard-format" target="_blank" rel="noopener noreferrer">Windows HTML 格式</a>计算 UTF-8 字节偏移，转义特殊字符与格内换行。纯数字超过 10 位或多位前导零编码使用文本格式。失败每隔 20 毫秒重试，最多 10 次。部分格式失败需提示，提供另存 XLSX。</p><h3>操作习惯</h3><p>Ctrl+F 或 Ctrl+K 聚焦检索框，Ctrl+Enter 执行批量，Ctrl+C 按当前模式复制，Esc 关闭浮层或取消选区。可在详情抽屉单击复制单格。回填时选择“只复制回填列”会自动关闭表头，保留空白占位行。异构行复制默认按当前可见列名并集对齐，预览可调。大选区先提示规模并允许改用文件。</p><div class="callout">双套件验收　分别粘贴含 001234、18 位文本、中文引号与格内换行的行。另存并重开后逐位核对，记录版本及粘贴方式。纯文本接收方可能自行转换类型。</div></section><section id="ch12" class="chapter" tabindex="-1"><h2><span class="counter">12</span>按界面选区保存新表</h2><p><strong>FR-12　下载为新表格。</strong> 默认导出已勾选行或鼠标选区，始终附列头。也可选全部筛选结果、图钉、收集清单、回填主表或明细。无勾选时明确显示全量行数，未计算完先等待。空结果禁用保存并提示原因。</p><h3>导出前确认</h3><p>预览各表名称、准确行数、列头、顺序和示例数据。默认排除隐藏列，按当前排序输出。可增减来源文件、工作表、表块、原始坐标、命中词、来源状态和备注。批量默认附命中词，图钉默认附备注。附加列与原列重名时明确区分。</p><div class="grid n2" role="region" aria-label="格式、内容与边界" tabindex="0"><table style="--cols:2"><colgroup><col style="width:21.002%"><col style="width:78.998%"></colgroup><thead><tr><th scope="col">格式</th><th scope="col">内容与边界</th></tr></thead><tbody><tr><td><span class="mobile-key" aria-hidden="true">格式</span><span>XLSX 分表</span></td><td><span class="mobile-key" aria-hidden="true">内容与边界</span><span>默认每种表头一张工作表。表名替换非法字符，限 31 字符并留出防重序号。回填主表与明细分开保存。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">格式</span><span>XLSX 总表</span></td><td><span class="mobile-key" aria-hidden="true">内容与边界</span><span>按首次出现顺序取列名并集，缺失留空。用户可改用确认过的别名映射。冲突先解决再输出。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">格式</span><span>CSV</span></td><td><span class="mobile-key" aria-hidden="true">内容与边界</span><span>UTF-8 BOM，按标准引号规则转义。只提供单张合并总表或按组生成多个文件。提示长编号宜用 XLSX。</span></td></tr></tbody></table></div><h3>样式、模板与边界</h3><p>首行粗体、浅灰底 #F3F4F6、细边框、冻结并启用筛选。列宽按中英文宽度取 10 至 50，长文换行。多位前导零或 11 位以上纯数字写文本，金额与日期按类型写入，公式仅输出已存值。按 <a href="https://support.microsoft.com/en-us/excel/excel-specifications-and-limits?app=wp" target="_blank" rel="noopener noreferrer">Excel 规格</a>每张表最多 1,048,575 条数据，超出分表。超过 16,384 列或单格 32,767 字符时列明位置并阻止无提示截断。</p><p>可保存命名模板，记住列序、来源附加项、格式与合并方式。套用时提示缺列和冲突。导出先写临时文件，取消或失败清理未完成输出，禁止覆盖来源。完成显示实际行数及打开文件、所在目录按钮。</p><div class="callout">验收　按“地区、发货编号、件数”导出 FH-005 与 FH-245，关闭附加列。输出应恰为 3 列、1 行列头和 2 行数据，两行件数都是 5。</div></section><section id="ch13" class="chapter" tabindex="-1"><h2><span class="counter">13</span>Windows 与两套办公软件</h2><p><strong>FR-13　Windows 11 优先用 Excel。</strong> 已有同路径工作簿时优先复用。新开默认 Excel，可固定 WPS、跟随系统或单次指定。基础检索与标准导出可离线独立使用。</p><h3>文件处理</h3><div class="grid n2" role="region" aria-label="来源、支持方式" tabindex="0"><table style="--cols:2"><colgroup><col style="width:23.722%"><col style="width:76.278%"></colgroup><thead><tr><th scope="col">来源</th><th scope="col">支持方式</th></tr></thead><tbody><tr><td><span class="mobile-key" aria-hidden="true">来源</span><span>.xlsx、.xls</span></td><td><span class="mobile-key" aria-hidden="true">支持方式</span><span>直接只读解析，覆盖多表、日期及可读取的合并区。对来源格式无法还原的样式给出警告。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">来源</span><span>.xlsb、.ods</span></td><td><span class="mobile-key" aria-hidden="true">支持方式</span><span>直接解析数据。对合并、公式缓存或隐藏状态支持不足的文件标出具体缺项，并提供转换提示。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">来源</span><span>.csv</span></td><td><span class="mobile-key" aria-hidden="true">支持方式</span><span>按逻辑记录搜索与显示。双击用关联程序打开，提示逻辑序号和物理起始行。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">来源</span><span>.et、.xlsm</span></td><td><span class="mobile-key" aria-hidden="true">支持方式</span><span>.et 由用户确认后通过本机 WPS 转换为独立 XLSX 副本，保留原路径。含宏文件只提取可读数据，禁止执行宏。转换不可用时提示手工另存。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">来源</span><span>文件占用</span></td><td><span class="mobile-key" aria-hidden="true">支持方式</span><span>以共享模式只读，仅读取已保存内容。允许读取时可用临时副本，用后清理。独占时标明旧版时间，释放后重试。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">来源</span><span>需要打开密码</span></td><td><span class="mobile-key" aria-hidden="true">支持方式</span><span>默认跳过并提示。支持的格式可由用户授权本次只读。取消、密码错误或格式不支持时继续处理其他文件。</span></td></tr></tbody></table></div><h3>原表定位与降级</h3><p>通过 Windows COM 使用 Excel.Application 或 WPS 的 KET / ET。新开工作簿参照<a href="https://learn.microsoft.com/en-us/office/vba/api/Excel.Workbooks.Open" target="_blank" rel="noopener noreferrer">工作簿打开参数</a>禁用链接更新和宏，只读打开。核对来源与记录后定位到该表块目标行首格，上方留 3 行。同一工作表第 4 行可分别定位到 A4 和 J4。</p><p>不依赖 PowerShell。CSV 或定位失败时，在允许的情况下用默认程序打开并提示目标坐标，可复制位置或打开目录。无法确认宏安全时仅提示手动打开。离线或错位的快照不可报已定位。</p><div class="callout">验收　Windows 10、11 x64 均覆盖 Excel 单装、WPS 单装、双装和均未安装。记录版本和位数。分别验证跳转、复制、导出重开及受限环境的降级行为。</div></section><section id="ch14" class="chapter" tabindex="-1"><h2><span class="counter">14</span>加密、备份与数据恢复</h2><p><strong>FR-14　公司制度尚未明确。</strong> 新建本机库推荐加密，可明确选择普通库。引导配置只存路径与启动偏好。索引、历史、收藏、快照和模板留在本库。正式使用前核对数据存放、历史、备份和导出要求。</p><h3>源文件密码与本地库密码分开处理</h3><p>加密库采用 <a href="https://www.zetetic.net/sqlcipher/design/" target="_blank" rel="noopener noreferrer">SQLCipher</a> 兼容驱动。支持改密、解除加密与手动锁库。系统锁屏或闲置 15 分钟即锁定加密库，清除视图和解锁凭据，暂停任务。密码不写配置或日志，建库时提醒妥善保管。</p><p>需密码的源表仅在授权会话中读取，密码不保存，内容不写持久索引、历史、图钉或备份。锁库、切库或退出后清除临时数据。原有图钉保留并标为暂不能核对。</p><p>导出和剪贴板不继承库加密。XLSX 将疑似公式的文本写成字符串。CSV 和制表文本按<a href="https://community.owasp.org/attacks/CSV_Injection" target="_blank" rel="noopener noreferrer">公式注入风险</a>提示并默认保护。日志不记关键词、行值及完整路径，可清除。</p><h3>运维与失败回滚</h3><div class="grid n2" role="region" aria-label="操作、执行及失败处理" tabindex="0"><table style="--cols:2"><colgroup><col style="width:21.002%"><col style="width:78.998%"></colgroup><thead><tr><th scope="col">操作</th><th scope="col">执行及失败处理</th></tr></thead><tbody><tr><td><span class="mobile-key" aria-hidden="true">操作</span><span>自动备份</span></td><td><span class="mobile-key" aria-hidden="true">执行及失败处理</span><span>默认每日首次有变化时备份一次，滚动保留 7 份，可调整位置及周期。升级或迁移前额外备份。加密库的备份保持加密。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">操作</span><span>恢复与迁移</span></td><td><span class="mobile-key" aria-hidden="true">执行及失败处理</span><span>暂停写入及监听，检查权限、空间、同路径和目标冲突。使用<a href="https://www.sqlite.org/backup.html" target="_blank" rel="noopener noreferrer">一致性备份</a>或加密驱动等效方式，恢复至临时新库。校验后原子更新配置，旧库待用户确认后清理。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">操作</span><span>切换与压缩</span></td><td><span class="mobile-key" aria-hidden="true">执行及失败处理</span><span>检查应用标识、版本和口令。高版本拒绝降级。压缩前预估空间，完成后报告释放量。失败时继续使用原库并恢复监听。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">操作</span><span>异常退出</span></td><td><span class="mobile-key" aria-hidden="true">执行及失败处理</span><span>清除未发布索引和临时输出，保留上次成功数据。校验失败时允许重试、恢复备份或另建库，禁止覆盖损坏原件。</span></td></tr></tbody></table></div><div class="callout">验收　模拟错误口令、空间不足、迁移中断及空库误选。原库可重新打开。恢复到新路径后核对行数、图钉、收集、别名和手动表头。</div></section><section id="ch15" class="chapter" tabindex="-1"><h2><span class="counter">15</span>技术架构与数据一致性</h2><p><strong>桌面进程管理本地资源，按需返回结果页。</strong> 不开放网络服务。附件提供 schema.sql、ipc.ts 和读写约定。产品版本 3.1，空库结构版本 4。旧库升级另做迁移，禁止直接套用新建脚本。消息字段采用小驼峰命名。</p><h3>组件职责</h3><div class="grid n2" role="region" aria-label="层次、选型与约束" tabindex="0"><table style="--cols:2"><colgroup><col style="width:21.002%"><col style="width:78.998%"></colgroup><thead><tr><th scope="col">层次</th><th scope="col">选型与约束</th></tr></thead><tbody><tr><td><span class="mobile-key" aria-hidden="true">层次</span><span>桌面与界面</span></td><td><span class="mobile-key" aria-hidden="true">选型与约束</span><span>Tauri 2、Rust、React 18、TypeScript、Vite、Tailwind、Zustand、TanStack Virtual、Lucide。原生对话框授权目录和文件，禁止网页任意执行系统命令。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">层次</span><span>读取与监听</span></td><td><span class="mobile-key" aria-hidden="true">选型与约束</span><span>calamine、csv、encoding_rs、chardetng，配合 walkdir、rayon 和 notify。限制并行文件数，解析端与单写队列之间设置容量上限。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">层次</span><span>本地索引</span></td><td><span class="mobile-key" aria-hidden="true">选型与约束</span><span>rusqlite、SQLite 和普通 <a href="https://www.sqlite.org/fts5.html#contentless_tables" target="_blank" rel="noopener noreferrer">FTS5</a>。启用外键、忙等待、WAL。依据 <a href="https://www.sqlite.org/wal.html" target="_blank" rel="noopener noreferrer">WAL 限制</a>，活动库只放本地磁盘，禁止放入共享或自动同步目录。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">层次</span><span>系统集成</span></td><td><span class="mobile-key" aria-hidden="true">选型与约束</span><span>rust_xlsxwriter、clipboard-win、原生 Windows COM。加密和普通模式分别验收全文索引、备份、升级和大文件操作。</span></td></tr></tbody></table></div><h3>读写时序与正确性</h3><p>文件先进入暂存版本，每批约 5,000 行写入。触发器维护全文索引，校验成功后一次事务切换活动版本并递增修订号。解析中断或文件又被修改则丢弃暂存重试。搜索只读已发布版本，旧版按保留策略回收。</p><p>汉字生成单字和双字索引，字母数字生成整词和三字符片段。候选行按表块隔离，逐格复核所有条件。短词、符号、超长串尾部等无法完整召回时走补查路径，不能以候选数量上限替代完整搜索。</p><p>每次查询返回 queryId 和 revision。按组分页、全量筛选、选择与导出绑定同一版本。计数可后到，未完成显示“统计中”。导出先预览后执行，已失效则提示刷新重选。任务支持进度、取消与明确错误。</p><div class="callout">验收　拉取第 2 页时遇到源文件重扫，必须继续原版或提示刷新。不能混用两个版本，也不能把取消或报错当成零命中。</div></section><section id="ch16" class="chapter" tabindex="-1"><h2><span class="counter">16</span>性能目标与测量方法</h2><p><strong>先保证数据完整，再衡量等待时间。</strong> 实际库规模待测。测试基线为 Windows 11 x64、4 核 8 线程、16 GB 内存和本机 SSD。记录处理器型号、可用磁盘空间、套件版本、是否加密及软件构建号。Windows 10 复测兼容性。</p><h3>验收口径</h3><div class="grid n3" role="region" aria-label="项目、目标值、计时起止与范围" tabindex="0"><table style="--cols:3"><colgroup><col style="width:18.612%"><col style="width:21.540%"><col style="width:59.848%"></colgroup><thead><tr><th scope="col">项目</th><th scope="col">目标值</th><th scope="col">计时起止与范围</th></tr></thead><tbody><tr><td><span class="mobile-key" aria-hidden="true">项目</span><span>打开已有库</span></td><td><span class="mobile-key" aria-hidden="true">目标值</span><span>热挂载 100 ms 内</span></td><td><span class="mobile-key" aria-hidden="true">计时起止与范围</span><span>从取得解锁凭据到可发查询。另记密码解锁时间。冷启动从启动进程到可输入目标 2 秒内。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">项目</span><span>百万行常规单搜</span></td><td><span class="mobile-key" aria-hidden="true">目标值</span><span>P95 ≤ 100 ms</span></td><td><span class="mobile-key" aria-hidden="true">计时起止与范围</span><span>提交请求至首批可见行绘制完成。50 ms 为优化目标。另记输入防抖和精确计数时间。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">项目</span><span>500 词对账</span></td><td><span class="mobile-key" aria-hidden="true">目标值</span><span>P95 ≤ 3 秒</span></td><td><span class="mobile-key" aria-hidden="true">计时起止与范围</span><span>精确限定流水号，从提交到命中、未命中和主表可用。记录首次和预热后时间。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">项目</span><span>未变文件比对</span></td><td><span class="mobile-key" aria-hidden="true">目标值</span><span>目标 300 ms</span></td><td><span class="mobile-key" aria-hidden="true">计时起止与范围</span><span>本机 1,000 个未变文件，仅比对元数据，解析数必须为零。网络盘单独记录。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">项目</span><span>保存与同步</span></td><td><span class="mobile-key" aria-hidden="true">目标值</span><span>稳定后约 2 秒</span></td><td><span class="mobile-key" aria-hidden="true">计时起止与范围</span><span>防抖结束开始处理，分别记录发现、解析和发布耗时。小表以保存后 3 秒可搜为目标，大表展示进度。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">项目</span><span>万行浏览</span></td><td><span class="mobile-key" aria-hidden="true">目标值</span><span>目标 60 帧/秒</span></td><td><span class="mobile-key" aria-hidden="true">计时起止与范围</span><span>连续滚动 30 秒，记录卡顿和内存。后台重建时仍应能取消或切换查询。</span></td></tr></tbody></table></div><h3>可重复的基准测试</h3><p>使用独立百万行包，10 个 CSV 各 10 万行。完成索引后先跑一轮预热。按说明中的 6 个查询各执行 20 次，禁用结果复用，保留正常数据库页缓存。每类耗时升序取第 19 个为 P95，附原始记录。批量同样跑 20 次。</p><p>分别记录冷启动、加密、短数字、高频单字、扩展匹配和共享盘。补测 50 万行单工作表及并发索引。报告首次建库时长、库占用、内存峰值、首屏和全部完成耗时。安装包大小按实际构建记录。</p><div class="callout">百万行样本已核对数据和预期计数。以上时延是待测指标，不能从样本行数推断应用已达到目标。</div></section><section id="ch17" class="chapter" tabindex="-1"><h2><span class="counter">17</span>样表操作与验收答案</h2><p><strong>功能、同页双表与百万行样本分库测试。</strong> 将“01_索引源”复制到新的测试目录，替换样本、输入清单和输出文件留在目录外。所有业务数据均为虚构。</p><h3>用版本 A 验证查找、对账和导出</h3><div class="grid n2" role="region" aria-label="步骤、操作与预期" tabindex="0"><table style="--cols:2"><colgroup><col style="width:21.002%"><col style="width:78.998%"></colgroup><thead><tr><th scope="col">步骤</th><th scope="col">操作与预期</th></tr></thead><tbody><tr><td><span class="mobile-key" aria-hidden="true">步骤</span><span>01　建库</span></td><td><span class="mobile-key" aria-hidden="true">操作与预期</span><span>客户、合同、项目、发货、两份库存共 6 个文件。分期预算指定第 2 行为单行表头。共 269 条数据。重启后跳过 6 个未变文件。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">步骤</span><span>02　查询</span></td><td><span class="mobile-key" aria-hidden="true">操作与预期</span><span>设置第 6 章的客户别名。搜“客户:云岚”得 5 行，按原表头导出为 3 张表，分别为 1、2、2 行。搜“服务器 -停用”只得 XM-202。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">步骤</span><span>03　边界</span></td><td><span class="mobile-key" aria-hidden="true">操作与预期</span><span>搜“辰风雪凇”得 0 行，分成两个词得 1 行。搜 Z9QEND 得 1 行。搜“蓝桥仓”在两种编码的 CSV 中合计 2 行。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">步骤</span><span>04　对账</span></td><td><span class="mobile-key" aria-hidden="true">操作与预期</span><span>只复制“批量对账.xlsx”中“对账输入”的 A2 至 A6。按第 8 章执行。4 个不同词，3 个命中。仅星湾工业有限公司未命中。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">步骤</span><span>05　跨页</span></td><td><span class="mobile-key" aria-hidden="true">操作与预期</span><span>搜“批次青禾”得 245 行。筛选地区为华东，降序导出 49 条，首尾分别为 FH-245 和 FH-005。检查导出表头、列序、样式与筛选。</span></td></tr></tbody></table></div><h3>用版本 B 验证变更、移动与删除</h3><p>设置合同编号为识别字段。钉住 HT-001 和 HT-005 并加备注，重启后用 B 版替换测试副本。只更新 1 个文件。HT-001 移至第 8 行，HT-005 缺失，HT-007 新增。旧快照不变。</p><h3>两个独立测试库</h3><p>“同页双表.xlsx”中，订单区 A1:H7 与项目区 J1:P6 各用第 2、3 行作列头，共 4＋3 条。查 DD-301 得 2 条，查 000042 得 1 条。查“DD-301 唐棠”应为 0 条。</p><p>压力库只添加 10 个 CSV。查“区域:华东 状态:待核对”得 100,000 行。500 个流水号精确匹配应命中 450 个、未命中 50 个。核对全量导出及未命中清单。</p><div class="callout">在“双套件验收记录.xlsx”分开记录系统、套件版本、实际值和复现步骤。预期答案不能代替实测。</div></section><section id="ch18" class="chapter" tabindex="-1"><h2><span class="counter">18</span>开发顺序与发布条件</h2><p><strong>本版所有功能进入交付范围。</strong> 各阶段先跑编译、单元与集成测试，记录失败场景、复现样本和修复结果。高风险的双套件定位、加密与剪贴板兼容性从第一阶段开始验证。</p><h3>六个验收阶段</h3><div class="grid n2" role="region" aria-label="阶段、交付与通过条件" tabindex="0"><table style="--cols:2"><colgroup><col style="width:24.009%"><col style="width:75.991%"></colgroup><thead><tr><th scope="col">阶段</th><th scope="col">交付与通过条件</th></tr></thead><tbody><tr><td><span class="mobile-key" aria-hidden="true">阶段</span><span>M1　数据基础</span></td><td><span class="mobile-key" aria-hidden="true">交付与通过条件</span><span>建库、挂载、迁移、加密、备份和只读解析。验收单页多表、多层列头、文件锁、受保护文件、未变跳过及异常回滚。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">阶段</span><span>M2　搜索</span></td><td><span class="mobile-key" aria-hidden="true">交付与通过条件</span><span>完成增量、语法、别名、扩展匹配、批量与回填。检查表块隔离和按库记忆。用样表和百万行样本核验结果与性能。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">阶段</span><span>M3　桌面界面</span></td><td><span class="mobile-key" aria-hidden="true">交付与通过条件</span><span>接入启动向导、工作区、两种结果视图、详情、列管理、跨页选区、统计、标签、历史与收藏。全选和全量筛选通过。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">阶段</span><span>M4　对照收集</span></td><td><span class="mobile-key" aria-hidden="true">交付与通过条件</span><span>完成三种图钉布局、转置对照、差异核验、收集和重启恢复。用两版台账验证移行、删除、歧义和人工确认。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">阶段</span><span>M5　数据复用</span></td><td><span class="mobile-key" aria-hidden="true">交付与通过条件</span><span>完成批量界面、四种复制、模板、选区带列头导出、分表与合表。分别在 Excel 与 WPS 实测粘贴、重开和编号保真。</span></td></tr><tr><td><span class="mobile-key" aria-hidden="true">阶段</span><span>M6　发布</span></td><td><span class="mobile-key" aria-hidden="true">交付与通过条件</span><span>完成原表定位、实时监听、健康检查、托盘和设置。跑第 13 章矩阵，交付 x64 安装包、便携包、升级与恢复说明。</span></td></tr></tbody></table></div><h3>安装、关闭与升级</h3><p>按 <a href="https://v2.tauri.app/distribute/windows-installer/" target="_blank" rel="noopener noreferrer">Tauri 的 Windows 打包选项</a>构建，检测 WebView2，提供离线部署说明。普通用户可运行，不要求另装开发环境。默认关闭即退出，托盘常驻可选。全局 Alt+Space 默认关闭，可修改，注册冲突时不抢占系统快捷键。</p><p>升级前要验证备份可恢复。卸载默认保留用户数据。验收中发现误删、源表回写、静默漏行、错认图钉、越库显示或编号变形时暂停发布，修复后按原场景复测。</p><div class="callout">本轮偏好已确认，详见附录。实际办公软件版本、公司对数据的要求和真实性能在部署验收时记录。</div></section>
+      <footer>
+        <a href="#start"><svg aria-hidden="true" class="ic" viewBox="0 0 24 24"><path d="M12 21V4m-7 7 7-7 7 7"/></svg> 回到开头</a>
+        <button class="primary" data-go="decisions"><svg aria-hidden="true" class="ic" viewBox="0 0 24 24"><path d="m2 6 2.5 2.5L9 3m-7 13 2.5 2.5L9 13M13 6h9M13 16h9"/></svg> 查看决定</button>
+      </footer>
+    </article>
+  </div>
+  <div class="page" id="answers" hidden>
+    <aside class="rail"><nav aria-label="已确认偏好"><div class="toc-caption">已确认偏好<span>9 项</span></div><div class="toc-list"><a class="toc-link" href="#q1" data-target="q1"><span class="num">01</span><span>日常用哪些办公环境？</span><svg aria-hidden="true" class="ic" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></svg></a><a class="toc-link" href="#q2" data-target="q2"><span class="num">02</span><span>表格通常放在哪里？</span><svg aria-hidden="true" class="ic" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></svg></a><a class="toc-link" href="#q3" data-target="q3"><span class="num">03</span><span>平时最常查哪些字段？</span><svg aria-hidden="true" class="ic" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></svg></a><a class="toc-link" href="#q4" data-target="q4"><span class="num">04</span><span>同一条记录靠什么识别？</span><svg aria-hidden="true" class="ic" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></svg></a><a class="toc-link" href="#q5" data-target="q5"><span class="num">05</span><span>哪些表格情况常出现？</span><svg aria-hidden="true" class="ic" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></svg></a><a class="toc-link" href="#q6" data-target="q6"><span class="num">06</span><span>一次对账通常需要怎样的结果？</span><svg aria-hidden="true" class="ic" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></svg></a><a class="toc-link" href="#q7" data-target="q7"><span class="num">07</span><span>经常把结果用在哪里？</span><svg aria-hidden="true" class="ic" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></svg></a><a class="toc-link" href="#q8" data-target="q8"><span class="num">08</span><span>典型资料库累计有多大？</span><svg aria-hidden="true" class="ic" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></svg></a><a class="toc-link" href="#q9" data-target="q9"><span class="num">09</span><span>公司对本地数据有哪些要求？</span><svg aria-hidden="true" class="ic" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></svg></a></div></nav></aside><label class="picker"><svg aria-hidden="true" class="ic" viewBox="0 0 24 24"><path d="M7 6h15M7 12h15M7 18h15M2 6h.1M2 12h.1M2 18h.1"/></svg><span class="picker-title">已确认偏好</span><svg aria-hidden="true" class="ic" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg><select aria-label="选择已确认偏好"><option value="q1">01　日常用哪些办公环境？</option><option value="q2">02　表格通常放在哪里？</option><option value="q3">03　平时最常查哪些字段？</option><option value="q4">04　同一条记录靠什么识别？</option><option value="q5">05　哪些表格情况常出现？</option><option value="q6">06　一次对账通常需要怎样的结果？</option><option value="q7">07　经常把结果用在哪里？</option><option value="q8">08　典型资料库累计有多大？</option><option value="q9">09　公司对本地数据有哪些要求？</option></select></label>
+    <article>
+      <div id="decisions" class="intro" tabindex="-1">
+        <div class="eyebrow"><span>EXCELQUICKSEARCH</span><span>v3.1</span><span>确认稿</span></div>
+        <h1>已确认偏好</h1>
+        <p>你已确认全部 9 项。下方保留了每项原始选择，并列出对应的产品规则。</p>
+      </div>
+      <section class="decision" id="q1" tabindex="-1" aria-labelledby="qtitle1"><h2 id="qtitle1"><span class="counter">01</span>日常用哪些办公环境？</h2><dl><dt>你的选择</dt><dd><ul><li><svg aria-hidden="true" class="ic" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></svg><span>Windows 11</span></li><li><svg aria-hidden="true" class="ic" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></svg><span>主要用 Excel</span></li></ul></dd><dt>产品规则</dt><dd>优先在 Windows 11 x64 和 Excel 上验收。保留 Windows 10 兼容，WPS 单装和双套件共存均要测试。</dd></dl></section><section class="decision" id="q2" tabindex="-1" aria-labelledby="qtitle2"><h2 id="qtitle2"><span class="counter">02</span>表格通常放在哪里？</h2><dl><dt>你的选择</dt><dd><ul><li><svg aria-hidden="true" class="ic" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></svg><span>本机硬盘</span></li></ul></dd><dt>产品规则</dt><dd>首次添加本机文件夹，允许多个目录。索引和备份位置可选。重启复用上次的库，只更新发生变化的文件。</dd></dl></section><section class="decision" id="q3" tabindex="-1" aria-labelledby="qtitle3"><h2 id="qtitle3"><span class="counter">03</span>平时最常查哪些字段？</h2><dl><dt>你的选择</dt><dd><ul><li><svg aria-hidden="true" class="ic" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></svg><span>客户或公司名称</span></li><li><svg aria-hidden="true" class="ic" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></svg><span>合同号、订单号</span></li><li><svg aria-hidden="true" class="ic" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></svg><span>项目、负责人</span></li></ul></dd><dt>产品规则</dt><dd>搜索框提供客户、合同号、订单号、项目和负责人五个入口。按实际列头确认别名，结果保留原列名。</dd></dl></section><section class="decision" id="q4" tabindex="-1" aria-labelledby="qtitle4"><h2 id="qtitle4"><span class="counter">04</span>同一条记录靠什么识别？</h2><dl><dt>你的选择</dt><dd><ul><li><svg aria-hidden="true" class="ic" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></svg><span>合同或订单编号</span></li><li><svg aria-hidden="true" class="ic" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></svg><span>客户或项目编码</span></li><li><svg aria-hidden="true" class="ic" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></svg><span>不同表规则不同</span></li></ul></dd><dt>产品规则</dt><dd>每个表块独立设置识别字段。先检查空值和重复，再决定单列或组合识别。无法唯一确认时保留图钉原值。</dd></dl></section><section class="decision" id="q5" tabindex="-1" aria-labelledby="qtitle5"><h2 id="qtitle5"><span class="counter">05</span>哪些表格情况常出现？</h2><dl><dt>你的选择</dt><dd><ul><li><svg aria-hidden="true" class="ic" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></svg><span>多层列头或合并单元格</span></li><li><svg aria-hidden="true" class="ic" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></svg><span>一张工作表内有多张表</span></li><li><svg aria-hidden="true" class="ic" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></svg><span>公式、日期或补零编号</span></li><li><svg aria-hidden="true" class="ic" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></svg><span>加密或经常被占用</span></li></ul></dd><dt>产品规则</dt><dd>优先测试同页多表和多层列头。保留公式缓存、日期和补零格式。区分占用和加密，失败时显示覆盖范围。</dd></dl></section><section class="decision" id="q6" tabindex="-1" aria-labelledby="qtitle6"><h2 id="qtitle6"><span class="counter">06</span>一次对账通常需要怎样的结果？</h2><dl><dt>你的选择</dt><dd><ul><li><svg aria-hidden="true" class="ic" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></svg><span>两种都常用，记住上次选择</span></li></ul></dd><dt>产品规则</dt><dd>每个库首次进入批量功能时打开“查所有相关行”，之后记住上次选择。仅保存模式，默认不保存粘贴原文。</dd></dl></section><section class="decision" id="q7" tabindex="-1" aria-labelledby="qtitle7"><h2 id="qtitle7"><span class="counter">07</span>经常把结果用在哪里？</h2><dl><dt>你的选择</dt><dd><ul><li><svg aria-hidden="true" class="ic" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></svg><span>粘回 Excel 或 WPS</span></li><li><svg aria-hidden="true" class="ic" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></svg><span>发微信、钉钉或飞书</span></li><li><svg aria-hidden="true" class="ic" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></svg><span>生成带列头的新表</span></li></ul></dd><dt>产品规则</dt><dd>默认采用 Excel / WPS 表格复制。卡片可粘贴到微信、钉钉和飞书。保存新表时保留可见列顺序和列头。</dd></dl></section><section class="decision" id="q8" tabindex="-1" aria-labelledby="qtitle8"><h2 id="qtitle8"><span class="counter">08</span>典型资料库累计有多大？</h2><dl><dt>你的选择</dt><dd><ul><li><svg aria-hidden="true" class="ic" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></svg><span>不清楚，按百万行测试</span></li></ul></dd><dt>产品规则</dt><dd>真实规模待测。性能目标用本地百万行样本与 500 个流水号验证，分别记录首屏、总数及对账完成时间。</dd></dl></section><section class="decision" id="q9" tabindex="-1" aria-labelledby="qtitle9"><h2 id="qtitle9"><span class="counter">09</span>公司对本地数据有哪些要求？</h2><dl><dt>你的选择</dt><dd><ul><li><svg aria-hidden="true" class="ic" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></svg><span>暂不清楚</span></li></ul></dd><dt>产品规则</dt><dd>公司制度暂未确认。沿用本地处理、推荐加密、可关闭历史等设置。正式使用前按公司制度核对存储、备份与导出。</dd></dl></section>
+      <footer>
+        <a href="#decisions"><svg aria-hidden="true" class="ic" viewBox="0 0 24 24"><path d="M12 21V4m-7 7 7-7 7 7"/></svg> 回到开头</a>
+        <button class="primary" data-go="doc"><svg aria-hidden="true" class="ic" viewBox="0 0 24 24"><path d="M12 6C9 4 6 3 2 4v15c4-1 7 0 10 2 3-2 6-3 10-2V4c-4-1-7 0-10 2Zm0 0v15"/></svg> 返回正文</button>
+      </footer>
+    </article>
+  </div>
+</main>
+<noscript><style>#answers[hidden]{display:block!important} .bar-actions,footer button,.picker{display:none!important}</style></noscript>
+<script>(() => {
+  'use strict';
+  const get = id => document.getElementById(id);
+  const all = (sel,root=document) => Array.from(root.querySelectorAll(sel));
+  const doc=get('doc'), answers=get('answers');
+  get('print').addEventListener('click',()=>window.print());
+  const progress=document.querySelector('.progress'), skip=document.querySelector('.skip');
+  let activePage=null, lastActive=null, queued=false;
+  const position={doc:0,answers:0};
+  for (const page of [doc,answers]){
+    page.chapters=all('section',page);
+    page.requested=null;
+    page.links=all('.toc-link',page);
+    page.menu=page.querySelector('select');
+    page.navtitle=page.querySelector('.picker-title');
+    page.menu.addEventListener('change',()=>navigate(page.menu.value));
+  }
+  function updateScroll(){
+    queued=false;
+    const page=activePage;
+    const top=scrollY, available=document.documentElement.scrollHeight-innerHeight;
+    progress.style.transform='scaleX('+Math.min(1,Math.max(0,top/(available||1)))+')';
+    const cutoff=document.querySelector('.top').offsetHeight+page.querySelector('.picker').offsetHeight+35;
+    const sections=page.chapters;
+    let idx=0;
+    if(available>0 && top>=available-2){
+      const explicit=sections.indexOf(page.requested);
+      idx=explicit>=0 ? explicit : sections.length-1;
+    }else{
+      page.requested=null;
+      while(idx+1<sections.length && sections[idx+1].getBoundingClientRect().top<=cutoff) ++idx;
+    }
+    const nextLink=page.links[idx];
+    if(lastActive!==nextLink){
+      if(lastActive) lastActive.removeAttribute('aria-current');
+      nextLink.setAttribute('aria-current','location');
+      lastActive=nextLink;
+      const list=nextLink.parentElement, rect=list.getBoundingClientRect(), box=nextLink.getBoundingClientRect();
+      if(box.bottom>rect.bottom) list.scrollTop+=box.bottom-rect.bottom+5;
+      else if(box.top<rect.top) list.scrollTop+=box.top-rect.top-5;
+      page.menu.value=sections[idx].id;
+      page.navtitle.textContent=page.menu.selectedOptions[0].textContent;
+    }
+  }
+  function schedule(){if(!queued){queued=true;requestAnimationFrame(updateScroll)}}
+  function show(page){
+    if(page===activePage)return;
+    if(activePage)position[activePage.id]=scrollY;
+    activePage=page;
+    doc.hidden=page!==doc;
+    answers.hidden=page!==answers;
+    all('button[data-go="doc"]').forEach(b=>b.hidden=page===doc);
+    all('button[data-go="decisions"]').forEach(b=>b.hidden=page===answers);
+    skip.href=page===doc?'#start':'#decisions';
+    document.title='ExcelQuickSearch 3.1 · '+(page===doc?'Windows 版产品需求':'已确认偏好')+' · 确认稿';
+    scrollTo(0,position[page.id]);
+  }
+  function navigate(anchor,save=true,restorePosition=false){
+    let destination=get(anchor);
+    if(!destination || !destination.matches('section,.intro'))destination=get('start');
+    const page=destination.closest('.page');
+    show(page);
+    if(!restorePosition){
+      page.requested=destination;
+      if(destination.classList.contains('intro'))scrollTo(0,0);
+      else destination.scrollIntoView({block:'start'});
+    }
+    if(save && location.hash!=='#'+destination.id){
+      try{history.pushState(null,'','#'+destination.id)}
+      catch(e){location.hash=destination.id}
+    }
+    updateScroll();
+    if(save){
+      if(restorePosition && position[page.id]>0)destination=get(lastActive.dataset.target);
+      destination.focus({preventScroll:true});
+    }
+  }
+  all('a[href^="#"]').forEach(a=>a.addEventListener('click',e=>{
+    if(e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;
+    e.preventDefault();
+    navigate(a.hash.slice(1));
+  }));
+  all('button[data-go]').forEach(b=>b.addEventListener('click',()=>navigate(b.dataset.go==='doc'?'start':'decisions',true,true)));
+  window.addEventListener('scroll',schedule,{passive:true});
+  window.addEventListener('resize',schedule);
+  if('scrollRestoration' in history) history.scrollRestoration='manual';
+  window.addEventListener('popstate',()=>navigate(location.hash.slice(1),false));
+  navigate(location.hash.slice(1),false);
+})();
+</script>
+</body>
+</html>
