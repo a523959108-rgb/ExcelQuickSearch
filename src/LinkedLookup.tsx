@@ -1,12 +1,14 @@
-import {useMemo,useState,type PointerEvent} from "react"
+import {useEffect,useMemo,useState,type PointerEvent} from "react"
 import {ArrowRight,Columns3,FileSpreadsheet,GripVertical,MousePointerClick,PanelLeft,SquareSplitHorizontal,X} from "lucide-react"
 import {Modal} from "./Chrome"
 import {SheetTree} from "./SheetTree"
 import {LookupSource} from "./LookupSource"
 import {scopedCatalog} from "./PrimaryDialog"
-import {distinct,getValue,num,type Source,type View,type Query,type UI,type SheetRef,type Lookup,type BlockRef,type Patch,type Hit,type Page} from "./data"
+import {distinct,engine,getValue,num,type Source,type View,type Query,type UI,type SheetRef,type Lookup,type BlockRef,type Patch,type Hit,type Page} from "./data"
 import "./LinkedLookup.css"
 
+// Keep explicit checkboxes in sync with Rust query::fold (width and case).
+const headerKey=(s:string)=>Array.from(s.trim().replace(/　/g," ").replace(/[！-～]/g,c=>String.fromCharCode(c.charCodeAt(0)-0xfee0)),c=>c.toLowerCase()).join("")
 const sheetId=({fileId,sheet}:SheetRef)=>JSON.stringify([fileId,sheet])
 const blockId=({fileId,sheet,block}:BlockRef)=>JSON.stringify([fileId,sheet,block])
 const blockRef=({fileId,sheet,block}:BlockRef)=>({fileId,sheet,block})
@@ -56,7 +58,34 @@ export function LookupTools({lookup,query,catalog,page,change}:Props){
  const cell=query.linkedCell
  const column=cell?.column??""
  const names=useMemo(()=>distinct(targets.flatMap(s=>s.headers)),[targets])
- const restrict=filter.trim().toLowerCase()
+ const request=useMemo(()=>({column,names}),[column,names])
+ const [preview,setPreview]=useState<{request:typeof request;matched:string[];failed?:boolean}>()
+ useEffect(()=>{
+  if(!column)return
+  let live=true
+  engine<string[]>("linked_targets",request).then(matched=>{
+   if(live)setPreview({request,matched})
+  }).catch(()=>{if(live)setPreview({request,matched:[],failed:true})})
+  return ()=>{live=false}
+ },[request,column])
+ const ready=preview?.request===request
+ const auto=ready?preview.matched:[]
+ const manual=!!cell?.targets?.length
+ const grouped=useMemo(()=>{
+  const groups=new Map<string,string[]>()
+  for(const name of names){
+   const key=headerKey(name)
+   const group=groups.get(key)
+   if(group)group.push(name)
+   else groups.set(key,[name])
+  }
+  return groups
+ },[names])
+ const equivalent=(name:string)=>grouped.get(headerKey(name))??[]
+ const actual=manual?distinct(cell!.targets!.flatMap(equivalent)):auto
+ const description=!cell?"":actual.length?actual.join("、"):!manual&&!ready?"正在识别目标列…":
+  !manual&&preview?.failed?"无法预览对应列，可手动选择":"当前范围未找到对应列，请手动选择"
+ const restrict=headerKey(filter)
  const close=()=>show(undefined)
  function apply(next:Lookup,scope:SheetRef[]|undefined|null=query.sheetScope){
   const targets=Object.hasOwn(next.mappings,column)?next.mappings[column]:undefined
@@ -67,13 +96,13 @@ export function LookupTools({lookup,query,catalog,page,change}:Props){
  return <>
   <button title="选择右侧查询的工作表" className={query.sheetScope?"active":""} onClick={()=>{setDraft(query);show("targets")}}>
    <FileSpreadsheet/>目标表 · {num(n)} 张</button>
-  <button title={cell?.targets?.join("、")||"默认查同名列，点击指定其他目标列"} disabled={!cell}
-   onClick={()=>{pick(cell?.targets??[column]);search("");show("fields")}}><Columns3/>
-   <span className="clip">{cell?.targets?.length?"目标列 · "+cell.targets.join("、"):"同名列"}</span></button>
+  <button title={description||"点击左侧单元格后可指定对应的目标列"} disabled={!cell}
+   onClick={()=>{pick(actual);search("");show("fields")}}><Columns3/>
+   <span className="clip">{!actual.length?"选择目标列":(manual?"指定":"自动匹配")+" · "+actual.length+" 列"}</span></button>
   <select aria-label="联查匹配方式" value={lookup.matchMode} onChange={e=>apply({...lookup,matchMode:e.target.value as Lookup["matchMode"]})}>
    <option value="exact">整格匹配</option><option value="contains">包含匹配</option>
   </select>
-  <div className="grow"/>
+  <small className="clip grow linked-preview" title={description}>{description}</small>
   {dialog==="targets"&&<Modal title="选择联查目标表" close={close}>
    <p>已排除主表「{lookup.source.sheet}」。未勾选时查询其他全部工作表。</p>
    <div className="linked-tree"><SheetTree catalog={others} page={draft.sheetScope===query.sheetScope?page:undefined} query={draft} apply={setDraft} close={close}/></div>
@@ -82,16 +111,22 @@ export function LookupTools({lookup,query,catalog,page,change}:Props){
     <button className="primary" onClick={()=>apply(lookup,draft.sheetScope??null)}>应用范围</button></div>
   </Modal>}
   {dialog==="fields"&&<Modal title={"选择「"+column+"」对应的目标列"} close={close}>
-   <p>可选多列，任意一列匹配即显示整行。本次联查会分别记住每个主表字段的选择。</p>
+   <p>自动匹配同名列和同一对象的编码、名称对应列。手动指定后只查勾选的列，本次联查会按主表字段记住选择。</p>
+   {grouped.size!==names.length&&<p>仅大小写、全半角不同的列名会一起勾选。</p>}
    <input className="txt" autoFocus aria-label="查找目标列" placeholder="查找目标列" value={filter} onChange={e=>search(e.target.value)}/>
-   <div className="linked-fields">{distinct([column,...chosen,...names]).filter(name=>name.toLowerCase().includes(restrict)).map(name=>
-    <label key={name} title={name}><input type="checkbox" checked={chosen.includes(name)} onChange={e=>pick(e.target.checked?[...chosen,name]:chosen.filter(x=>x!==name))}/>
-     <span className="clip">{name}</span>{name===column&&<small>同名列</small>}</label>)}</div>
-   <div className="buttons"><button onClick={()=>pick([column])}>仅同名列</button><div className="grow"/><button onClick={close}>取消</button>
-    <button disabled={!chosen.length} className="primary" onClick={()=>{
-     const mappings={...lookup.mappings,[column]:chosen}
-     if(chosen.length===1&&chosen[0]===column)delete mappings[column]
+   <div className="linked-fields">{distinct([...auto,...names]).filter(name=>headerKey(name).includes(restrict)).map(name=>
+    <label key={name} title={name}><input type="checkbox" checked={chosen.includes(name)} onChange={e=>pick(e.target.checked?[...chosen,...equivalent(name)]:chosen.filter(x=>headerKey(x)!==headerKey(name)))}/>
+     <span className="clip">{name}</span>{name===column?<small>同名列</small>:auto.includes(name)&&<small>自动匹配</small>}</label>)}</div>
+   <div className="buttons"><button onClick={()=>{
+     const mappings={...lookup.mappings}
+     delete mappings[column]
      apply({...lookup,mappings})
+    }}>恢复自动</button>
+    {!!equivalent(column).length&&<button onClick={()=>pick(equivalent(column))}>仅同名列</button>}
+    <button onClick={()=>pick(names)}>全部列</button><button onClick={()=>pick([])}>清空</button>
+    <div className="grow"/><button onClick={close}>取消</button>
+    <button disabled={!chosen.length} className="primary" onClick={()=>{
+     apply({...lookup,mappings:{...lookup.mappings,[column]:chosen}})
     }}>应用 {chosen.length} 列</button></div>
   </Modal>}
  </>
@@ -143,7 +178,8 @@ export function LookupPane({lookup,query,catalog,pref,patch,revision,change}:Pro
    </div>
    {current&&revision!==undefined?<LookupSource key={selected} dbId={pref.dbId} source={current} revision={revision} selected={lookup.selected} choose={choose}
     onlineOnly={query.onlineOnly} visibleOnly={query.visibleOnly}
-    filter={lookup.filter} changeFilter={filter=>change({...query,linkedCell:undefined,filters:undefined},{...lookup,filter,selected:undefined})}
+    filter={lookup.filter} sourceFilters={lookup.sourceFilters}
+    changeFilter={(filter,sourceFilters)=>change({...query,linkedCell:undefined,filters:undefined,sort:undefined},{...lookup,filter,sourceFilters,selected:undefined})}
     preferredFields={lookup.preferredFields}/>:<div className="center"><MousePointerClick/><p>请重新选择主表</p></div>}
   </aside>
   <div role="separator" aria-orientation="vertical" aria-label="调整左右分屏" aria-valuenow={ratio} aria-valuemin={30} aria-valuemax={60}

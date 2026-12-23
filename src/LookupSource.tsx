@@ -1,6 +1,7 @@
 import {useEffect, useMemo, useState, type KeyboardEvent} from "react"
-import {ChevronLeft, ChevronRight, Search, X} from "lucide-react"
-import {distinct, engine, limit, num, type Hit, type Page, type Source} from "./data"
+import {ChevronLeft, ChevronRight, Filter, Search, X} from "lucide-react"
+import {distinct, engine, limit, num, type Hit, type Page, type SourceFilter, type Source} from "./data"
+import {SourceFilterMenu,filterLabel} from "./SourceFilterMenu"
 import "./LookupSource.css"
 
 type Props = {
@@ -12,9 +13,12 @@ type Props = {
   selected?:{id:number; column:string}
   choose:(hit:Hit,column:string)=>void
   filter:string
-  changeFilter:(s:string)=>void
+  sourceFilters?:SourceFilter[]
+  changeFilter:(s:string,filters:SourceFilter[])=>void
   preferredFields:string[]
 }
+
+const noFilters:SourceFilter[]=[]
 
 // Keep a single tab stop in the table. Arrow keys skip empty cells.
 function moveFocus(e:KeyboardEvent<HTMLTableElement>) {
@@ -44,16 +48,24 @@ function moveFocus(e:KeyboardEvent<HTMLTableElement>) {
   }
 }
 
-export function LookupSource({source,dbId,revision,onlineOnly,visibleOnly,selected,choose,filter,changeFilter,preferredFields}:Props) {
+export function LookupSource({source,dbId,revision,onlineOnly,visibleOnly,selected,choose,filter,sourceFilters=noFilters,changeFilter,preferredFields}:Props) {
   const {fileId,sheet,block,headers}=source
   const [offset,flip]=useState(0)
   const [ime,compose]=useState(false)
   const [attempt,retry]=useState(0)
-  const request=useMemo(()=>({dbId,revision,query:filter,fileId,sheet,block,onlineOnly,visibleOnly,groupBy:"sheet",limit,offset}),
-    [dbId,revision,filter,fileId,sheet,block,onlineOnly,visibleOnly,offset,attempt])
+  const [menu,openMenu]=useState<{column:string;anchor:DOMRect}>()
+  const scope=useMemo(()=>({dbId,revision,query:filter,fileId,sheet,block,onlineOnly,visibleOnly,groupBy:"sheet",
+    sourceFilters:sourceFilters.map(f=>({column:f.column,values:f.values.map(v=>v.key)}))}),
+    [dbId,revision,filter,fileId,sheet,block,onlineOnly,visibleOnly,sourceFilters])
+  const request=useMemo(()=>({...scope,limit,offset}),[scope,offset,attempt])
+  function updateFilter(rule:SourceFilter) {
+    const others=sourceFilters.filter(f=>f.column!==rule.column)
+    changeFilter(filter,rule.values.length?[...others,rule]:others)
+    openMenu(undefined)
+  }
   const [reply,setReply]=useState<{request:typeof request;page?:Page;error?:string}>()
   const {page,error}=!ime&&reply?.request===request ? reply : {}
-  useEffect(()=>flip(0),[dbId,revision,fileId,sheet,block,onlineOnly,visibleOnly,filter])
+  useEffect(()=>flip(0),[scope])
   useEffect(()=>{
     if (ime) return
     let live=true
@@ -79,10 +91,10 @@ export function LookupSource({source,dbId,revision,onlineOnly,visibleOnly,select
       <strong title={[source.path,sheet,block].join(" · ")}>主表</strong>
       <div className="line grow ls-filter">
         <Search/>
-        <input className="grow" aria-label="筛选主表" placeholder="筛选主表" value={filter}
+        <input className="grow" aria-label="筛选主表" placeholder="搜索主表" value={filter}
           onCompositionStart={()=>compose(true)} onCompositionEnd={()=>compose(false)}
-          onChange={e=>changeFilter(e.target.value)}/>
-        {filter&&<button className="icon" title="清空主表筛选" onClick={()=>changeFilter("")}><X/></button>}
+          onChange={e=>changeFilter(e.target.value,sourceFilters)}/>
+        {filter&&<button className="icon" title="清空主表搜索" onClick={()=>changeFilter("",sourceFilters)}><X/></button>}
       </div>
       <small aria-live="polite">{page&&<>
         {rows.length>0&&<>{num(offset+1)}–{num(offset+rows.length)} / </>}{page.total===null?"…":num(page.total)} 行
@@ -90,12 +102,32 @@ export function LookupSource({source,dbId,revision,onlineOnly,visibleOnly,select
       <button className="icon" title="主表上一页" disabled={busy||!offset} onClick={()=>flip(Math.max(0,offset-limit))}><ChevronLeft/></button>
       <button className="icon" title="主表下一页" disabled={!page?.hasMore} onClick={()=>flip(offset+limit)}><ChevronRight/></button>
     </div>
+    {!!sourceFilters.length&&<div className="line ls-rules">
+      <div className="line grow">{sourceFilters.map(rule=>{
+        const label=filterLabel(rule)
+        return <div key={rule.column} className="line ls-rule">
+          <button className="clip" title={label} onClick={e=>openMenu({column:rule.column,anchor:e.currentTarget.getBoundingClientRect()})}>{label}</button>
+          <button aria-label={"清除主表筛选 "+rule.column} onClick={()=>updateFilter({...rule,values:[]})}><X/></button>
+        </div>
+      })}</div>
+      <button className="bare" onClick={()=>changeFilter(filter,[])}>清空列筛选</button>
+    </div>}
+    {menu&&<SourceFilterMenu key={menu.column} {...menu} scope={scope} current={sourceFilters.find(f=>f.column===menu.column)}
+      apply={updateFilter} close={()=>openMenu(undefined)}/>}
     <div className="ls-scroll" aria-busy={busy}>
       {error?<div className="center"><p className="error">{error}</p><button onClick={()=>retry(n=>n+1)}>重试</button></div>
-      :!rows.length?<p className="center">{busy?"正在读取主表…":filter?"主表中没有匹配的行":"主表暂无数据"}</p>
-      :<table aria-label={sheet+" 主表"} onKeyDown={moveFocus}>
+      :<><table aria-label={sheet+" 主表"} onKeyDown={moveFocus}>
         <thead><tr><th scope="col">行号</th>
-          {columns.map(c=><th scope="col" key={c.name} className={c.preferred?"ls-priority":""} title={c.name}>{c.name}</th>)}
+          {columns.map(c=>{
+            const active=sourceFilters.some(f=>f.column===c.name)
+            return <th scope="col" key={c.name} className={c.preferred?"ls-priority":""}>
+              <button className={"ls-column"+(active?" filtered":"")} title={"筛选主表 · "+c.name}
+                aria-label={"筛选主表列 "+c.name} aria-haspopup="dialog" aria-expanded={menu?.column===c.name}
+                onClick={e=>openMenu({column:c.name,anchor:e.currentTarget.getBoundingClientRect()})}>
+                <span className="clip">{c.name}</span><Filter/>
+              </button>
+            </th>
+          })}
         </tr></thead>
         <tbody>{rows.map(hit=><tr key={hit.id}>
           <th scope="row">{hit.row}</th>
@@ -109,7 +141,8 @@ export function LookupSource({source,dbId,revision,onlineOnly,visibleOnly,select
             </td>
           })}
         </tr>)}</tbody>
-      </table>}
+      </table>
+      {!rows.length&&<p className="center">{busy?"正在读取主表…":filter||sourceFilters.length?"主表中没有匹配的行":"主表暂无数据"}</p>}</>}
     </div>
   </section>
 }

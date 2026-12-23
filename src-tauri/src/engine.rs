@@ -682,6 +682,12 @@ fn exec(db: &Path, op: &str, args: &Value) -> Fallible<Value> {
         cancel_all();
         return Ok(Value::Null);
     }
+    if op == "linked_targets" {
+        return Ok(json!(result::linked_targets(
+            text(&args["column"]),
+            &strings(&args["names"])
+        )));
+    }
     if op == "rebuild" {
         return Ok(json!(scan(db, None, true, &[], |_, _, _| {})?));
     }
@@ -699,7 +705,7 @@ fn exec(db: &Path, op: &str, args: &Value) -> Fallible<Value> {
         }
         "get" | "set" | "workspaces" | "catalog" | "retry" | "toggle" | "rules" | "keys"
         | "preview" | "review" => manage::dispatch(&mut c, op, args),
-        "search" | "batch" | "ids" | "select" | "summarize" => {
+        "search" | "lookup_values" | "batch" | "ids" | "select" | "summarize" => {
             let tx = c.transaction()?;
             let (reply, hits) = result::run(&tx, args, op)?;
             if op == "select" {

@@ -77,7 +77,7 @@ jobs:
           $exe = Resolve-Path 'src-tauri/target/release/ExcelQuickSearch.exe'
           $run = Start-Process -FilePath $exe.Path -ArgumentList '--self-test' -Wait -PassThru
           if ($run.ExitCode -ne 0) { throw 'Executable self-test failed' }
-      - name: Verify one-click upgrade from 0.2.0 and block downgrades
+      - name: Verify one-click upgrade from 0.3.0 and block downgrades
         timeout-minutes: 5
         run: python src-tauri/windows/verify-update.py
       - name: Prepare downloads

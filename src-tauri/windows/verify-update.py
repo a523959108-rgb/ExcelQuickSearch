@@ -14,8 +14,9 @@ import winreg
 
 ROOT = Path(__file__).resolve().parents[1]
 KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\ExcelQuickSearch"
-BASE_URL = "https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.2.0"
-PREVIOUS_SHA = "9f56530062262a8b31447f3f4885bdbeaf6c4758e53f0e816fae7da849778155"
+PREVIOUS_VERSION = "0.3.0"
+BASE_URL = f"https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v{PREVIOUS_VERSION}"
+PREVIOUS_SHA = "dfb4e9c7c8f34e1e7f665bc31787ecbe71e751052d11d7df1d82eaea3225b98f"
 
 
 def registered(name):
@@ -30,21 +31,21 @@ def simulate_version(version):
 
 def install_previous(setup, folder):
     # /D must be unquoted and last, even with spaces in the destination.
-    old = folder.parent / "v0.2.0-setup.exe"
+    old = folder.parent / f"v{PREVIOUS_VERSION}-setup.exe"
     try:
-        with urllib.request.urlopen(f"{BASE_URL}/ExcelQuickSearch-0.2.0-x64-setup.exe", timeout=20) as response:
+        with urllib.request.urlopen(f"{BASE_URL}/ExcelQuickSearch-{PREVIOUS_VERSION}-x64-setup.exe", timeout=20) as response:
             old.write_bytes(response.read())
     except OSError as error:
         print(f"::warning::Cannot fetch the previous release ({error}). Simulating the old installation.")
         subprocess.run(f'"{setup}" /S /D={folder}', timeout=90, check=True)
-        simulate_version("0.2.0")
+        simulate_version(PREVIOUS_VERSION)
         (folder / "ExcelQuickSearch.exe").write_bytes(b"simulated previous binary")
     else:
         if sha256(old.read_bytes()).hexdigest() != PREVIOUS_SHA:
             raise RuntimeError("Old installer hash mismatch")
         subprocess.run(f'"{old}" /S /D={folder}', timeout=90, check=True)
-        print("Installed the verified public release v0.2.0")
-    assert registered("DisplayVersion") == "0.2.0"
+        print(f"Installed the verified public release v{PREVIOUS_VERSION}")
+    assert registered("DisplayVersion") == PREVIOUS_VERSION
     assert Path(registered("InstallLocation")) == folder
 
 

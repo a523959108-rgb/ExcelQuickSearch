@@ -16,3 +16,4 @@
 .linked-fields label:hover{background:var(--wash)}
 .linked-fields label:has(:checked){background:var(--soft);color:var(--green)}
 @media(max-width:1150px){.global:has(.brand){gap:6px}.global button:not(.icon){padding-inline:8px;gap:4px}}
+.linked-preview{padding-inline:6px;color:var(--muted)}

@@ -2,9 +2,9 @@
 
 Windows 本地表格检索、批量对账、图钉对照和带列头导出。数据保存在本机，日常搜索和导出无需安装办公软件。以 Windows 11 x64 为主，支持调用 Excel 和 WPS 表格。
 
-## 试用 0.3.0
+## 试用 0.3.1
 
-- [便携包（含模拟样表）](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.3.0/ExcelQuickSearch-0.3.0-x64-portable.zip) · [安装包](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.3.0/ExcelQuickSearch-0.3.0-x64-setup.exe) · [发布记录和校验值](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.3.0)
+- [便携包（含模拟样表）](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.3.1/ExcelQuickSearch-0.3.1-x64-portable.zip) · [安装包](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.3.1/ExcelQuickSearch-0.3.1-x64-setup.exe) · [发布记录和校验值](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.3.1)
 - 解压到本机可写目录，运行 `ExcelQuickSearch.exe`，新建索引库，添加 `samples/01_索引源`。搜索「云岚」应有 5 行。试着钉住合同 HT-001，然后换词查询。
 - 当前程序未签名。便携版需 WebView2，安装版可在线补装。升级前备份旧库。请先用合成样本验证本机 Excel、WPS 的复制、跳转与文件重开。详见 [Windows 使用说明](docs/Windows-guide.txt)。
 
@@ -18,7 +18,13 @@ Windows 本地表格检索、批量对账、图钉对照和带列头导出。数
 
 ### 从一格查到其他表
 
-同样勾选「客户名录」「合同明细」，点「左右联查」。左侧主表选「客户名录」。点客户编码 `C001`，右侧有 3 份合同。点同一行的客户名称「示例青禾科技」，右侧有 2 份合同，第三份的名称不同。默认只在其他工作表的同名列内整格匹配。可改为包含匹配，或手动指定目标工作表和一列或多列，例如将「客户编码」对应到「客户 ID」。右侧可继续筛选、复制和导出。
+同样勾选「客户名录」「合同明细」，点「左右联查」。左侧主表选「客户名录」。点客户编码 `C001`，右侧有 3 份合同。点同一行的客户名称「示例青禾科技」，右侧有 2 份合同，第三份的名称不同。右侧可继续筛选、复制和导出。
+
+用 [机会点练习表](samples/07_主表筛选与机会点联查) 试试不同表头。选择 A 主表，目标只选 B 明细和 C 跟进。
+
+1. 点击左侧「分区」列头，勾选「北区」并应用，5 行中只显示 3 行。再筛选「负责人」为「林夏」，剩 2 行。点条件旁的 × 可逐个移除。
+2. 点「机会点编码」下的 `OP-001`。顶部列出自动匹配的「机会点编/名称」「机会点编码/名称」。整格匹配能查到编码单独填写和 `OP-001 / 北区项目` 这两种写法，共 3 行。包含匹配也会查到 `OP-0012`，共 5 行。
+3. 自动匹配按同名列以及同一对象的编码、编号、ID 和名称对应关系查找。若两张表命名完全不同，点「自动匹配」或「选择目标列」，勾选所需的一列或多列，点「应用」。本次联查会按源字段记住手动选择，点「恢复自动」可撤销。
 
 ### 查找多次下载的工作簿改了哪些地方
 

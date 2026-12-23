@@ -91,7 +91,9 @@ export type VersionPage = {
   rows: {key: string, status: 'same'|'changed'|'added'|'removed'|'ambiguous',
     rowNumbers: (number|null)[], cells: {count: number, values: (string|null)[]}[]}[]
 }
+export type SourceFilter = {column: string, values: string[]}
 export type SearchReq = Scope & {
+  sourceFilters?: SourceFilter[],
   linkedCell?: {source: SheetRef, column: string, value: string, matchMode: MatchMode, targets?: string[]},
   query: string, groupBy: GroupBy, matchMode?: MatchMode, aliasSet?: string,
   enhancements?: Enhancement[],
@@ -212,6 +214,10 @@ export interface Commands {
   revoke_protected_source: Cmd<{sessionId: Id}, void>
 
   search_rows: Cmd<SearchReq, Result>
+  linked_targets: Cmd<{column: string, names: string[]}, string[]>
+  lookup_values: Cmd<VersionBlock & {column: string, query: string, searchValue: string,
+    sourceFilters?: SourceFilter[], revision?: number, onlineOnly?: boolean, visibleOnly?: boolean},
+    {items: {key: string, label: string, count: number}[], hasMore: boolean}>
   version_catalog: Cmd<{revision?: number}, VersionSource[]>
   versions: Cmd<{revision?: number, sources: VersionBlock[], keys: string[], offset: number,
     limit: number, filter?: string, changesOnly?: boolean}, VersionPage>

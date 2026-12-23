@@ -407,7 +407,7 @@ function Workbench({library,manage,reload}:{library:string;manage:()=>void;reloa
       compact={view.compact} hideSource={current.hideSource} change={q=>apply(q)} allIds={group=>engine<number[]>("ids",{...args,group})}/>:
      lookup?<div className="center">
       <MousePointerClick/><h2>{!query.linkedCell?"点击左侧单元格开始联查":running?"正在联查…":"未找到相应记录"}</h2>
-      <p>{!query.linkedCell?"默认查询其他工作表的同名列，保留每一条明细。":"可调整目标表、选择其他目标列，或切换为包含匹配。"}</p>
+      <p>{!query.linkedCell?"点击主表列头筛选行，点击单元格自动查找其他表中的对应列。":"列名不一致时，可点上方目标列按钮手动指定一列或多列。也可以切换为包含匹配。"}</p>
      </div>:
      !stats.roots.length&&!running&&!d.progress?<div className="center">
       <FolderPlus/><h2>添加表格文件夹</h2>

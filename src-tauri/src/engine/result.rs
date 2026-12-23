@@ -1,7 +1,10 @@
 //! Version-bound results. Indexes select candidate rows. Cell-level checks precede pagination.
 mod layout;
 mod linked;
+mod source_filter;
 use super::*;
+pub(super) use linked::linked_targets;
+use source_filter::{Choices, SourceFilter};
 use std::cmp::Ordering as Cmp;
 use std::rc::Rc;
 use std::time::Instant;
@@ -479,6 +482,10 @@ pub(super) fn run_with(
     let task = ticket();
     let (db, rev) = revision(c, a)?;
     let pref = manage::prefs(c)?;
+    let mut choices = (op == "lookup_values")
+        .then(|| Choices::new(a))
+        .transpose()?;
+    let filters = SourceFilter::parse(a, choices.as_ref().map(|v| v.column))?;
     let linked = linked::LinkedCell::parse(a)?;
     let mut batch = if a["entries"].is_array() {
         Some(batch::Batch::new(a)?)
@@ -521,7 +528,7 @@ pub(super) fn run_with(
     let offset = a["offset"].as_u64().unwrap_or_default() as usize;
     let limit = a["limit"].as_u64().unwrap_or(200).clamp(1, 1000) as usize;
     let mut grams = if let Some(cell) = &linked {
-        cell.fts()
+        cell.fts(c, &a["sheetScope"])?
     } else if extended || yes(&a["searchFormulas"]) {
         None
     } else if let Some(b) = &batch {
@@ -560,6 +567,17 @@ pub(super) fn run_with(
     }
     if !a["workspaceId"].is_null() && number(&a["workspaceId"])? != 0 {
         restrictions.push(format!("a.workspace_id={}", number(&a["workspaceId"])?))
+    }
+    if !text(&a["sheet"]).is_empty()
+        && !text(&a["block"]).is_empty()
+        && a["fileId"].as_i64().is_some_and(|n| n > 0)
+    {
+        restrictions.push("a.sheet_id IN (SELECT s.id FROM files f JOIN sheets s ON s.version_id=f.active_version_id WHERE f.id=? AND s.sheet_name=? AND s.block_key=?)".into());
+        params.extend([
+            number(&a["fileId"])?.to_string(),
+            text(&a["sheet"]).to_owned(),
+            text(&a["block"]).to_owned(),
+        ]);
     }
     if let Some(cell) = &linked {
         cell.restrict(c, &a["sheetScope"], &mut restrictions, &mut params)?;
@@ -661,6 +679,9 @@ pub(super) fn run_with(
             {
                 continue;
             }
+            if !filters.iter().all(|filter| filter.accepts(&h, &pref, a)) {
+                continue;
+            }
             if !list(&a["filters"]).iter().all(|r| {
                 if !text(&r["group"]).is_empty() && text(&r["group"]) != h.group {
                     return true;
@@ -701,6 +722,10 @@ pub(super) fn run_with(
                 n_suggest += 1;
                 continue;
             }
+        }
+        if let Some(options) = &mut choices {
+            options.add(&h, &pref, a);
+            continue;
         }
         if gathering {
             layout.collect(&h, sheet_id, &a["sort"]);
@@ -769,6 +794,10 @@ pub(super) fn run_with(
             hits.push(h);
         }
         count += 1;
+    }
+    if let Some(options) = choices {
+        check(task)?;
+        return Ok((options.finish(), vec![]));
     }
     if stream {
         check(task)?;

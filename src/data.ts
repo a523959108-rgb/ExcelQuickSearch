@@ -8,8 +8,9 @@ export type Area=Kind|"result"
 export type SheetRef={fileId:number;sheet:string}
 export type BlockRef=SheetRef & {block:string}
 export type LinkedCell={source:SheetRef;column:string;value:string;matchMode:"exact"|"contains";targets?:string[]}
+export type SourceFilter={column:string;values:{key:string;label:string}[]}
 export type Lookup={
- source:BlockRef;filter:string;preferredFields:string[];matchMode:LinkedCell["matchMode"]
+ source:BlockRef;filter:string;sourceFilters?:SourceFilter[];preferredFields:string[];matchMode:LinkedCell["matchMode"]
  mappings:Record<string,string[]>;selected?:{id:number;row:number;column:string;revision:number}
 }
 export interface Source extends SheetRef {workspaceId:number;file:string;block:string;headers:string[];path:string;keyColumns:string[];rows?:number}

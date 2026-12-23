@@ -1,17 +1,165 @@
 //! A linked search takes a literal cell value. Neither column names nor values
-//! enter the query language, alias expansion, or formula search.
+//! enter the query language, free-form alias expansion, or formula search.
 use super::*;
 
 pub(super) struct LinkedCell {
     file_id: i64,
     sheet: String,
-    fields: HashSet<String>,
+    columns: Columns,
     value: String,
     exact: bool,
 }
 
 fn normalized(s: &str) -> String {
     query::fold(s.trim())
+}
+
+#[derive(Copy, Clone, PartialEq)]
+enum Role {
+    Code,
+    Name,
+}
+
+fn role(label: &str) -> Option<(&str, Role)> {
+    if let Some(subject) = label.strip_suffix("名称") {
+        return Some((subject, Role::Name));
+    }
+    ["编码", "编号", "id", "编"]
+        .iter()
+        .find_map(|ending| label.strip_suffix(ending).map(|s| (s, Role::Code)))
+}
+
+// Only the suffixes define an alias. An unrelated prefix such as 旧机会点,
+// 关联机会点 or a blank subject must not expand a lookup for 机会点编码.
+struct Field {
+    subject: String,
+    first: Role,
+    paired: bool,
+}
+
+impl Field {
+    fn parse(normalized: &str) -> Option<Self> {
+        let mut label = normalized.to_owned();
+        label.retain(|c| !c.is_whitespace());
+        let (stem, last) = role(&label)?;
+        let mut subject = stem.trim_end_matches('/');
+        let mut first = last;
+        if let Some((left, right)) = stem.rsplit_once(['/', '|', '、', '&', '\\']) {
+            if let Some((prefix, part)) = role(left) {
+                let prefix = prefix.trim_end_matches('/');
+                if part != last && (right.is_empty() || prefix == right) {
+                    subject = prefix;
+                    first = part;
+                }
+            }
+        }
+        (!subject.is_empty()).then(|| Self {
+            subject: subject.to_owned(),
+            first,
+            paired: first != last,
+        })
+    }
+}
+
+enum Part {
+    Whole,
+    Pair { code_first: bool, requested: Role },
+}
+
+struct Columns {
+    source: String,
+    field: Option<Field>,
+    explicit: HashSet<String>,
+}
+
+impl Columns {
+    fn new(source: String, explicit: HashSet<String>) -> Self {
+        let field = Field::parse(&source).filter(|f| !f.paired);
+        Self {
+            source,
+            field,
+            explicit,
+        }
+    }
+
+    fn target(&self, header: &str) -> Option<Part> {
+        let name = normalized(header);
+        let manual = !self.explicit.is_empty();
+        if manual && !self.explicit.contains(&name) {
+            return None;
+        }
+        if name == self.source {
+            return Some(Part::Whole);
+        }
+        let fallback = manual.then_some(Part::Whole);
+        let Some(source) = &self.field else {
+            return fallback;
+        };
+        let Some(dest) = Field::parse(&name) else {
+            return fallback;
+        };
+        if !manual && dest.subject != source.subject {
+            return None;
+        }
+        if dest.paired {
+            Some(Part::Pair {
+                code_first: dest.first == Role::Code,
+                requested: source.first,
+            })
+        } else {
+            (manual || source.first == dest.first).then_some(Part::Whole)
+        }
+    }
+}
+
+pub(crate) fn linked_targets(column: &str, names: &[String]) -> Vec<String> {
+    if column.trim().is_empty() {
+        return Vec::new();
+    }
+    let columns = Columns::new(normalized(column), HashSet::new());
+    names
+        .iter()
+        .filter(|name| columns.target(name).is_some())
+        .cloned()
+        .collect()
+}
+
+// Split only designated compound fields. Preserve hyphens embedded in codes,
+// spaces in names, and unaltered values when showing or exporting the row.
+fn paired_part(value: &str, code_first: bool, requested: Role) -> Option<&str> {
+    let split = |delim: fn(char) -> bool| {
+        if code_first {
+            value.split_once(delim)
+        } else {
+            value.rsplit_once(delim)
+        }
+    };
+    let (left, right) = split(|c| {
+        matches!(
+            c,
+            '/' | '|' | '\\' | '\t' | '\r' | '\n' | ';' | ',' | '、' | '—'
+        )
+    })
+    .or_else(|| {
+        [('(', ')'), ('[', ']'), ('【', '】')]
+            .into_iter()
+            .find_map(|(open, close)| {
+                value
+                    .strip_suffix(close)
+                    .and_then(|v| v.rsplit_once(open))
+                    .or_else(|| value.strip_prefix(open).and_then(|v| v.split_once(close)))
+            })
+    })
+    .or_else(|| value.split_once(" - "))
+    .or_else(|| split(char::is_whitespace))?;
+    Some(
+        if code_first == (requested == Role::Code) {
+            left
+        } else {
+            right
+        }
+        .trim(),
+    )
 }
 
 impl LinkedCell {
@@ -43,17 +191,14 @@ impl LinkedCell {
         if !targets.is_null() && !targets.is_array() {
             return Err("联查目标列无效".into());
         }
-        let mut fields: HashSet<_> = list(targets).iter().map(|v| normalized(text(v))).collect();
+        let fields: HashSet<_> = list(targets).iter().map(|v| normalized(text(v))).collect();
         if fields.contains("") {
             return Err("联查目标列名不能为空".into());
-        }
-        if fields.is_empty() {
-            fields.insert(column);
         }
         Ok(Some(Self {
             file_id,
             sheet: sheet.to_owned(),
-            fields,
+            columns: Columns::new(column, fields),
             value,
             exact,
         }))
@@ -83,27 +228,72 @@ impl LinkedCell {
         Ok(())
     }
 
-    pub fn fts(&self) -> Option<String> {
-        // Reuse the token generator only. Short punctuation-only substrings
-        // deliberately fall back to scanning the restricted source set.
-        Query::Term {
+    fn may_split(&self, c: &Connection, scope: &Value) -> Fallible<bool> {
+        if self.columns.field.is_none() {
+            return Ok(false);
+        }
+        if !self.columns.explicit.is_empty() {
+            return Ok(self
+                .columns
+                .explicit
+                .iter()
+                .any(|name| matches!(self.columns.target(name), Some(Part::Pair { .. }))));
+        }
+        // Only inspect current target schemas. An unrelated workbook or a
+        // staged version with a compound header must not disable exact FTS.
+        let mut stmt = c.prepare(
+            "SELECT s.headers_json FROM files f JOIN sheets s ON s.version_id=f.active_version_id
+             WHERE NOT (f.id=?1 AND s.sheet_name=?2)
+               AND (?3 IS NULL OR (f.id,s.sheet_name) IN (
+                 SELECT json_extract(value,'$.fileId'),json_extract(value,'$.sheet') FROM json_each(?3)
+               ))
+             GROUP BY s.schema_hash",
+        )?;
+        let selected = (!scope.is_null()).then(|| scope.to_string());
+        let mut rows = stmt.query(params![self.file_id, self.sheet, selected])?;
+        while let Some(row) = rows.next()? {
+            let headers: Vec<String> = serde_json::from_str(&row.get::<_, String>(0)?)?;
+            if headers
+                .iter()
+                .any(|name| matches!(self.columns.target(name), Some(Part::Pair { .. })))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub fn fts(&self, c: &Connection, scope: &Value) -> Fallible<Option<String>> {
+        // A whole-cell hash cannot find OP-001 inside "OP-001 / 北区项目".
+        // Keep that fast path whenever no matching paired column exists.
+        Ok(Query::Term {
             field: String::new(),
             value: self.value.clone(),
-            exact: self.exact,
+            exact: self.exact && !self.may_split(c, scope)?,
         }
-        .fts()
+        .fts())
     }
 
     pub fn accepts(&self, h: &mut Hit, pref: &Value, scope: &Value) -> bool {
         for (i, (name, value)) in h.headers.iter().zip(&h.values).enumerate() {
-            if !self.fields.contains(&normalized(name)) || !query::allows(h, pref, scope, "", i) {
+            let Some(part) = self.columns.target(name) else {
+                continue;
+            };
+            if !query::allows(h, pref, scope, "", i) {
                 continue;
             }
             let actual = normalized(value);
-            let matched = if self.exact {
-                actual == self.value
-            } else {
+            let matched = if !self.exact {
                 actual.contains(&self.value)
+            } else if let Part::Pair {
+                code_first,
+                requested,
+            } = part
+            {
+                actual == self.value
+                    || paired_part(&actual, code_first, requested) == Some(self.value.as_str())
+            } else {
+                actual == self.value
             };
             if matched {
                 h.matched_columns.push(name.clone());
@@ -241,5 +431,141 @@ mod tests {
         assert!(!link.accepts(&mut h, &Value::Null, &json!({"visibleOnly":true})));
         assert!(link.accepts(&mut h, &Value::Null, &Value::Null));
         assert_eq!(h.matched_columns, ["File"]);
+    }
+
+    #[test]
+    fn automatic_targets_require_the_same_subject_and_role() {
+        let names = [
+            "机会点编码",
+            "机会点编号",
+            "机会点 ＩＤ",
+            "机会点名称",
+            "机会点编/名称",
+            "机会点编号／名称",
+            "机会点 名称 / 编码",
+            "机会点编码\n/机会点名称",
+            "机会点 / 编码",
+            "旧机会点编码",
+            "机会点名称/项目编码",
+            "合同编码/名称",
+            "编码",
+            "编号",
+            "备注",
+        ]
+        .map(String::from);
+        let expected = |indexes: &[usize]| {
+            indexes
+                .iter()
+                .map(|&i| names[i].clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            linked_targets(" 机会点编码 ", &names),
+            expected(&[0, 1, 2, 4, 5, 6, 7, 8])
+        );
+        assert_eq!(
+            linked_targets("机会点名称", &names),
+            expected(&[3, 4, 5, 6, 7])
+        );
+        assert_eq!(linked_targets("编码", &names), expected(&[12]));
+        assert!(linked_targets("  ", &names).is_empty());
+        assert!(linked_targets("未知", &names).is_empty());
+    }
+
+    #[test]
+    fn compound_values_keep_codes_and_names_separate() {
+        let matches = |column: &str, value: &str, header: &str, actual: &str, visible: bool| {
+            let request = json!({"linkedCell":{"source":{"fileId":1,"sheet":"A"},
+              "column":column,"value":value,"matchMode":"exact"}});
+            let link = LinkedCell::parse(&request).unwrap().unwrap();
+            let mut hit = Hit {
+                headers: vec![header.into()],
+                values: vec![actual.into()],
+                meta: json!({"hiddenCols":[0]}),
+                ..Hit::default()
+            };
+            link.accepts(&mut hit, &Value::Null, &json!({"visibleOnly":visible}))
+        };
+        for (header, actual) in [
+            ("机会点编号／名称", " ＯＰ－００１ ／ 北区 项目 "),
+            ("机会点名称/编码", "北区 项目（OP-001）"),
+            ("机会点名称/机会点编码", "北区 项目 / OP-001"),
+            ("机会点编/名称", "OP-001\r\n北区 项目"),
+            ("机会点编号/名称", "【OP-001】北区 项目"),
+            ("机会点编码/名称", "OP-001 北区 项目"),
+        ] {
+            assert!(matches("机会点编码", "op-001", header, actual, false));
+            assert!(matches("机会点名称", "北区 项目", header, actual, false));
+            assert!(!matches("机会点编码", "北区 项目", header, actual, false));
+            assert!(!matches("机会点名称", "op-001", header, actual, false));
+            assert!(!matches("机会点编码", "op-001", header, actual, true));
+        }
+        for actual in [
+            "OP-0012 / 北区",
+            "OP-001-2 / 北区",
+            "OP-009 / OP-001",
+            "旧 OP-001",
+        ] {
+            assert!(!matches(
+                "机会点编码",
+                "OP-001",
+                "机会点编/名称",
+                actual,
+                false
+            ));
+        }
+    }
+
+    #[test]
+    fn opportunity_lookup_matches_combined_values_across_indexed_sheets() -> Res<()> {
+        let dir = tempfile::tempdir().map_err(err)?;
+        let db = dir.path().join("test.db");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../samples/07_主表筛选与机会点联查");
+        init(&db)?;
+        sync(&db, Some(&root), |_, _, _| {})?;
+        let catalog = command(&db, "catalog", json!({}))?;
+        let file = &catalog[0]["fileId"];
+        let targets = command(
+            &db,
+            "linked_targets",
+            json!({
+                "column":"机会点编码","names":["机会点编/名称","备注","机会点编码/名称"]
+            }),
+        )?;
+        assert_eq!(targets, json!(["机会点编/名称", "机会点编码/名称"]));
+        let mut args = json!({"linkedCell":{"source":{"fileId":file,"sheet":"A主表"},
+            "column":"机会点编码","value":"OP-001","matchMode":"exact"}});
+        let link = LinkedCell::parse(&args).map_err(err)?.unwrap();
+        let connection = open(&db).map_err(err)?;
+        assert!(link.may_split(&connection, &Value::Null).map_err(err)?);
+        let scope = json!([{"fileId":file,"sheet":"A主表"}]);
+        assert!(!link.may_split(&connection, &scope).map_err(err)?);
+        drop(connection);
+        let ids = |args: &Value| -> Res<Vec<String>> {
+            let mut ids = selected(&db, args.clone())?
+                .iter()
+                .map(|h| h.values[1].clone())
+                .collect::<Vec<_>>();
+            ids.sort();
+            Ok(ids)
+        };
+        assert_eq!(ids(&args)?, ["GJ-01", "MX-01", "MX-02"]);
+        args["linkedCell"]["matchMode"] = "contains".into();
+        assert_eq!(ids(&args)?, ["GJ-01", "GJ-02", "MX-01", "MX-02", "MX-03"]);
+        args["linkedCell"]["matchMode"] = "exact".into();
+        args["sheetScope"] = json!([{"fileId":file,"sheet":"B明细"}]);
+        let page = command(&db, "search", args.clone())?;
+        assert_eq!(page["total"], 2);
+        assert_eq!(page["items"][0]["matchedColumns"], json!(["机会点编/名称"]));
+        assert_eq!(page["items"][0]["values"][0], "OP-001 / 北区项目");
+        args["linkedCell"]["targets"] = json!(["机会点编码"]);
+        assert!(ids(&args)?.is_empty());
+        args["linkedCell"]["targets"] = json!(["机会点编/名称"]);
+        assert_eq!(ids(&args)?, ["MX-01", "MX-02"]);
+        args["linkedCell"]["targets"] = json!([]);
+        args["linkedCell"]["column"] = "机会点名称".into();
+        args["linkedCell"]["value"] = "北区项目".into();
+        assert_eq!(ids(&args)?, ["MX-01"]);
+        Ok(())
     }
 }
