@@ -178,7 +178,7 @@ export type JumpTarget = {ref: QueryRef, rowId: Id} | {snapshotId: Id, dbId: Id}
 // 设置、建库和本地维护。secretRef 在受控解锁流程获取，不记录口令。
 export type QuickCondition = {name:string, query:string}
 export type DeskPreferences = {
-  quickConditions?:QuickCondition[] | null, lookupHideEmpty?:boolean,
+  alignmentMode?:"plain"|"cpu"|"gpu", quickConditions?:QuickCondition[] | null, lookupHideEmpty?:boolean,
   masterColumns?:Record<string,{hidden:string[], frozen:string[]}>,
   columns?:Record<string,{order?:string[], width?:Record<string,number>}>
 }
@@ -201,9 +201,26 @@ export type StorageInfo = {
 // 桌面端 invoke("engine_cmd" | "admin", {op, args}) 中 args 对应下列 req。
 export interface DesktopEngineCommands {
   align: Cmd<AlignmentReq, AlignmentPage>
+  // 整数键和匹配区间均为 little-endian u32，Base64 传输。
+  align_prepare: Cmd<AlignmentReq & {gpu:boolean}, {
+    planId:string, revision:number, sourceCount:number, targetCount:number, threads:number,
+    sourceKeys?:string, targetKeys?:string, reason?:string
+  }>
+  align_page: Cmd<AlignmentReq & {planId:string, ranges?:string}, AlignmentPage & {
+    backend:'cpu'|'gpu', threads:number, reason?:string
+  }>
+  align_drop: Cmd<{planId:string}, null>
+  redis: Cmd<{action:'status'|'enable'|'disable'|'probe'|'clear'}, {
+    enabled:boolean, message:string, entries:number, hits:number, writes:number, skipped:number
+  }>
   cancel_screen: Cmd<{screenId:number}, null>
   set: Cmd<{dbId:string} & DeskPreferences, DeskPreferences & {dbId:string,revision:number}>
 }
+// 直接 invoke('field_advice', req)
+export type FieldAdvice = Cmd<{column:string, names:string[], npu:boolean}, {
+  device:'CPU'|'NPU', reason:string, elapsedMs:number, maxError:number|null,
+  items:{name:string,score:number,why:string}[]
+}>
 export interface DesktopAdminCommands {
   version_unlock: Cmd<{dbId:string, revision:number, session:string, id:number}, VersionSource[]>
   version_clear: Cmd<{session:string}, null>

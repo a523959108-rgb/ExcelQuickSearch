@@ -1,10 +1,11 @@
 import {useEffect,useState,useRef,type ReactNode} from 'react'
-import {ScrollText,Database,FolderOpen,FolderPlus,HardDriveDownload,LockKeyhole,ShieldCheck,Settings2,RefreshCw,CheckCircle2,RotateCw,TriangleAlert,FileSpreadsheet,Search,ArrowRight,ShieldOff,KeyRound,Trash2} from 'lucide-react'
+import {Cpu,ScrollText,Database,FolderOpen,FolderPlus,HardDriveDownload,LockKeyhole,ShieldCheck,Settings2,RefreshCw,CheckCircle2,RotateCw,TriangleAlert,FileSpreadsheet,Search,ArrowRight,ShieldOff,KeyRound,Trash2} from 'lucide-react'
 import {invoke} from '@tauri-apps/api/core'
 import {listen} from '@tauri-apps/api/event'
 import {Welcome,Modal} from './Chrome'
 import {SheetEditor} from './SheetEditor'
 import {engine,num,basename} from './data'
+import {Acceleration} from './Acceleration'
 import {Diagnostics} from './Diagnostics'
 import './settings.css'
 
@@ -22,7 +23,7 @@ const date=(n:number)=>n?new Date(n).toLocaleString('zh-CN',{hour12:false}):'暂
 const mb=(n:number)=>(n/1048576).toLocaleString('zh-CN',{maximumFractionDigits:2})+' MiB'
 const statuses:Record<string,string>={ok:'正常',offline:'离线',missing:'已删除',protected:'需密码',error:'读取失败',pending:'等待中',warn:'待复核',locked:'占用'}
 const state=(d:Doc)=>d.state==='ok'&&d.blocks.some(b=>b.warnings?.length)?'warn':d.state==='error'&&/占用|独占/.test(d.error)?'locked':d.state
-const nav=[['资料库',Database],['来源与表头',FolderOpen],['同步与偏好',Settings2],['诊断与日志',ScrollText]] as const
+const nav=[['资料库',Database],['来源与表头',FolderOpen],['同步与偏好',Settings2],['诊断与日志',ScrollText],['计算与缓存',Cpu]] as const
 
 function Secret({mode,title,busy,error,submit,close}:{mode:Mode,title:string,busy:string,error:string,submit:(key:string)=>void,close:()=>void}){
  const [key,set]=useState(''),[again,repeat]=useState(''),[secure,choose]=useState(true)
@@ -174,7 +175,7 @@ export function Settings({library,close,onLibrary,onRefresh}:Props){
     {error&&<div className="pref-alert line error" role="alert"><TriangleAlert/>{error}</div>}
     {info?.warning&&<div className="pref-alert warn">{info.warning}</div>}
     {note&&<div className="pref-alert line accent"><CheckCircle2/>{note}</div>}
-    <fieldset disabled={!!busy&&tab!==3}>{tab===3?<Diagnostics/>:panes?.[tab]}</fieldset>
+    <fieldset disabled={!!busy&&tab!==3}>{tab===3?<Diagnostics/>:tab===4&&info?<Acceleration encrypted={info.encrypted}/>:panes?.[tab]}</fieldset>
    </div>
   </div>
  </Modal>}

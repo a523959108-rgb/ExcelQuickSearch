@@ -3,6 +3,7 @@ import {ArrowRight,Columns3,FileSpreadsheet,GripVertical,MousePointerClick,Panel
 import {Modal} from "./Chrome"
 import {SheetTree} from "./SheetTree"
 import {Alignment} from "./Alignment"
+import {FieldAdvice} from "./FieldAdvice"
 import {LookupSource} from "./LookupSource"
 import {scopedCatalog} from "./PrimaryDialog"
 import {distinct,engine,getValue,num,type Source,type View,type Query,type UI,type SheetRef,type Lookup,type BlockRef,type Patch,type Hit,type Page} from "./data"
@@ -117,7 +118,10 @@ export function LookupTools({lookup,query,catalog,page,change,pref,patch,revisio
   {dialog==="fields"&&<Modal title={"选择「"+column+"」对应的目标列"} close={close}>
    <p>自动匹配同名列和同一对象的编码、名称对应列。手动指定后只查勾选的列，本次联查会按主表字段记住选择。</p>
    {grouped.size!==names.length&&<p>仅大小写、全半角不同的列名会一起勾选。</p>}
-   <input className="txt" autoFocus aria-label="查找目标列" placeholder="查找目标列" value={filter} onChange={e=>search(e.target.value)}/>
+   <div className="line">
+    <input className="txt grow" autoFocus aria-label="查找目标列" placeholder="查找目标列" value={filter} onChange={e=>search(e.target.value)}/>
+    <FieldAdvice column={column} names={names} onPick={n=>pick(distinct([...chosen,...equivalent(n)]))}/>
+   </div>
    <div className="linked-fields">{distinct([...auto,...names]).filter(name=>headerKey(name).includes(restrict)).map(name=>
     <label key={name} title={name}><input type="checkbox" checked={chosen.includes(name)} onChange={e=>pick(e.target.checked?[...chosen,...equivalent(name)]:chosen.filter(x=>headerKey(x)!==headerKey(name)))}/>
      <span className="clip">{name}</span>{name===column?<small>同名列</small>:auto.includes(name)&&<small>自动匹配</small>}</label>)}</div>

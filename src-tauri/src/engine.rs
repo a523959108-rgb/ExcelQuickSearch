@@ -2,12 +2,14 @@
 mod batch;
 mod manage;
 mod query;
+pub(crate) mod redis_cache;
 mod result;
 mod snapshot;
 pub mod versions;
 use crate::parser;
 pub use manage::{exclude, load_rules, save_rules};
 use query::Query;
+pub(crate) use result::accelerated::invalidate_alignment;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -780,6 +782,10 @@ fn exec(db: &Path, op: &str, args: &Value) -> Fallible<Value> {
     let mut c = open(db)?;
     revision(&c, args)?;
     match op {
+        "align_prepare" | "align_page" | "align_drop" => {
+            let tx = c.transaction()?;
+            result::accelerated::dispatch(db, &tx, op, args)
+        }
         "align" => {
             let tx = c.transaction()?;
             result::align(&tx, args)
@@ -795,8 +801,17 @@ fn exec(db: &Path, op: &str, args: &Value) -> Fallible<Value> {
         }
         "get" | "set" | "workspaces" | "catalog" | "retry" | "toggle" | "rules" | "keys"
         | "preview" | "review" => manage::dispatch(&mut c, op, args),
+        "redis" => redis_cache::control(db, args),
         "search" | "lookup_values" | "batch" | "ids" | "select" | "summarize" => {
+            // Snapshot the generation before opening the read transaction, so an
+            // in-flight search cannot repopulate a cache cleared by a pin edit.
+            let generation = (op == "search")
+                .then(|| redis_cache::generation(db, args))
+                .flatten();
             let tx = c.transaction()?;
+            if let Some(token) = generation {
+                return redis_cache::search(&tx, args, token);
+            }
             let (reply, hits) = result::run(&tx, args, op)?;
             if op == "select" {
                 Ok(json!(hits))
@@ -805,7 +820,11 @@ fn exec(db: &Path, op: &str, args: &Value) -> Fallible<Value> {
             }
         }
         "snapshots" | "add" | "edit" | "reorder" | "delete" | "check" | "refresh" => {
-            snapshot::dispatch(&mut c, op, args)
+            let response = snapshot::dispatch(&mut c, op, args)?;
+            if matches!(op, "add" | "edit" | "delete" | "refresh") {
+                redis_cache::invalidate(db);
+            }
+            Ok(response)
         }
         _ => Err("未知操作".into()),
     }

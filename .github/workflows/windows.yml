@@ -2,12 +2,12 @@ name: Windows x64
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, beta]
     paths-ignore:
       - '**/*.md'
       - 'docs/**'
   pull_request:
-    branches: [main]
+    branches: [main, beta]
     paths-ignore:
       - '**/*.md'
       - 'docs/**'
@@ -19,6 +19,21 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  redis:
+    name: Check optional cache against a local Redis server
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: --health-cmd "redis-cli ping" --health-interval 2s --health-timeout 2s --health-retries 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: cargo test --manifest-path src-tauri/Cargo.toml --locked --lib engine::redis_cache::tests::redis_live -- --ignored --exact
   build:
     runs-on: windows-2022
     timeout-minutes: 45
@@ -54,6 +69,8 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           rustc --version
           npm ci --no-fund --no-audit
+      - name: Build and verify OpenVINO helper and license bundle
+        run: pwsh -NoProfile -File npu/prepare.ps1
       - uses: actions/cache@v5
         with:
           key: eqs-win-release-${{ hashFiles('src-tauri/Cargo.lock', 'src-tauri/Cargo.toml') }}-v1
@@ -69,7 +86,7 @@ jobs:
         run: |
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Sort-Object FullName -Descending | Select-Object -First 1
-          $deps = & $dumpbin.FullName /dependents src-tauri/target/release/ExcelQuickSearch.exe
+          $deps = & $dumpbin.FullName /dependents src-tauri/target/release/ExcelQuickSearchBeta.exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           if (-not ($deps -match 'kernel32.dll')) { throw 'Cannot inspect EXE dependencies' }
           if ($deps -match '(msvcp|vcruntime|concrt)[0-9]+.*\.dll') { throw 'Executable requires a separate Visual C++ runtime' }
@@ -77,10 +94,12 @@ jobs:
         run: |
           cargo test --manifest-path src-tauri/Cargo.toml --release --features custom-protocol --locked --lib
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $exe = Resolve-Path 'src-tauri/target/release/ExcelQuickSearch.exe'
+          cargo test --manifest-path src-tauri/Cargo.toml --release --features custom-protocol --locked --bin ExcelQuickSearchBeta desktop::npu::tests
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $exe = Resolve-Path 'src-tauri/target/release/ExcelQuickSearchBeta.exe'
           $run = Start-Process -FilePath $exe.Path -ArgumentList '--self-test' -Wait -PassThru
           if ($run.ExitCode -ne 0) { throw 'Executable self-test failed' }
-      - name: Verify one-click upgrade from 0.3.1 and block downgrades
+      - name: Verify isolated Beta update and block downgrades
         timeout-minutes: 5
         run: python src-tauri/windows/verify-update.py
       - name: Prepare downloads
@@ -88,7 +107,7 @@ jobs:
           $setup = @(Get-ChildItem 'src-tauri/target/release/bundle/nsis/*-setup.exe')
           if ($setup.Count -ne 1) { throw 'Missing or ambiguous Windows installer' }
           New-Item -ItemType Directory -Path package | Out-Null
-          Copy-Item 'src-tauri/target/release/ExcelQuickSearch.exe' package/
+          Copy-Item 'src-tauri/target/release/ExcelQuickSearchBeta.exe' package/
           $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
           $prefix = "ExcelQuickSearch-$version-x64"
           Copy-Item $setup[0].FullName "package/$prefix-setup.exe"
@@ -97,6 +116,8 @@ jobs:
           Copy-Item package portable -Recurse
           Remove-Item "portable/$prefix-setup.exe"
           New-Item -ItemType File -Path portable/portable.flag | Out-Null
+          Copy-Item src-tauri/npu-runtime portable/npu -Recurse
+          if (!(Test-Path portable/npu/eqs-npu.exe)) { throw 'Portable helper missing' }
           Copy-Item samples portable/ -Recurse
           Get-ChildItem portable/samples -File -Recurse -Filter '*.py' | Remove-Item
           if (Get-ChildItem portable/samples -File -Recurse -Include *.py,*.db,*.ps1,*.bat,*.cmd,*.exe) { throw 'Unexpected file in sample package' }

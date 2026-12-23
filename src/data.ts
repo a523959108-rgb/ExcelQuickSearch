@@ -29,7 +29,7 @@ export type Batch={mode:BatchMode;entries:string[];columnFilter?:string;returnCo
 export type GroupBy="sheet"|"schema"|"union"
 export type Query=Scope&Partial<Batch>&{query:string;filters?:Rule[];sort?:Sort;groupBy:GroupBy;dedup?:"row";primaryFields?:string[];primarySource?:SheetRef;linkedCell?:LinkedCell;enhancements?:string[];revision?:number;dbId?:string}
 export type LookupRow={inputRow:number;raw:string;status:"blank"|"none"|"one"|"many";duplicate:boolean;count:number;output:string[]}
-export type Page={screenId?:number;items:Hit[];total:number|null;hasMore:boolean;dbId:string;revision:number;queryId:string;groups:Group[];sheetCounts?:(SheetRef&{count:number})[];duplicates?:number;suggestions:Hit[];suggestionCount:number;tookMs:number;matchedKeywords?:string[];unmatchedKeywords?:string[];inputRows?:number;uniqueCount?:number;main?:LookupRow[];detailCount?:number;memoryOnly?:boolean;warnings?:string[]}
+export type Page={cache?:'hit'|'stored'|'large'|'offline'|'busy';screenId?:number;items:Hit[];total:number|null;hasMore:boolean;dbId:string;revision:number;queryId:string;groups:Group[];sheetCounts?:(SheetRef&{count:number})[];duplicates?:number;suggestions:Hit[];suggestionCount:number;tookMs:number;matchedKeywords?:string[];unmatchedKeywords?:string[];inputRows?:number;uniqueCount?:number;main?:LookupRow[];detailCount?:number;memoryOnly?:boolean;warnings?:string[]}
 export type Choice={ids:number[];cells:Record<number,string[]>}
 export const clearChoice=():Choice=>({ids:[],cells:{}})
 export type Totals={rows:number;sources:number;nonEmpty:number;numericCount:number;byUnit:{unit:string;count:number;sum:number;average:number}[]}
@@ -42,6 +42,7 @@ export type Mode="excel"|"card"|"markdown"|"plain"|"custom"
 export type CopySpec={name:string;pattern:string;separator:string}
 export type QuickCondition={name:string;query:string}
 export type UI={
+ alignmentMode?:"plain"|"cpu"|"gpu"
  quickConditions?:QuickCondition[]|null
  groupBy?:GroupBy;treeHidden?:boolean;activeView?:number
  lookupSource?:BlockRef;lookupWidth?:number;lookupHideEmpty?:boolean

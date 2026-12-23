@@ -1,0 +1,7 @@
+dialog .alignment .al-destination select{max-width:100%}
+.al-engine{flex:none;line-height:20px;margin-top:-5px;font-variant-numeric:tabular-nums}
+.al-actions>label{flex-shrink:0}
+.al-actions select{height:32px}
+.alignment .al-actions label:first-child select{min-width:116px}
+.alignment .al-options>div>.line{min-width:0}
+@media(max-height:720px){.alignment{gap:7px}.al-engine{margin-top:-3px}}

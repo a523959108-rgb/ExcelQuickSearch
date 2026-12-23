@@ -2,6 +2,7 @@
 //! folders are always resolved by a native dialog, not by the WebView.
 mod admin;
 mod background;
+mod npu;
 mod office;
 use admin::Settings;
 use eqs_core::{
@@ -369,7 +370,7 @@ pub fn run() {
                 .build()?;
             TrayIconBuilder::new()
                 .icon(app.default_window_icon().unwrap().clone())
-                .tooltip("ExcelQuickSearch")
+                .tooltip("ExcelQuickSearch Beta")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id().as_ref() {
@@ -407,6 +408,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             admin::admin,
+            npu::field_advice,
             stats,
             scan,
             remove_root,

@@ -1,11 +1,14 @@
-﻿ExcelQuickSearch 0.4.0 · Windows x64 试用说明
+﻿ExcelQuickSearch 0.5.0-beta.1 · Windows x64 预览版说明
 
-一、选择启动方式
-· 已安装旧版时，请等同步和导出完成，备份资料库后打开新版本的 -setup.exe。确认新旧版本与原目录，点“更新”。完成后安装窗口自动关闭，从原快捷方式启动。若没有出现更新页，请确认旧版是否为便携版。
-· 便携版请退出程序（含托盘），备份旧目录后仅替换 ExcelQuickSearch.exe，保留 portable.flag、bootstrap.json、data 和自选资料库。
-· 推荐先用便携包。解压到本机可写目录，保留 portable.flag，双击 ExcelQuickSearch.exe。不要在压缩包里直接打开。配置在程序旁的 bootstrap.json，建库默认位置为 data。
-· 使用 -setup.exe 安装到当前用户，或单独运行 EXE，默认配置在 %APPDATA%\ExcelQuickSearch。安装器在缺少 WebView2 时会尝试联网下载。离线电脑请先通过单位允许的方式安装 Microsoft Edge WebView2 Runtime。
-· 版本未签名。请从项目的 GitHub Releases 下载，使用 PowerShell 的 Get-FileHash 与 SHA256SUMS.txt 核对，遵守公司软件和数据管理要求。未完成 Excel、WPS 全版本实机验证。
+一、与稳定版分开使用
+· 请解压便携包到新的可写目录，保留 portable.flag 和 npu 子目录，打开 ExcelQuickSearchBeta.exe。安装版可与稳定版并存，配置目录为 %APPDATA%\ExcelQuickSearch Beta。升级时仅更新自己的 Beta 安装。不要覆盖稳定版目录。
+· 请新建测试资料库，或使用备份的独立副本。不要让两个版本同时使用同一个库。正常使用可以不安装 Redis，也无需独显或 NPU。便携版需 WebView2，安装版可联网补装。
+· 版本未签名。请从 GitHub Releases 下载并核对 SHA256SUMS.txt，遵守单位数据管理要求。Windows NVIDIA、Intel NPU 与 Excel/WPS 组合尚需对应设备验证。
+
+试用新功能
+· 用下面第 12、13 步的样表，选择北区，进入左右联查的批量比对，选择 A 的机会点编码与 B 的机会点编/名称，应有 3 行主表、4 条明细。计算方式选普通、多核 CPU 或 WebGPU。请比较实际设备与总耗时。默认多核 CPU。显卡匹配临时整数键，逐条核验后再使用。加密库用 CPU。小表或显卡不可用时可直接用 CPU。
+· 选择目标列时点击“推荐对应列”，核对后点选候选。可按“用 Intel NPU 试算”。完整包内含 OpenVINO 与许可，仅分析本机表头特征。缺 Intel NPU 驱动、VC++ 2015–2022 x64 运行库或未通过核验时使用 CPU。
+· 设置 → 计算与缓存 → 测试连接 → 本次开启。仅当已有获准使用的本机 Redis 服务时尝试，固定 127.0.0.1:6379，不支持密码认证，请勿关闭服务认证。仅普通库支持。用“云岚”、“批次青禾”、“云岚”按顺序查询，等待完整统计，看底栏是否显示 Redis 命中。缓存最多 16 页，每页 1 MiB，120 秒过期。可手动清理，服务断开自动使用 SQLite。切库、锁库及重启后关闭。临时解锁的数据不缓存。
 
 二、用模拟表格试用
 1. 新建索引库，在本地磁盘选择一个新文件。推荐加密，密码至少八位，遗失无法找回。普通库以明文保存索引与快照。

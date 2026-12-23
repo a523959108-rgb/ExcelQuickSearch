@@ -2,11 +2,11 @@
 //! Store only target keys and row IDs. Duplicate runs are paged arithmetically.
 use super::*;
 
-struct Side {
-    id: i64,
-    col: usize,
-    headers: Vec<String>,
-    stale: bool,
+pub(super) struct Side {
+    pub id: i64,
+    pub col: usize,
+    pub headers: Vec<String>,
+    pub stale: bool,
 }
 fn side(c: &Connection, s: &Value) -> Fallible<Side> {
     let (id, raw, stale): (i64, String, bool) = c
@@ -33,7 +33,7 @@ fn side(c: &Connection, s: &Value) -> Fallible<Side> {
         stale,
     })
 }
-fn is_hidden(meta: &Value, col: usize) -> bool {
+pub(super) fn is_hidden(meta: &Value, col: usize) -> bool {
     yes(&meta["hidden"])
         || yes(&meta["hiddenSheet"])
         || list(&meta["hiddenCols"])
@@ -41,9 +41,7 @@ fn is_hidden(meta: &Value, col: usize) -> bool {
             .any(|x| x.as_u64() == Some(col as u64))
 }
 
-pub(crate) fn align(c: &Connection, a: &Value) -> Fallible<Value> {
-    let task = ticket();
-    let (_, revision) = revision(c, a)?;
+pub(super) fn sides(c: &Connection, a: &Value) -> Fallible<(Side, Side)> {
     let left = side(c, &a["source"])?;
     let right = side(c, &a["target"])?;
     if left.id == right.id {
@@ -52,13 +50,25 @@ pub(crate) fn align(c: &Connection, a: &Value) -> Fallible<Value> {
     if yes(&a["onlineOnly"]) && (left.stale || right.stale) {
         return Err("所选表离线或尚未同步，请先同步后重试".into());
     }
-    let visible = yes(&a["visibleOnly"]);
+    Ok((left, right))
+}
+
+pub(super) fn paging(a: &Value) -> Fallible<(&str, usize, usize)> {
     let filter = text(&a["status"]);
     if !matches!(filter, "" | "all" | "none" | "blank" | "many" | "one") {
         return Err("未知的比对状态".into());
     }
     let offset = a["offset"].as_u64().unwrap_or(0) as usize;
     let limit = a["limit"].as_u64().unwrap_or(50).clamp(1, 100) as usize;
+    Ok((filter, offset, limit))
+}
+
+pub(crate) fn align(c: &Connection, a: &Value) -> Fallible<Value> {
+    let task = ticket();
+    let (_, revision) = revision(c, a)?;
+    let (left, right) = sides(c, a)?;
+    let visible = yes(&a["visibleOnly"]);
+    let (filter, offset, limit) = paging(a)?;
     let q = Query::parse(text(&a["query"]))?;
     let filters = SourceFilter::parse(a, None)?;
     let pref = manage::prefs(c)?;

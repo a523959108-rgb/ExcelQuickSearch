@@ -19,6 +19,8 @@ struct Pool {
 }
 static SESSIONS: LazyLock<Mutex<HashMap<PathBuf, Arc<Pool>>>> = LazyLock::new(Default::default);
 pub fn unlock(path: &Path, password: String) {
+    crate::engine::invalidate_alignment(path);
+    crate::engine::redis_cache::close(path);
     SESSIONS.lock().unwrap().insert(
         path.into(),
         Arc::new(Pool {
@@ -28,6 +30,8 @@ pub fn unlock(path: &Path, password: String) {
     );
 }
 pub fn lock(path: &Path) {
+    crate::engine::invalidate_alignment(path);
+    crate::engine::redis_cache::close(path);
     SESSIONS.lock().unwrap().remove(path);
 }
 pub fn encrypted(path: &Path) -> bool {

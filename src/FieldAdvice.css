@@ -1,0 +1,6 @@
+.field-advice {display:grid;grid-template-columns:minmax(0,1fr);gap:10px}
+.field-advice p,.field-advice [role=status] {color:var(--muted);font-size:12px}
+.field-advice [role=status] {padding:9px 12px;border-radius:7px;background:var(--slate)}
+.field-advice .field-option {width:100%;text-align:left;height:auto;min-height:56px;padding:7px 12px;gap:15px}
+.field-advice .field-option .grow {display:grid;min-width:0;gap:2px}
+.field-advice>.line:last-child {margin-top:6px;flex-wrap:wrap}

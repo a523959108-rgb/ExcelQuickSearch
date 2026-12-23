@@ -9,14 +9,11 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import time
-import urllib.request
 import winreg
 
 ROOT = Path(__file__).resolve().parents[1]
-KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\ExcelQuickSearch"
-PREVIOUS_VERSION = "0.3.1"
-BASE_URL = f"https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v{PREVIOUS_VERSION}"
-PREVIOUS_SHA = "f1e5e8eb4461fefa4ad82bde44af2a98924232baa10ee5ca2e83ad47d57cbaa1"
+KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\ExcelQuickSearch Beta"
+PREVIOUS_VERSION = "0.5.0-beta.0"
 
 
 def registered(name):
@@ -31,20 +28,13 @@ def simulate_version(version):
 
 def install_previous(setup, folder):
     # /D must be unquoted and last, even with spaces in the destination.
-    old = folder.parent / f"v{PREVIOUS_VERSION}-setup.exe"
-    try:
-        with urllib.request.urlopen(f"{BASE_URL}/ExcelQuickSearch-{PREVIOUS_VERSION}-x64-setup.exe", timeout=20) as response:
-            old.write_bytes(response.read())
-    except OSError as error:
-        print(f"::warning::Cannot fetch the previous release ({error}). Simulating the old installation.")
-        subprocess.run(f'"{setup}" /S /D={folder}', timeout=90, check=True)
-        simulate_version(PREVIOUS_VERSION)
-        (folder / "ExcelQuickSearch.exe").write_bytes(b"simulated previous binary")
-    else:
-        if sha256(old.read_bytes()).hexdigest() != PREVIOUS_SHA:
-            raise RuntimeError("Old installer hash mismatch")
-        subprocess.run(f'"{old}" /S /D={folder}', timeout=90, check=True)
-        print(f"Installed the verified public release v{PREVIOUS_VERSION}")
+    # The first Beta has no installable predecessor. Seed a separate Beta
+    # registration, simulate an older version, then drive the real installer.
+    subprocess.run(f'"{setup}" /S /D={folder}', timeout=90, check=True)
+    simulate_version(PREVIOUS_VERSION)
+    (folder / "ExcelQuickSearchBeta.exe").write_bytes(b"simulated previous binary")
+    (folder / "npu" / "eqs-npu.exe").write_bytes(b"simulated previous helper")
+    print("Installed Beta and simulated previous Beta version", PREVIOUS_VERSION)
     assert registered("DisplayVersion") == PREVIOUS_VERSION
     assert Path(registered("InstallLocation")) == folder
 
@@ -105,15 +95,15 @@ def main():
     fixture.mkdir()
     folder = fixture / "应用 目录"
     install_previous(setup, folder)
-    installed = folder / "ExcelQuickSearch.exe"
+    installed = folder / "ExcelQuickSearchBeta.exe"
     # Tauri stamps NSIS payloads, then restores the unstamped portable EXE.
     binary = (release / installed.name).read_bytes()
     expected = sha256(binary.replace(b"__TAURI_BUNDLE_TYPE_VAR_UNK", b"__TAURI_BUNDLE_TYPE_VAR_NSS", 1)).digest()
     assert sha256(installed.read_bytes()).digest() != expected
 
     custom = fixture / "业务库.db"
-    default = Path(os.environ["LOCALAPPDATA"]) / "ExcelQuickSearch/data/eqs_index.db"
-    config = Path(os.environ["APPDATA"]) / "ExcelQuickSearch/bootstrap.json"
+    default = Path(os.environ["LOCALAPPDATA"]) / "ExcelQuickSearch Beta/data/eqs_index.db"
+    config = Path(os.environ["APPDATA"]) / "ExcelQuickSearch Beta/bootstrap.json"
     config.parent.mkdir(parents=True, exist_ok=True)
     config.write_text(json.dumps({"db_path": str(custom), "settings": {"tray": True}}), encoding="utf-8")
     for db in (custom, default):
@@ -122,7 +112,11 @@ def main():
         with connection:
             connection.execute("CREATE TABLE pinned_items AS SELECT 'HT-001' AS contract")
         connection.close()
-    originals = {path: path.read_bytes() for path in (custom, default, config)}
+    stable = Path(os.environ["APPDATA"]) / "ExcelQuickSearch/bootstrap.json"
+    stable.parent.mkdir(parents=True, exist_ok=True)
+    with stable.open("xb") as f:
+        f.write(b"stable config must remain untouched")
+    originals = {path: path.read_bytes() for path in (custom, default, config, stable)}
 
     # No switches: exercise the exact UI a user sees by opening the installer.
     process = subprocess.Popen([setup])
@@ -136,6 +130,12 @@ def main():
     assert registered("DisplayVersion") == version
     assert Path(registered("InstallLocation")) == folder
     assert sha256(installed.read_bytes()).digest() == expected
+    runtime = ROOT / "npu-runtime"
+    for item in runtime.rglob("*"):
+        if item.is_file():
+            payload = folder / "npu" / item.relative_to(runtime)
+            assert payload.read_bytes() == item.read_bytes(), f"Missing or incorrect NPU payload: {payload}"
+    print("All installed NPU runtime and license files match the staging directory")
     subprocess.run([installed, "--self-test"], check=True, timeout=30)
     print(f"Upgraded to {version} in {folder}")
 

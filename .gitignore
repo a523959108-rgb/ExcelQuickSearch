@@ -18,3 +18,5 @@ bootstrap.json
 *.pem
 
 *.eqs-lock
+
+/src-tauri/npu-runtime/

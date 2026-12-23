@@ -1,4 +1,5 @@
 //! Version-bound results. Indexes select candidate rows. Cell-level checks precede pagination.
+pub(super) mod accelerated;
 mod alignment;
 mod layout;
 mod linked;

@@ -439,6 +439,7 @@ function Workbench({library,manage,reload}:{library:string;manage:()=>void;reloa
    <button className="bare" onClick={manage}>{stats.files} 个文件 · {num(stats.rows)} 行 · {issues.length?issues.length+" 项待处理":"来源管理"}</button>
    <small className="clip">{d.stamp>0&&"最近同步　"+new Date(d.stamp).toLocaleString("zh-CN",{hour12:false})}</small>
    <div className="grow"/>
+   {page?.cache&&<small role="status" title={"完整查询用时 "+page.tookMs+" ms"}>{{hit:"Redis 命中",stored:"已缓存到 Redis",large:"结果页过大 · SQLite",offline:"Redis 不可用 · SQLite",busy:"SQLite"}[page.cache]}</small>}
    {page&&<small>首屏 {d.ms} ms · {currentTotal===null?"统计中":num(currentTotal??0)+" 行"}</small>}
    <button className="bare" title="切换主题" onClick={()=>patch({theme:pref.theme==="system"?"light":pref.theme==="light"?"dark":"system"})}><SunMoon/>{theme}</button>
    <button className="icon" title="锁定资料库" onClick={()=>action(()=>invoke("admin",{op:"lock",args:{}}))}><LockKeyhole/></button>

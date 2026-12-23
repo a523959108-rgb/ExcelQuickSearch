@@ -1,6 +1,6 @@
 [package]
 name = "excel-quick-search"
-version = "0.4.0"
+version = "0.5.0-beta.1"
 edition = "2021"
 publish = false
 
@@ -8,10 +8,12 @@ publish = false
 name = "eqs_core"
 
 [[bin]]
-name = "ExcelQuickSearch"
+name = "ExcelQuickSearchBeta"
 path = "src/main.rs"
 
 [dependencies]
+base64 = "0.21"
+getrandom = "0.3"
 pinyin = "0.10"
 aho-corasick = "1"
 zeroize = "1"
@@ -32,6 +34,7 @@ sha2 = "0.10"
 tempfile = "3"
 walkdir = "2"
 zip = { version = "4", default-features = false, features = ["deflate"] }
+aes-gcm = { version = "0.10.3", default-features = false, features = ["aes", "alloc"] }
 
 [target.'cfg(windows)'.dependencies]
 tauri = { version = "2", features = ["tray-icon"] }

@@ -48,7 +48,7 @@ fn config_path(app: &AppHandle) -> Res<PathBuf> {
             app.path()
                 .config_dir()
                 .map_err(err)?
-                .join("ExcelQuickSearch"),
+                .join("ExcelQuickSearch Beta"),
         )
         .join("bootstrap.json"))
 }
@@ -58,7 +58,7 @@ fn default_dir(app: &AppHandle) -> Res<PathBuf> {
             app.path()
                 .local_data_dir()
                 .map_err(err)?
-                .join("ExcelQuickSearch"),
+                .join("ExcelQuickSearch Beta"),
         )
         .join("data"))
 }
