@@ -249,6 +249,48 @@ fn workspaces(c: &Connection, catalog: bool) -> Fallible<Value> {
     Ok(json!({"roots":roots,"files":files,"revision":rev,"dbId":db}))
 }
 
+// Reuse the original import rules. Modified times can differ after copying, and
+// identical times/sizes do not establish that the target is the same workbook.
+fn same_content(c: &Connection, version: i64, was: &str, path: &Path, task: u64) -> Fallible<bool> {
+    let before = signature(path)?;
+    let rules = load_rules(c, was)?;
+    let parsed = std::panic::catch_unwind(|| parser::parse_with(path, &rules))
+        .map_err(|_| "新目录文件无法解析")??;
+    let mut sheets=c.prepare("SELECT id, sheet_name,block_key,first_column_num,headers_json FROM sheets WHERE version_id=?1 ORDER BY id")?;
+    let mut sheets = sheets.query([version])?;
+    let mut rows = c.prepare(
+        "SELECT excel_row_num,row_digest FROM rows WHERE sheet_id=?1 ORDER BY excel_row_num",
+    )?;
+    for block in parsed.into_iter().filter(|b| !b.headers.is_empty()) {
+        let Some(sheet) = sheets.next()? else {
+            return Ok(false);
+        };
+        if block.sheet != sheet.get::<_, String>(1)?
+            || block.key != sheet.get::<_, String>(2)?
+            || block.first_col != sheet.get::<_, u32>(3)?
+            || serde_json::to_string(&block.headers)? != sheet.get::<_, String>(4)?
+        {
+            return Ok(false);
+        }
+        let mut found = rows.query([sheet.get::<_, i64>(0)?])?;
+        for (line, v) in block.rows {
+            check(task)?;
+            let Some(record) = found.next()? else {
+                return Ok(false);
+            };
+            if line != record.get::<_, u32>(0)?
+                || hash(&serde_json::to_string(&v)?) != record.get::<_, String>(1)?
+            {
+                return Ok(false);
+            }
+        }
+        if found.next()?.is_some() {
+            return Ok(false);
+        }
+    }
+    Ok(sheets.next()?.is_none() && signature(path)? == before)
+}
+
 fn relocate(c: &mut Connection, args: &Value) -> Fallible<()> {
     let id = number(&args["id"])?;
     let tx = c.transaction()?;
@@ -268,7 +310,32 @@ fn relocate(c: &mut Connection, args: &Value) -> Fallible<()> {
         |r| r.get(0),
     )?;
     tx.execute("DELETE FROM workspaces WHERE id=?1", [temp])?;
-    let mut stmt = tx.prepare("SELECT id,file_path,path_key FROM files WHERE workspace_id=?1")?;
+    let task = ticket();
+    let mut excluded = excluded(&tx)?;
+    let old_key = key(&old);
+    for name in excluded.clone() {
+        if let Ok(suffix) = Path::new(&name).strip_prefix(&old_key) {
+            excluded.insert(key(&Path::new(&new).join(suffix).to_string_lossy()));
+        }
+    }
+    let mut present = HashSet::new();
+    for e in WalkDir::new(&new)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(visible)
+    {
+        check(task)?;
+        let e = e?;
+        if e.file_type().is_file() {
+            let k = key(e.path().to_str().ok_or("文件路径无法表示")?);
+            if !excluded.contains(&k) {
+                present.insert(k);
+            }
+        }
+    }
+    let mut stmt = tx.prepare(
+        "SELECT id,file_path,path_key,state,active_version_id FROM files WHERE workspace_id=?1",
+    )?;
     let mut files = stmt.query([id])?;
     while let Some(r) = files.next()? {
         let name = r.get::<_, String>(1)?;
@@ -276,18 +343,44 @@ fn relocate(c: &mut Connection, args: &Value) -> Fallible<()> {
         let path = Path::new(&new).join(Path::new(&name).strip_prefix(&old)?);
         let full = path.to_str().ok_or("无法表示该路径")?;
         let k = key(full);
+        let state = r.get::<_, String>(3)?;
+        let version = r.get::<_, Option<i64>>(4)?;
+        let found = present.contains(&k);
+        if !found && state != "missing" {
+            return Err(format!(
+                "新目录缺少可读文件 {}，已取消重定位，原目录及快照保持不变",
+                path.display()
+            )
+            .into());
+        }
+        let mut verified = false;
+        if let Some(version) = version.filter(|_| found) {
+            if !same_content(&tx, version, &was, &path, task)? {
+                return Err(format!(
+                    "{} 与原索引内容不一致，已取消重定位，请核对目录",
+                    path.display()
+                )
+                .into());
+            }
+            verified = true;
+        }
         tx.execute(
             "UPDATE sheet_rules SET path_key=?1 WHERE path_key=?2",
             params![k, was],
         )?;
-        tx.execute(
-            "UPDATE snapshots SET path_key=?1,file_path=?2 WHERE path_key=?3",
-            params![k, full, was],
-        )?;
-        tx.execute("UPDATE files SET path_key=?1,file_path=?2,state=CASE WHEN state='protected' THEN state ELSE 'pending' END WHERE id=?3",params![k,full,r.get::<_,i64>(0)?])?;
+        // Never rebind a historical or protected snapshot without verified source data.
+        if verified {
+            tx.execute(
+                "UPDATE snapshots SET path_key=?1,file_path=?2 WHERE path_key=?3",
+                params![k, full, was],
+            )?;
+        }
+        tx.execute("UPDATE files SET path_key=?1,file_path=?2,state=CASE WHEN state IN ('protected','missing') THEN state ELSE 'pending' END WHERE id=?3",params![k,full,r.get::<_,i64>(0)?])?;
     }
     drop(files);
     drop(stmt);
+    check(task)?;
+    save(&tx, "excluded", &json!(excluded))?;
     tx.execute("UPDATE workspaces SET root_path=?1,path_key=?2,enabled=1,state='offline',last_scan_ms=NULL WHERE id=?3",params![new,key(&new),id])?;
     tx.commit()?;
     Ok(())

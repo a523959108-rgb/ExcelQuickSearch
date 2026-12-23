@@ -12,8 +12,11 @@ for b in range(10):
    w.writerow([f'LS-{i:07d}',f'{key:06d}',f'模拟商户{key:05d}',regions[(i-1)%5],('已结清' if (i-1)//5%2==0 else '待核对'),(i-1)%19+1, f'{i%318+72}.{i%100:02d}',f'PC-{b+1:02d}', 'A'*90+'Z9Q' if i==999999 else f'CY{i:08d}T'])
 q=p/'02_检查清单';q.mkdir(exist_ok=True)
 terms=[f'LS-{i*2000:07d}' for i in range(1,451)] + [f'LS-{i:07d}' for i in range(1000001,1000051)]
-(q/'批量500词.txt').write_text('\r\n'.join(terms),encoding='utf-8-sig')
-(q/'预期未命中50词.txt').write_text('\r\n'.join(terms[450:]),encoding='utf-8-sig')
+# Text mode on Windows would translate an explicit CRLF to CR CR LF.
+for filename, expected in [('批量500词.txt', terms), ('预期未命中50词.txt', terms[450:])]:
+ out = q / filename
+ out.write_bytes('\r\n'.join(expected).encode('utf-8-sig'))
+ assert out.read_bytes().decode('utf-8-sig').splitlines() == expected
 cat=collections.Counter(); records=set(terms); hits=set()
 for name in sorted(src.iterdir()):
  with name.open(encoding='utf-8-sig',newline='') as f:

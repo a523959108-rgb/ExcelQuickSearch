@@ -1,7 +1,7 @@
 //! Export the current projection, preserving display text, row order and column order.
 mod book;
 pub(crate) use book::command;
-pub use book::export_book;
+pub use book::{cancel_export, export_book, export_ticket, export_with_ticket};
 use std::{borrow::Cow, fs::File, io::Write, path::Path};
 use tempfile::NamedTempFile;
 

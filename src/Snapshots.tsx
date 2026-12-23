@@ -3,7 +3,7 @@ import {Pin, PanelTop, PanelRight, Maximize2, Minimize2, LayoutGrid, Table, List
 import {Modal} from "./Chrome"
 import {Text,Tick,Pick} from "./Control"
 import {Results,type Board} from "./Results"
-import {engine,copyText,getValue,unitName,distinct,address,type Compare,type Hit,type Area,type Kind,type Patch,type UI} from "./data"
+import {engine,copyText,getValue,unitName,distinct,address,type Compare,type Hit,type Area,type Kind,type Patch,type UI,type Page} from "./data"
 
 const places={top:"顶部停靠",right:"右侧分屏",full:"全屏对照",fold:"折叠"}
 export const areaLabel={pin:"图钉",collection:"收集",result:"结果"}
@@ -83,8 +83,41 @@ export function Differences({items,pref,close}:{items:Hit[];pref:UI;close:()=>vo
  </Modal>
 }
 const checkLabels={unchanged:"一致",moved:"位置变化",modified:"内容有变化",missing:"原记录缺失",ambiguous:"无法唯一确认",unverified:"暂不能核对"}
+function FindReplacement({before,revision,choose}:{before:Hit;revision:number;choose:(h:Hit)=>void}){
+ const [text,type]=useState(""),[pending,wait]=useState(false),[error,fail]=useState("")
+ const [found,set]=useState<{page:Page;offset:number;query:string}>()
+ const limit=10
+ async function run(offset=0,query=text){
+  if(pending)return
+  wait(true);fail("")
+  try{
+   const page=await engine<Page>("search",{query,revision,fileId:before.fileId,sheet:before.sheet,onlineOnly:true,limit,offset})
+   set({page,offset,query})
+  }catch(e){set(undefined);fail(String(e))}finally{wait(false)}
+ }
+ if(!before.fileId||before.state==="missing")return <p>请恢复来源文件并同步后重新关联。</p>
+ return <details>
+  <summary>从原工作表重新关联</summary>
+  <form className="line pad" onSubmit={e=>{e.preventDefault();void run()}}>
+   <input className="grow" aria-label="查找候选记录" value={text} onChange={e=>type(e.target.value)} placeholder="输入新编号、客户名称或留空浏览本表"/>
+   <button disabled={pending}>{pending?"正在查找…":"查找记录"}</button>
+  </form>
+  {error&&<p className="error">{error}</p>}
+  {found&&<><div className="previewtable"><table><tbody>
+   {found.page.items.filter(h=>h.fileId===before.fileId&&h.sheet===before.sheet).map(h=><tr key={h.id}>
+    <td>{h.block} · {address(h)}</td><td>{h.values.filter(Boolean).slice(0,5).join(" / ")}</td>
+    <td><button disabled={pending} onClick={()=>choose(h)}>对照此行</button></td>
+   </tr>)}
+  </tbody></table></div>
+  <div className="line pad"><small className="grow">本工作表匹配 {found.page.total} 行</small>
+   <button disabled={pending||!found.offset} onClick={()=>run(found.offset-limit,found.query)}>上一页</button>
+   <button disabled={pending||!found.page.hasMore} onClick={()=>run(found.offset+limit,found.query)}>下一页</button>
+  </div></>}
+ </details>
+}
 export function CheckList({records,checks,close,notify,refresh,open,revision}:Basic&{records:Hit[];checks:Compare[];refresh:()=>void;open:OpenSource;revision:number}){
  const [done,mark]=useState<number[]>([]),[error,fail]=useState("")
+ const [picked,choose]=useState<Record<number,Hit>>({})
  const [asking,confirm]=useState<string>()
  async function apply(check:Compare,candidate:Hit){
   const id=check.id+"-"+candidate.id
@@ -100,11 +133,14 @@ export function CheckList({records,checks,close,notify,refresh,open,revision}:Ba
   {checks.map(ch=>{
    const before=records.find(h=>h.id===ch.id)
    if(!before)return null
+   const manual=ch.status==="missing"||ch.status==="ambiguous"
+   const candidates=picked[ch.id]?[picked[ch.id]]:ch.candidates
    return <div className="review" key={ch.id}>
     <strong>{before.file} · {before.sheet} · {address(before)}　</strong>
     <span className={done.includes(ch.id)||ch.status==="unchanged"?"accent":"warn"}>{done.includes(ch.id)?"已更新":checkLabels[ch.status]+(ch.moved?" · 已移行":"")}</span>
     <p>{ch.reason} {ch.changedColumns?.join("、")}</p>
-    {!done.includes(ch.id)&&ch.candidates.map(c=><details key={c.id} open={ch.candidates.length===1}>
+    {!done.includes(ch.id)&&manual&&<FindReplacement before={before} revision={revision} choose={h=>{confirm(undefined);choose(prev=>({...prev,[ch.id]:h}))}}/>}
+    {!done.includes(ch.id)&&candidates.map(c=><details key={c.id} open={candidates.length===1}>
      <summary>候选　{c.sheet} · {address(c)}　{c.values.slice(0,3).join(" / ")}</summary>
      <div className="previewtable"><table><thead><tr><th>字段</th><th>快照 · {address(before)}</th><th>最新 · {address(c)}</th></tr></thead>
       <tbody>{distinct([...before.headers,...c.headers]).map(k=>{
@@ -115,7 +151,7 @@ export function CheckList({records,checks,close,notify,refresh,open,revision}:Ba
      <div className="buttons">
       <button onClick={()=>{close();open(c,"result")}}>打开候选行</button>
       {ch.status!=="unverified"&&ch.status!=="unchanged"&&<button className="primary" onClick={()=>apply(ch,c)}>
-       {asking===ch.id+"-"+c.id?"确认替换当前快照":ch.status==="ambiguous"?"手动关联此记录":"更新为最新值"}
+       {asking===ch.id+"-"+c.id?"确认替换当前快照":manual?"手动关联此记录":"更新为最新值"}
       </button>}
      </div>
     </details>)}

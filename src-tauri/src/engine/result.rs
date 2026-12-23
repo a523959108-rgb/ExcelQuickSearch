@@ -395,6 +395,15 @@ impl Summary {
 }
 
 pub(super) fn run(c: &Connection, a: &Value, op: &str) -> Fallible<(Value, Vec<Hit>)> {
+    run_with(c, a, op, None)
+}
+
+pub(super) fn run_with(
+    c: &Connection,
+    a: &Value,
+    op: &str,
+    mut visitor: Option<&mut dyn FnMut(Hit) -> Res<()>>,
+) -> Fallible<(Value, Vec<Hit>)> {
     let started = Instant::now();
     let task = ticket();
     let (db, rev) = revision(c, a)?;
@@ -415,11 +424,17 @@ pub(super) fn run(c: &Connection, a: &Value, op: &str) -> Fallible<(Value, Vec<H
     let display = matches!(op, "search" | "batch");
     let quick = display && yes(&a["quick"]) && !sort && batch.is_none() && !extended;
     let special = matches!(text(&a["part"]), "main" | "detail");
+    let rectangles = a["selection"]["cells"]
+        .as_object()
+        .is_some_and(|v| !v.is_empty())
+        || !list(&a["selection"]["ranges"]).is_empty();
+    let direct = visitor.is_some() && !rectangles;
     let stream = !special
-        && ((!sort && op == "ids")
+        && ((!sort && (op == "ids" || direct))
             || (op == "summarize" && (!sort || list(&a["selection"]["ranges"]).is_empty())));
     let rank_only = sort && !special && (display || (op == "ids" && a["selection"].is_null()));
-    let detail_page = display && batch.is_some() && text(&a["part"]) == "detail";
+    let visit_detail = visitor.is_some() && batch.is_some() && text(&a["part"]) == "detail";
+    let detail_page = (display || visit_detail) && batch.is_some() && text(&a["part"]) == "detail";
     let only_main = batch.is_some() && text(&a["part"]) == "main";
     let materialize = !rank_only && !detail_page && (sort || !display || special);
     let mut sources = HashMap::<i64, Source>::new();
@@ -570,7 +585,11 @@ pub(super) fn run(c: &Connection, a: &Value, op: &str) -> Fallible<(Value, Vec<H
                     }
                     let projection = h.projection.clone();
                     project(&mut h, &projection)?;
-                    summary.ingest(&h);
+                    if let Some(visit) = visitor.as_mut() {
+                        visit(h)?;
+                    } else {
+                        summary.ingest(&h);
+                    }
                 }
             }
             continue;
@@ -605,6 +624,28 @@ pub(super) fn run(c: &Connection, a: &Value, op: &str) -> Fallible<(Value, Vec<H
     }
     let mut reply = json!({});
     if let Some(b) = batch {
+        if visit_detail {
+            let mut page =
+                c.prepare(&format!("SELECT {FIELDS} FROM {view} a WHERE a.row_id=?1"))?;
+            let visit = visitor.take().ok_or("缺少导出目标")?;
+            b.visit_detail(a, |id, index, word| {
+                check(task)?;
+                let mut rows = page.query([id])?;
+                let mut h = read(rows.next()?.ok_or("明细已更新")?, by_source)?;
+                h.input_row = Some(index);
+                h.matched_keywords = vec![word.to_owned()];
+                if selection.includes(&mut h) {
+                    if h.projection.is_empty() {
+                        return Err("请至少选择一列".into());
+                    }
+                    let projection = h.projection.clone();
+                    project(&mut h, &projection)?;
+                    visit(h)?;
+                }
+                Ok(())
+            })?;
+            return Ok((Value::Null, vec![]));
+        }
         let n = b.finish(
             &mut reply,
             &mut hits,

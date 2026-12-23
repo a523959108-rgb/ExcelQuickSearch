@@ -223,6 +223,7 @@ async fn export_book(app: AppHandle, request: Value) -> Res<Value> {
     worker(move || {
         let lib = app.state::<Library>();
         let ver = lib.generation.load(SeqCst);
+        let ticket = output::export_ticket();
         let ext = match request["format"].as_str() {
             Some("csv") => "csv",
             Some("xlsx") => "xlsx",
@@ -233,29 +234,34 @@ async fn export_book(app: AppHandle, request: Value) -> Res<Value> {
         let Some(path) = save_as(&app, name, ext, None)? else {
             return Ok(Value::Null);
         };
+        let parent = path.to_string_lossy().to_lowercase();
+        let roots = with_db(&app, false, background::roots)?;
+        let watched = roots.iter().any(|root| {
+            parent.starts_with(&format!(
+                "{}\\",
+                root.to_string_lossy().trim_end_matches('\\').to_lowercase()
+            ))
+        });
+        if watched
+            && !app
+                .dialog()
+                .message("目标在监听范围内。继续导出会将此路径排除在自动索引之外。")
+                .buttons(tauri_plugin_dialog::MessageDialogButtons::OkCancel)
+                .blocking_show()
+        {
+            return Ok(Value::Null);
+        }
         with_db(&app, true, |db| {
-            if ver != lib.generation.load(SeqCst) {
-                return Err("资料库已变更".into());
+            if ver != lib.generation.load(SeqCst)
+                || ticket != output::export_ticket()
+                || background::roots(db)? != roots
+            {
+                return Err("资料库或工作区已变更，导出已取消".into());
             }
-            let parent = path.to_string_lossy().to_lowercase();
-            let roots = background::roots(db)?;
-            if roots.iter().any(|root| {
-                parent.starts_with(&format!(
-                    "{}\\",
-                    root.to_string_lossy().trim_end_matches('\\').to_lowercase()
-                ))
-            }) {
-                if !app
-                    .dialog()
-                    .message("目标在监听范围内。继续导出会将此路径排除在自动索引之外。")
-                    .buttons(tauri_plugin_dialog::MessageDialogButtons::OkCancel)
-                    .blocking_show()
-                {
-                    return Ok(Value::Null);
-                }
+            if watched {
                 engine::exclude(db, &path)?;
             }
-            let n = output::export_book(db, &path, request)?;
+            let n = output::export_with_ticket(db, &path, request, ticket)?;
             let mut saved = lib.exports.lock().unwrap();
             saved.push(path.clone());
             if saved.len() > 24 {

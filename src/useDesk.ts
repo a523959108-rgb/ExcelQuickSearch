@@ -3,7 +3,7 @@ import {invoke} from "@tauri-apps/api/core"
 import {listen} from "@tauri-apps/api/event"
 import {engine,defaults,limit,standard,clearChoice,visible,type Kind,type Hit,type Source,type Stats,type UI,type View,type Page,type Query,type Choice,type Progress,type Patch} from "./data"
 
-type Tab={id:number;view:View;offset:number;choice:Choice;dirty?:boolean;renamed?:boolean;revision?:number;hideSource?:boolean}
+type Tab={id:number;view:View;offset:number;choice:Choice;dirty?:boolean;renamed?:boolean;revision?:number;expired?:boolean;hideSource?:boolean}
 const blankStats:Stats={files:0,rows:0,roots:[],issues:[],skipped:0,updated:0}
 let next=0
 const tab=(view=standard):Tab=>({id:++next,view,offset:0,choice:clearChoice(),renamed:view.title!==standard.title&&view.title!==view.query.query})
@@ -56,7 +56,7 @@ export function useDesk(problem:(s:string)=>void,notify:(s:string)=>void){
   setTabs(next);if(current===t)navigate(next[Math.max(0,tabs.indexOf(t)-1)])
  }
  function revise(){
-  setTabs(ts=>ts.map(t=>({...t,revision:undefined,offset:0,choice:clearChoice(),dirty:t.id!==current.id})))
+  setTabs(ts=>ts.map(t=>({...t,revision:undefined,expired:false,offset:0,choice:clearChoice(),dirty:t.id!==current.id})))
   bump(n=>n+1)
  }
  const patch:Patch=changes=>{
@@ -73,7 +73,7 @@ export function useDesk(problem:(s:string)=>void,notify:(s:string)=>void){
  function apply(q:Query,clear=false,record=false){
   const name=q.entries?"批量 · "+q.entries.length:q.query.trim()||standard.title
   const v={...view,query:q,title:current.renamed?view.title:name}
-  type(q.query);update({view:v,offset:0,...clear?{choice:clearChoice(),revision:undefined}:{}})
+  type(q.query);update({view:v,offset:0,...clear?{choice:clearChoice(),revision:undefined,expired:false}:{}})
   if(record)remember(v)
   if(q===query)bump(n=>n+1)
   display(undefined)
@@ -95,14 +95,22 @@ export function useDesk(problem:(s:string)=>void,notify:(s:string)=>void){
   const [pin,collection]=await Promise.all((["pin","collection"] as const).map(kind=>engine<Hit[]>("snapshots",{kind})))
   if(seqSnap.current===id)snap({pin,collection})
  }
- function refreshData(){
+ function refreshData(afterSync=false){
   action(async()=>{
    const id=++version.current
-   const [s,c,ws]=await Promise.all([invoke<Stats>("stats"),engine<Source[]>("catalog"),engine<{roots:{lastScanMs:number}[]}>("workspaces")])
-   if(id===version.current){setStats(s);sources(c);time(Math.max(0,...ws.roots.map(w=>w.lastScanMs)))}
+   const [s,c,ws]=await Promise.all([invoke<Stats>("stats"),engine<Source[]>("catalog"),engine<{revision:number;roots:{lastScanMs:number}[]}>("workspaces")])
+   if(id!==version.current)return
+   setStats(s);sources(c);time(Math.max(0,...ws.roots.map(w=>w.lastScanMs)))
+   if(afterSync)setTabs(ts=>ts.map(t=>{
+    if(t.revision!==undefined&&t.revision===ws.revision)return t
+    const dirty=t.id!==current.id
+    // Keep old IDs bound to the original revision until the user explicitly refreshes.
+    if(t.choice.ids.length||t.offset)return {...t,dirty,expired:true}
+    return {...t,dirty,revision:undefined,view:{...t.view,query:{...t.view.query}}}
+   }))
   })
  }
- function refresh(){report(undefined);refreshData();action(refreshShots);revise()}
+ function refresh(){report(undefined);refreshData(true);action(refreshShots)}
  function resnap(){action(refreshShots);bump(n=>n+1)}
  useEffect(()=>{
   let live=true
@@ -123,7 +131,7 @@ export function useDesk(problem:(s:string)=>void,notify:(s:string)=>void){
  },[pref.theme])
  useEvent<Progress>("scan-progress",p=>{
   report(p)
-  if(p.done>0&&p.done<p.total&&p.done%10===1&&current.choice.ids.length===0&&!current.offset){update({revision:undefined});bump(n=>n+1)}
+  if(p.done>0&&p.done<p.total&&p.done%10===1&&!stats.rows&&!current.choice.ids.length&&!current.offset){update({revision:undefined});bump(n=>n+1)}
  })
  useEvent<Stats>("index-done",s=>{setStats(s);refresh()})
  useEvent<string>("index-warning",s=>{report(undefined);problem(s)})
@@ -136,6 +144,11 @@ export function useDesk(problem:(s:string)=>void,notify:(s:string)=>void){
  }
  useEffect(()=>{
   if(!loaded||waiting)return
+  if(current.expired){
+   busy(false);display(undefined)
+   fail("索引已更新，请刷新查询。刷新将返回第一页"+(current.choice.ids.length?"并清除本页签原先勾选的 "+current.choice.ids.length+" 行":"")+"。")
+   return
+  }
   let live=true
   busy(true);fail("")
   const run=async()=>{
@@ -145,16 +158,16 @@ export function useDesk(problem:(s:string)=>void,notify:(s:string)=>void){
    let p=await engine<Page>(mode,{...req,quick:fast})
    if(!live)return
    took(p.tookMs);display(p)
+   if(p.revision!==current.revision)update({revision:p.revision})
    if(p.total===null){
     p=await engine<Page>(mode,{...req,revision:p.revision})
     if(!live)return
     display(p)
    }
-   if(p.revision!==current.revision)update({revision:p.revision})
   }
   void run().catch(e=>{if(live){fail(String(e));display(undefined)}}).finally(()=>{if(live)busy(false)})
   return ()=>{live=false}
- },[current.id,query,current.offset,seq,loaded,pref.enhancements,waiting])
+ },[current.id,query,current.offset,current.expired,seq,loaded,pref.enhancements,waiting])
  for(const g of page?.groups??[])columns.current[g.key]=visible(g,pref.columns)
  const selection=(choice?:Choice)=>({columns:{...columns.current},...choice})
  function cancel(){

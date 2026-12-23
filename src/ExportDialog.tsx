@@ -74,7 +74,7 @@ export function ExportDialog({sources,source,close,onSaved}:Props) {
  useEffect(()=>{
     if(!src)return
     let live=true
-    setData(undefined);setGroup(0);setError('');setBusy('正在统计全部数据');setHint('');rename('')
+    setData(undefined);setGroup(0);setError('');setBusy(src.id==='detail'?'正在核对明细行数，超过 200 万行需分批导出':'正在统计全部数据');setHint('');rename('')
     void (async()=>{
       try{
         const rows=src.args?undefined:typeof src.rows==='function'?await src.rows():src.rows
@@ -180,7 +180,7 @@ export function ExportDialog({sources,source,close,onSaved}:Props) {
        <div className="line">
          {!csv&&<label className="grow">工作表名<input className="grow" value={s.merged?s.mergedName:s.names[g.id]??g.name}
            onChange={e=>s.merged?patch({mergedName:e.target.value}):patch({names:{...s.names,[g.id]:e.target.value}})}/></label>}
-         <strong>预览 · {num(s.merged?p.total:g.count)} 行 × {table.titles.length} 列</strong>
+         <strong>共 {num(s.merged?p.total:g.count)} 行 × {table.titles.length} 列 · 预览 {table.rows.length} 行</strong>
        </div>
        <div className="ex-table">
          <table><thead><tr>{table.titles.map(h=><th key={h} title={h}>{h}</th>)}</tr></thead>
@@ -202,6 +202,7 @@ export function ExportDialog({sources,source,close,onSaved}:Props) {
      {existing&&<button onClick={()=>void update('export_remove')}><Trash2/>删除</button>}
    </div>}
    {hint&&<p role="status">{hint}</p>}
+   {p&&src.id==='detail'&&<p>明细按输入顺序展开，重复关键词会重复列出命中行。单次最多导出 200 万行。</p>}
    {!!p?.stale&&<p>含 {p.stale} 条旧版记录，请核实来源状态。</p>}
    {(error||table?.problem||!sources.length)&&<div className="line"><p className="error grow" role="alert">{error||table?.problem||'请先选择要导出的数据'}</p>{error&&<button disabled={!!busy} onClick={()=>reload(tick+1)}>重新预览</button>}</div>}
    <div className="line">

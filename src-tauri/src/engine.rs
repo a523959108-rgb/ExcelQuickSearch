@@ -469,10 +469,15 @@ fn scan(
     db: &Path,
     add: Option<&Path>,
     force: bool,
+    events: &[std::path::PathBuf],
     progress: impl Fn(usize, usize, &str),
 ) -> Fallible<Stats> {
     let mut c = open(db)?;
     let task = ticket();
+    let changed: HashSet<String> = events
+        .iter()
+        .map(|p| key(&canonical_path(p).unwrap_or_else(|_| p.to_string_lossy().into_owned())))
+        .collect();
     let pref = manage::prefs(&c)?;
     let excluded: HashSet<String> = manage::excluded(&c)?;
     if let Some(path) = add {
@@ -595,7 +600,7 @@ fn scan(
                 c.last_insert_rowid()
             }
         };
-        match ingest(&mut c, id, path, force, None, task) {
+        match ingest(&mut c, id, path, force || changed.contains(&k), None, task) {
             Ok(true) => updated += 1,
             Ok(false) => skipped += 1,
             Err(e) => {
@@ -613,10 +618,18 @@ fn scan(
 }
 
 pub fn rebuild(db: &Path, progress: impl Fn(usize, usize, &str)) -> Res<Stats> {
-    scan(db, None, true, progress).map_err(err)
+    scan(db, None, true, &[], progress).map_err(err)
 }
+pub fn sync_changed(
+    db: &Path,
+    changed: &[std::path::PathBuf],
+    progress: impl Fn(usize, usize, &str),
+) -> Res<Stats> {
+    scan(db, None, false, changed, progress).map_err(err)
+}
+
 pub fn sync(db: &Path, add: Option<&Path>, progress: impl Fn(usize, usize, &str)) -> Res<Stats> {
-    scan(db, add, false, progress).map_err(err)
+    scan(db, add, false, &[], progress).map_err(err)
 }
 
 pub fn search(db: &Path, query: &str, offset: usize, limit: usize) -> Res<Page> {
@@ -641,6 +654,20 @@ pub fn pin(db: &Path, row_id: i64) -> Res<()> {
 pub fn unpin(db: &Path, pin_id: i64) -> Res<()> {
     command(db, "delete", json!({"kind":"pin","ids":[pin_id]})).map(|_| ())
 }
+pub fn visit_selected(
+    db: &Path,
+    args: &Value,
+    visit: &mut dyn FnMut(Hit) -> Result<(), String>,
+) -> Res<()> {
+    let mut c = open(db).map_err(err)?;
+    let tx = c.transaction().map_err(err)?;
+    let (_, hits) = result::run_with(&tx, args, "select", Some(visit)).map_err(err)?;
+    for hit in hits {
+        visit(hit)?;
+    }
+    Ok(())
+}
+
 pub fn selected(db: &Path, args: Value) -> Res<Vec<Hit>> {
     let mut c = open(db).map_err(err)?;
     let tx = c.transaction().map_err(err)?;
@@ -655,7 +682,7 @@ fn exec(db: &Path, op: &str, args: &Value) -> Fallible<Value> {
         return Ok(Value::Null);
     }
     if op == "rebuild" {
-        return Ok(json!(scan(db, None, true, |_, _, _| {})?));
+        return Ok(json!(scan(db, None, true, &[], |_, _, _| {})?));
     }
     let mut c = open(db)?;
     revision(&c, args)?;
@@ -663,7 +690,7 @@ fn exec(db: &Path, op: &str, args: &Value) -> Fallible<Value> {
         "relocate" => {
             manage::dispatch(&mut c, op, args)?;
             drop(c);
-            Ok(json!(scan(db, None, false, |_, _, _| {})?))
+            Ok(json!(scan(db, None, false, &[], |_, _, _| {})?))
         }
         "get" | "set" | "workspaces" | "catalog" | "retry" | "toggle" | "rules" | "keys"
         | "preview" | "review" => manage::dispatch(&mut c, op, args),

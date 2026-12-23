@@ -18,11 +18,11 @@ Windows 本地表格检索、批量对账、图钉对照和带列头导出。数
 
 ### 限制
 
-公式读取已保存的缓存值。旧格式的合并、隐藏和数字样式需核对。加密 XLSX 的临时查阅仅限可见工作表共 10 万格，ET 转换需本机 WPS。原表定位依赖套件自动化接口及本机策略。对大范围命中先显示首批，再完成总数计算。大批量导出前需留足内存和磁盘。导出及剪贴板内容不会随库加密。
+公式读取已保存的缓存值。旧格式的合并、隐藏和数字样式需核对。加密 XLSX 的临时查阅仅限可见工作表共 10 万格，ET 转换需本机 WPS。原表定位依赖套件自动化接口及本机策略。对大范围命中先显示首批，再完成总数计算。按输入顺序展开的对账明细一次最多导出 200 万行。大批量排序、矩形选区及导出前需留足内存和磁盘。导出及剪贴板内容不会随库加密。
 
 ## GitHub 云编译
 
-推送到 main 或发起指向它的 PR 会触发 [Windows x64 工作流](.github/workflows/windows.yml)，仅文档变化除外。可从 [Actions](https://github.com/a523959108-rgb/ExcelQuickSearch/actions/workflows/windows.yml) 手动运行。工作流核对数据契约和样表，构建 Tauri 桌面程序，执行 Rust 测试和实际 EXE 的 `--self-test`。再生成百万行测试数据，分别验证普通与加密库。通过后上传程序、安装包、便携包、构建号和 SHA-256 清单。
+推送到 main 或发起指向它的 PR 会触发 [Windows x64 工作流](.github/workflows/windows.yml)，仅文档变化除外。可从 [Actions](https://github.com/a523959108-rgb/ExcelQuickSearch/actions/workflows/windows.yml) 手动运行。工作流核对数据契约和样表，构建 Tauri 桌面程序，执行 Rust 测试和实际 EXE 的 `--self-test`。再生成百万行测试数据，分别验证普通与加密库。另测 1,000 个未变文件跳过和导入单张 50 万行 XLSX 时的并发检索。通过后上传程序、安装包、便携包、构建号和 SHA-256 清单。
 
 ## 开发
 

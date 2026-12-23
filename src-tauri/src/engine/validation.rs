@@ -43,6 +43,20 @@ fn reconcile_and_detail_preserve_order() -> Res<()> {
         rows.iter().filter_map(|h| h.input_row).collect::<Vec<_>>(),
         [1, 1, 2, 4, 4, 5]
     );
+    let mut streamed = Vec::new();
+    visit_selected(&db, &a, &mut |h| {
+        streamed.push(h);
+        Ok(())
+    })?;
+    assert_eq!(
+        streamed
+            .iter()
+            .map(|h| (&h.id, &h.matched_keywords, h.input_row, &h.values))
+            .collect::<Vec<_>>(),
+        rows.iter()
+            .map(|h| (&h.id, &h.matched_keywords, h.input_row, &h.values))
+            .collect::<Vec<_>>()
+    );
     a["offset"] = 2.into();
     a["limit"] = 2.into();
     let page = command(&db, "batch", a.clone())?;
@@ -429,4 +443,155 @@ fn syntax_preserves_quoted_literals_and_reports_positions() {
         .unwrap_err()
         .contains("第 6 个字符"));
     assert!(Query::parse("云岚 \"").unwrap_err().contains("第 4 个字符"));
+}
+
+#[test]
+fn targeted_write_with_identical_metadata_only_refreshes_one_source() -> Res<()> {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("一.csv");
+    let b = tmp.path().join("二.csv");
+    fs::write(&a, "标识,状态\nA-001,生效\n").unwrap();
+    fs::copy(&a, &b).unwrap();
+    let (_dir, db) = database(tmp.path());
+    let time = a.metadata().unwrap().modified().unwrap();
+    fs::write(&a, "标识,状态\nA-002,生效\n").unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&a)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+    assert_eq!(sync(&db, None, noop)?.skipped, 2);
+    let s = sync_changed(&db, &[a], noop)?;
+    assert_eq!((s.updated, s.skipped), (1, 1));
+    assert_eq!(search(&db, "A-002", 0, 20)?.items.len(), 1);
+    assert_eq!(search(&db, "A-001", 0, 20)?.items.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn wrong_relocation_is_atomic() -> Res<()> {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("原目录");
+    let b = tmp.path().join("相似目录");
+    fs::create_dir(&a).unwrap();
+    fs::create_dir(&b).unwrap();
+    fs::write(a.join("1.csv"), "标识,状态\nA-001,生效\n").unwrap();
+    fs::write(a.join("2.csv"), "标识,状态\nB-001,生效\n").unwrap();
+    let (_dir, db) = database(&a);
+    let root = stats(&db)?.roots.remove(0);
+    let h = search(&db, "A-001", 0, 1)?.items.remove(0);
+    pin(&db, h.id)?;
+    fs::copy(a.join("1.csv"), b.join("1.csv")).unwrap();
+    let args = json!({"id":root.id,"path":b});
+    for i in 0..2 {
+        if i == 1 {
+            fs::write(b.join("2.csv"), "标识,状态\nC-001,生效\n").unwrap();
+        }
+        assert!(command(&db, "relocate", args.clone()).is_err());
+        assert_eq!(stats(&db)?.roots[0].path, root.path);
+        assert_eq!(pins(&db)?[0].path, h.path);
+        assert_eq!(search(&db, "B-001", 0, 1)?.items.len(), 1);
+    }
+    fs::copy(a.join("2.csv"), b.join("2.csv")).unwrap();
+    command(&db, "relocate", args)?;
+    assert_ne!(pins(&db)?[0].path, h.path);
+    Ok(())
+}
+
+#[test]
+fn repeated_keys_are_bounded_before_exporting_any_detail() -> Res<()> {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("明细.csv");
+    let mut data = String::from("编号,字段\n");
+    for n in 1..=1001 {
+        data.push_str(&format!("{n},同一个词\n"));
+    }
+    fs::write(&a, data).unwrap();
+    let (_dir, db) = database(tmp.path());
+    let mut args = json!({"part":"detail","entries":vec!["同一个词";2000],"matchMode":"exact"});
+    let mut rows = 0;
+    let mut visit = |_: Hit| {
+        rows += 1;
+        Ok(())
+    };
+    let msg = visit_selected(&db, &args, &mut visit).unwrap_err();
+    assert!(msg.contains("200 万"));
+    args["inputRows"] = json!([71]);
+    visit_selected(&db, &args, &mut visit)?;
+    assert_eq!(rows, 1001);
+    Ok(())
+}
+
+#[test]
+#[ignore = "独立大表与目录压力测试"]
+fn large_workbook_while_searching() -> Res<()> {
+    let dir = tempfile::tempdir().map_err(err)?;
+    let db = dir.path().join("large.db");
+    let root = dir.path().join("单表与小文件");
+    fs::create_dir(&root).map_err(err)?;
+    for n in 0..1000 {
+        let csv = format!("合同号,客户\nHT{n:06},小表样本\n");
+        fs::write(root.join(format!("{n}.csv")), csv).map_err(err)?;
+    }
+    init(&db)?;
+    assert_eq!(sync(&db, Some(&root), noop)?.rows, 1000);
+    let t = Instant::now();
+    let report = sync(&db, None, noop)?;
+    eprintln!(
+        "1000 个未变文件 {:?} 跳过 {} 解析 {}",
+        t.elapsed(),
+        report.skipped,
+        report.updated
+    );
+    assert_eq!((report.skipped, report.updated), (1000, 0));
+    {
+        let mut wb = rust_xlsxwriter::Workbook::new();
+        let ws = wb.add_worksheet_with_constant_memory();
+        ws.write_string(0, 0, "合同号").map_err(err)?;
+        ws.write_string(0, 1, "客户").map_err(err)?;
+        for n in 1..=500_000 {
+            ws.write_string(n, 0, format!("XL{n:06}")).map_err(err)?;
+            ws.write_string(n, 1, "大表样本").map_err(err)?;
+        }
+        wb.save(root.join("large.xlsx")).map_err(err)?;
+    }
+    let t = Instant::now();
+    let (send, recv) = std::sync::mpsc::channel();
+    let (info, reads) = std::thread::scope(|scope| -> Res<_> {
+        let path = &db;
+        let task = scope.spawn(move || {
+            sync(path, None, |_, _, name| {
+                if name == "large.xlsx" {
+                    let _ = send.send(());
+                }
+            })
+        });
+        recv.recv_timeout(std::time::Duration::from_secs(60))
+            .map_err(err)?;
+        let mut reads = 0usize;
+        while !task.is_finished() && reads < 100 {
+            let hits = search(&db, "HT000500", 0, 10)?;
+            assert_eq!(hits.items.len(), 1);
+            reads += 1;
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        Ok((task.join().unwrap()?, reads))
+    })?;
+    eprintln!(
+        "单张 50 万行 XLSX 同步 {:?} 并发检索 {} 次",
+        t.elapsed(),
+        reads
+    );
+    assert!(reads > 0);
+    assert_eq!(
+        (info.skipped, info.updated, info.rows),
+        (1000, 1, 501000),
+        "{:?}",
+        info.issues
+    );
+    let hits = search(&db, "XL500000", 0, 10)?;
+    assert_eq!(hits.items.len(), 1);
+    assert_eq!(hits.items[0].row, 500_001);
+    Ok(())
 }

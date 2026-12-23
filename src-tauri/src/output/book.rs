@@ -64,8 +64,16 @@ struct Group {
     headers: Vec<String>,
     name: String,
     indices: Vec<usize>,
+    count: usize,
 }
+#[derive(Default)]
 struct Data {
+    index: HashMap<String, usize>,
+    source: Option<(PathBuf, Value, String)>,
+    total: usize,
+    stale: usize,
+    has_keywords: bool,
+    has_notes: bool,
     groups: Vec<Group>,
     rows: Vec<Record>,
 }
@@ -76,41 +84,69 @@ fn revision(db: &Path) -> Result<String> {
     })
     .map_err(err)
 }
-fn read(db: &Path, req: &mut Request) -> Result<Data> {
-    let rows = if let Some(args) = req.args.take() {
-        let hits = engine::selected(db, args)?;
-        hits.into_iter()
-            .map(|h| Record {
-                headers: h.headers,
-                values: h.values,
-                types: h.types,
-                meta: h.meta,
-                file: h.file,
-                sheet: h.sheet,
-                block: h.block,
-                first_col: h.first_col,
-                row: h.row,
-                state: h.state,
-                stale: h.stale,
-                input_row: h.input_row,
-                note: h.note,
-                matched_keywords: h.matched_keywords,
-                schema: h.schema,
-                group: 0,
-            })
-            .collect()
-    } else {
-        std::mem::take(&mut req.rows)
-    };
-    group(rows)
-}
-fn group(mut rows: Vec<Record>) -> Result<Data> {
-    if rows.is_empty() {
-        return Err("当前范围没有可导出的记录".into());
+fn from_hit(h: engine::Hit) -> Record {
+    Record {
+        headers: h.headers,
+        values: h.values,
+        types: h.types,
+        meta: h.meta,
+        file: h.file,
+        sheet: h.sheet,
+        block: h.block,
+        first_col: h.first_col,
+        row: h.row,
+        state: h.state,
+        stale: h.stale,
+        input_row: h.input_row,
+        note: h.note,
+        matched_keywords: h.matched_keywords,
+        schema: h.schema,
+        group: 0,
     }
-    let mut index = HashMap::new();
-    let mut groups: Vec<Group> = vec![];
-    for (n, r) in rows.iter_mut().enumerate() {
+}
+
+// A preview only retains the first six rows of each schema. The on-disk selection
+// is revisited for output, always against the same revision.
+fn read(db: &Path, req: &mut Request, ticket: u64) -> Result<Data> {
+    if let Some(args) = req.args.take() {
+        if args["part"] == "detail"
+            && (args["selection"]["cells"]
+                .as_object()
+                .is_some_and(|x| !x.is_empty())
+                || args["selection"]["ranges"]
+                    .as_array()
+                    .is_some_and(|x| !x.is_empty()))
+        {
+            return Err("按序明细请使用整行范围，单元格选区请改选结果导出".into());
+        }
+        let mut data = Data::default();
+        engine::visit_selected(db, &args, &mut |hit| {
+            writing(ticket)?;
+            data.ingest(from_hit(hit), true)
+        })?;
+        data.source = Some((db.to_path_buf(), args, req.stamp.clone()));
+        data.finish()
+    } else {
+        group(std::mem::take(&mut req.rows))
+    }
+}
+fn group(rows: Vec<Record>) -> Result<Data> {
+    let mut data = Data::default();
+    for row in rows {
+        data.ingest(row, false)?;
+    }
+    data.finish()
+}
+impl Data {
+    fn finish(self) -> Result<Self> {
+        if self.total == 0 {
+            return Err("当前范围没有可导出的记录".into());
+        }
+        Ok(self)
+    }
+    fn ingest(&mut self, mut r: Record, sample: bool) -> Result<()> {
+        let index = &mut self.index;
+        let groups = &mut self.groups;
         if r.headers.is_empty() || r.headers.len() != r.values.len() {
             return Err("选区中的字段数量与列头不一致，请刷新重选".into());
         }
@@ -131,6 +167,7 @@ fn group(mut rows: Vec<Record>) -> Result<Data> {
                 name,
                 headers: r.headers.clone(),
                 indices: vec![],
+                count: 0,
             });
             groups.len() - 1
         });
@@ -143,15 +180,57 @@ fn group(mut rows: Vec<Record>) -> Result<Data> {
                 }
             }
         }
-        g.indices.push(n);
+
+        self.has_notes |= !r.note.is_empty();
+        self.has_keywords |= !r.matched_keywords.is_empty();
+        self.stale += usize::from(r.stale);
+        self.total += 1;
+        g.count += 1;
+        if !sample || g.indices.len() < 6 {
+            g.indices.push(self.rows.len());
+            self.rows.push(r);
+        }
+        Ok(())
     }
-    Ok(Data { groups, rows })
+
+    fn visit(&self, ticket: u64, mut write: impl FnMut(&Record) -> Result<()>) -> Result<()> {
+        if let Some((db, args, stamp)) = &self.source {
+            let mut counts = vec![0; self.groups.len()];
+            engine::visit_selected(db, args, &mut |hit| {
+                writing(ticket)?;
+                let mut record = from_hit(hit);
+                let key = if record.schema.is_empty() {
+                    json!(record.headers).to_string()
+                } else {
+                    std::mem::take(&mut record.schema)
+                };
+                record.group = *self.index.get(&key).ok_or("表头已变化，请重新预览")?;
+                counts[record.group] += 1;
+                if counts[record.group] > self.groups[record.group].count {
+                    return Err("结果已变化，请重新预览".into());
+                }
+                write(&record)
+            })?;
+            if *stamp != revision(db)? {
+                return Err("索引已变化，请重新预览后保存".into());
+            }
+            if counts.iter().zip(&self.groups).any(|(&n, g)| n != g.count) {
+                return Err("结果已变化，请重新预览".into());
+            }
+        } else {
+            for r in &self.rows {
+                writing(ticket)?;
+                write(r)?;
+            }
+        }
+        Ok(())
+    }
 }
 pub(crate) fn command(db: &Path, op: &str, args: Value) -> Result<Value> {
     match op {
         "export_progress" => Ok(json!(WRITTEN.load(Ordering::Relaxed))),
         "export_cancel" => {
-            CANCEL.fetch_add(1, Ordering::AcqRel);
+            cancel_export();
             engine::cancel_all();
             Ok(Value::Null)
         }
@@ -159,14 +238,14 @@ pub(crate) fn command(db: &Path, op: &str, args: Value) -> Result<Value> {
             let ticket = CANCEL.load(Ordering::Acquire);
             WRITTEN.store(0, Ordering::Relaxed);
             let stamp = revision(db)?;
-            let data = read(db, &mut serde_json::from_value(args).map_err(err)?)?;
+            let data = read(db, &mut serde_json::from_value(args).map_err(err)?, ticket)?;
             writing(ticket)?;
             if revision(db)? != stamp {
                 return Err("索引已变化，请重新预览".into());
             }
             let groups:Vec<_>=data.groups.iter().map(|g|{
                 let sample:Vec<_>=g.indices.iter().take(6).map(|&n|&data.rows[n]).collect();
-                json!({"id":g.id,"name":g.name,"headers":g.headers,"count":g.indices.len(),"sample":sample})
+                json!({"id":g.id,"name":g.name,"headers":g.headers,"count":g.count,"sample":sample})
             }).collect();
             let first: Vec<_> = data
                 .rows
@@ -175,9 +254,9 @@ pub(crate) fn command(db: &Path, op: &str, args: Value) -> Result<Value> {
                 .map(|r| json!({"record":r,"group":data.groups[r.group].id}))
                 .collect();
             Ok(
-                json!({"stamp":stamp,"groups":groups,"total":data.rows.len(),"first":first,
-                "hasKeywords":data.rows.iter().any(|r|!r.matched_keywords.is_empty()),
-                "hasNotes":data.rows.iter().any(|r|!r.note.is_empty()),"stale":data.rows.iter().filter(|r|r.stale).count()}),
+                json!({"stamp":stamp,"groups":groups,"total":data.total,"first":first,
+                "hasKeywords":data.has_keywords,
+                "hasNotes":data.has_notes,"stale":data.stale}),
             )
         }
         "export_templates" | "export_save" | "export_remove" => {
@@ -212,14 +291,23 @@ pub(crate) fn command(db: &Path, op: &str, args: Value) -> Result<Value> {
         _ => Err("无法识别导出操作".into()),
     }
 }
+pub fn cancel_export() {
+    CANCEL.fetch_add(1, Ordering::AcqRel);
+}
+pub fn export_ticket() -> u64 {
+    CANCEL.load(Ordering::Acquire)
+}
 pub fn export_book(db: &Path, path: &Path, request: Value) -> Result<usize> {
-    let ticket = CANCEL.load(Ordering::Acquire);
+    export_with_ticket(db, path, request, export_ticket())
+}
+pub fn export_with_ticket(db: &Path, path: &Path, request: Value, ticket: u64) -> Result<usize> {
+    writing(ticket)?;
     WRITTEN.store(0, Ordering::Relaxed);
     let mut req: Request = serde_json::from_value(request).map_err(err)?;
     if req.stamp != revision(db)? {
         return Err("索引已变化，请重新预览后保存".into());
     }
-    let data = read(db, &mut req)?;
+    let data = read(db, &mut req, ticket)?;
     if req.stamp != revision(db)? {
         return Err("索引已变化，请重新预览后保存".into());
     }
@@ -227,7 +315,7 @@ pub fn export_book(db: &Path, path: &Path, request: Value) -> Result<usize> {
         return Err("导出文件类型与预览不符".into());
     }
     publish(path, &data, &req.settings, ticket, Some(db))?;
-    Ok(data.rows.len())
+    Ok(data.total)
 }
 pub(super) fn simple(
     path: &Path,
@@ -258,7 +346,7 @@ pub(super) fn simple(
 struct Sheet {
     name: String,
     headers: Vec<String>,
-    indices: Vec<usize>,
+    count: usize,
     // Physical output position -> source field, by original schema.
     mapping: HashMap<usize, Vec<Option<String>>>,
     extras: Vec<String>,
@@ -349,16 +437,13 @@ fn plan(data: &Data, settings: &Settings) -> Result<Vec<Sheet>> {
             }
             headers.push(title)
         }
-        let (raw, indices) = if settings.merged {
-            (
-                settings.merged_name.as_str(),
-                (0..data.rows.len()).collect::<Vec<_>>(),
-            )
+        let (raw, count) = if settings.merged {
+            (settings.merged_name.as_str(), data.total)
         } else {
             let g = &data.groups[group[0]];
             (
                 settings.names.get(&g.id).unwrap_or(&g.name).as_str(),
-                g.indices.clone(),
+                g.count,
             )
         };
         let limit = if settings.format == "xlsx" {
@@ -366,11 +451,11 @@ fn plan(data: &Data, settings: &Settings) -> Result<Vec<Sheet>> {
         } else {
             usize::MAX
         };
-        for chunk in indices.chunks(limit) {
+        for chunk in (0..count).step_by(limit) {
             sheets.push(Sheet {
                 name: unique_name(raw, &mut names),
                 headers: headers.clone(),
-                indices: chunk.to_vec(),
+                count: (count - chunk).min(limit),
                 mapping: mapping.clone(),
                 extras: settings.extras.clone(),
             });
@@ -437,24 +522,36 @@ fn writing(ticket: u64) -> Result<()> {
         Ok(())
     }
 }
-fn csv_file(file: &mut File, data: &Data, s: &Sheet, ticket: u64) -> Result<()> {
-    file.write_all(b"\xef\xbb\xbf").map_err(err)?;
-    let mut w = csv::WriterBuilder::new()
-        .terminator(csv::Terminator::CRLF)
-        .from_writer(file);
-    w.write_record(s.headers.iter().map(|h| literal(h).into_owned()))
-        .map_err(err)?;
-    for &n in &s.indices {
-        writing(ticket)?;
-        WRITTEN.fetch_add(1, Ordering::Relaxed);
-        w.write_record(
-            s.values(&data.rows[n])
-                .iter()
-                .map(|c| literal(&c.text).into_owned()),
-        )
-        .map_err(err)?;
+fn csv_files(
+    files: &mut [(NamedTempFile, PathBuf)],
+    data: &Data,
+    sheets: &[Sheet],
+    ticket: u64,
+) -> Result<()> {
+    let mut writers = Vec::new();
+    for ((tmp, _), s) in files.iter_mut().zip(sheets) {
+        let file = tmp.as_file_mut();
+        file.write_all(b"\xef\xbb\xbf").map_err(err)?;
+        let mut w = csv::WriterBuilder::new()
+            .terminator(csv::Terminator::CRLF)
+            .from_writer(file);
+        w.write_record(s.headers.iter().map(|h| literal(h).into_owned()))
+            .map_err(err)?;
+        writers.push(w);
     }
-    w.flush().map_err(err)
+    data.visit(ticket, |row| {
+        let i = if sheets.len() == 1 { 0 } else { row.group };
+        let values = sheets[i].values(row);
+        writers[i]
+            .write_record(values.iter().map(|c| literal(&c.text).into_owned()))
+            .map_err(err)?;
+        WRITTEN.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    })?;
+    for mut w in writers {
+        w.flush().map_err(err)?;
+    }
+    Ok(())
 }
 fn xlsx(
     file: &mut File,
@@ -473,7 +570,97 @@ fn xlsx(
     let percent = Format::new().set_num_format("0.00%");
     let date = Format::new().set_num_format("yyyy-mm-dd");
     let datetime = Format::new().set_num_format("yyyy-mm-dd hh:mm:ss");
-    for s in sheets {
+
+    let mut all_widths: Vec<Vec<usize>> =
+        sheets.iter().map(|s| vec![10; s.headers.len()]).collect();
+    let mut write = |ws: &mut rust_xlsxwriter::Worksheet,
+                     index: usize,
+                     i: usize,
+                     row: Vec<Cell<'_>>|
+     -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let widths = &mut all_widths[index];
+        let s = &sheets[index];
+        writing(ticket)?;
+        if i > 0 {
+            WRITTEN.fetch_add(1, Ordering::Relaxed);
+        }
+        for (j, c) in row.iter().enumerate() {
+            let v = c.text.as_ref();
+            if v.encode_utf16().count() > 32767 {
+                return Err(format!(
+                    "「{}」的 {}{} 超过 32,767 字符，请缩短内容或导出 CSV",
+                    s.name,
+                    letters(j as u32 + 1),
+                    i + 1
+                )
+                .into());
+            }
+            let w = v
+                .lines()
+                .map(|line| {
+                    line.chars()
+                        .map(|c| if c.is_ascii() { 1 } else { 2 })
+                        .sum::<usize>()
+                })
+                .max()
+                .unwrap_or(0);
+            widths[j] = widths[j].max((w + if i == 0 { 4 } else { 2 }).min(50));
+            let r = i as u32;
+            let col = j as u16;
+            let digits = v.trim();
+            let code = digits.bytes().all(|b| b.is_ascii_digit())
+                && (digits.len() >= 11 || digits.starts_with('0') && digits.len() > 1);
+            if i == 0 {
+                ws.write_string_with_format(r, col, v, &head)?;
+                continue;
+            }
+            if !code {
+                if matches!(c.kind, "number" | "percent") {
+                    let raw = if c.kind == "percent" {
+                        c.raw.unwrap_or(v)
+                    } else {
+                        v
+                    };
+                    if let Ok(n) = raw.parse::<f64>() {
+                        if n.is_finite() {
+                            ws.write_number_with_format(
+                                r,
+                                col,
+                                n,
+                                if c.kind == "percent" {
+                                    &percent
+                                } else {
+                                    &number
+                                },
+                            )?;
+                            continue;
+                        }
+                    }
+                } else if matches!(c.kind, "date" | "datetime") {
+                    if let Ok(dt) = ExcelDateTime::parse_from_str(v) {
+                        ws.write_datetime_with_format(
+                            r,
+                            col,
+                            &dt,
+                            if c.kind == "date" { &date } else { &datetime },
+                        )?;
+                        continue;
+                    }
+                } else if c.kind == "boolean" {
+                    if let Ok(b) = v.to_lowercase().parse::<bool>() {
+                        ws.write_boolean_with_format(r, col, b, &number)?;
+                        continue;
+                    }
+                }
+            }
+            ws.write_string_with_format(r, col, v, &text)?;
+        }
+
+        Ok(())
+    };
+    let mut active = vec![0; data.groups.len()];
+    let mut counts = vec![0; sheets.len()];
+    for (index, s) in sheets.iter().enumerate() {
         if s.headers.len() > 16384 {
             return Err(format!(
                 "工作表「{}」有 {} 列，超过 16,384 列",
@@ -485,8 +672,7 @@ fn xlsx(
         let ws = wb.add_worksheet_with_constant_memory();
         ws.set_name(&s.name)?;
         ws.set_freeze_panes(1, 0)?;
-        ws.autofilter(0, 0, s.indices.len() as u32, (s.headers.len() - 1) as u16)?;
-        let mut widths = vec![10; s.headers.len()];
+        ws.autofilter(0, 0, s.count as u32, (s.headers.len() - 1) as u16)?;
         let headers = s
             .headers
             .iter()
@@ -495,86 +681,29 @@ fn xlsx(
                 ..Cell::default()
             })
             .collect::<Vec<_>>();
-        for (i, row) in std::iter::once(headers)
-            .chain(s.indices.iter().map(|&n| s.values(&data.rows[n])))
-            .enumerate()
-        {
-            writing(ticket)?;
-            if i > 0 {
-                WRITTEN.fetch_add(1, Ordering::Relaxed);
-            }
-            for (j, c) in row.iter().enumerate() {
-                let v = c.text.as_ref();
-                if v.encode_utf16().count() > 32767 {
-                    return Err(format!(
-                        "「{}」的 {}{} 超过 32,767 字符，请缩短内容或导出 CSV",
-                        s.name,
-                        letters(j as u32 + 1),
-                        i + 1
-                    )
-                    .into());
-                }
-                let w = v
-                    .lines()
-                    .map(|line| {
-                        line.chars()
-                            .map(|c| if c.is_ascii() { 1 } else { 2 })
-                            .sum::<usize>()
-                    })
-                    .max()
-                    .unwrap_or(0);
-                widths[j] = widths[j].max((w + if i == 0 { 4 } else { 2 }).min(50));
-                let r = i as u32;
-                let col = j as u16;
-                let digits = v.trim();
-                let code = digits.bytes().all(|b| b.is_ascii_digit())
-                    && (digits.len() >= 11 || digits.starts_with('0') && digits.len() > 1);
-                if i == 0 {
-                    ws.write_string_with_format(r, col, v, &head)?;
-                    continue;
-                }
-                if !code {
-                    if matches!(c.kind, "number" | "percent") {
-                        let raw = if c.kind == "percent" {
-                            c.raw.unwrap_or(v)
-                        } else {
-                            v
-                        };
-                        if let Ok(n) = raw.parse::<f64>() {
-                            if n.is_finite() {
-                                ws.write_number_with_format(
-                                    r,
-                                    col,
-                                    n,
-                                    if c.kind == "percent" {
-                                        &percent
-                                    } else {
-                                        &number
-                                    },
-                                )?;
-                                continue;
-                            }
-                        }
-                    } else if matches!(c.kind, "date" | "datetime") {
-                        if let Ok(dt) = ExcelDateTime::parse_from_str(v) {
-                            ws.write_datetime_with_format(
-                                r,
-                                col,
-                                &dt,
-                                if c.kind == "date" { &date } else { &datetime },
-                            )?;
-                            continue;
-                        }
-                    } else if c.kind == "boolean" {
-                        if let Ok(b) = v.to_lowercase().parse::<bool>() {
-                            ws.write_boolean_with_format(r, col, b, &number)?;
-                            continue;
-                        }
-                    }
-                }
-                ws.write_string_with_format(r, col, v, &text)?;
+
+        write(ws, index, 0, headers)?;
+    }
+    // Successive sheets for the same schema are XLSX overflow segments.
+    for (index, s) in sheets.iter().enumerate().rev() {
+        for &g in s.mapping.keys() {
+            active[g] = index;
+        }
+    }
+    data.visit(ticket, |row| {
+        let mut index = active[row.group];
+        while counts[index] >= sheets[index].count {
+            index += 1;
+            if index >= sheets.len() {
+                return Err("结果已变化，请重新预览".into());
             }
         }
+        active[row.group] = index;
+        counts[index] += 1;
+        let ws = wb.worksheet_from_index(index).map_err(err)?;
+        write(ws, index, counts[index], sheets[index].values(row)).map_err(err)
+    })?;
+    for (ws, widths) in wb.worksheets_mut().iter_mut().zip(all_widths) {
         for (j, w) in widths.into_iter().enumerate() {
             ws.set_column_width(j as u16, w as f64)?;
         }
@@ -604,7 +733,7 @@ fn publish(
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     let sheets = plan(data, settings)?;
     let mut files = vec![];
-    for (i, sheet) in sheets.iter().enumerate() {
+    for i in 0..sheets.len() {
         writing(ticket)?;
         let target = if i == 0 {
             path.to_path_buf()
@@ -617,18 +746,19 @@ fn publish(
                 target.display()
             ));
         }
-        let mut tmp =
-            NamedTempFile::new_in(parent).map_err(|e| format!("无法创建临时文件，{e}"))?;
-        if fmt == "csv" {
-            csv_file(tmp.as_file_mut(), data, sheet, ticket)?
-        } else {
-            xlsx(tmp.as_file_mut(), data, &sheets, ticket).map_err(err)?
-        }
-        tmp.as_file_mut().sync_all().map_err(err)?;
+        let tmp = NamedTempFile::new_in(parent).map_err(|e| format!("无法创建临时文件，{e}"))?;
         files.push((tmp, target));
         if fmt == "xlsx" {
             break;
         }
+    }
+    if fmt == "csv" {
+        csv_files(&mut files, data, &sheets, ticket)?;
+    } else {
+        xlsx(files[0].0.as_file_mut(), data, &sheets, ticket).map_err(err)?;
+    }
+    for (tmp, _) in &files {
+        tmp.as_file().sync_all().map_err(err)?;
     }
     writing(ticket)?;
     if let Some(db) = db.filter(|_| files.len() > 1) {
@@ -653,6 +783,12 @@ fn publish(
     }
     let mut published: Vec<PathBuf> = vec![];
     for (tmp, target) in files {
+        if let Err(e) = writing(ticket) {
+            for p in published {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(e);
+        }
         if let Err(e) = tmp.persist_noclobber(&target) {
             for p in published {
                 let _ = std::fs::remove_file(p);
@@ -669,6 +805,20 @@ mod tests {
     use super::*;
     use crate::parser;
 
+    #[test]
+    fn cancelled_save_dialog_cannot_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("cancelled.xlsx");
+        let err = export_with_ticket(
+            &tmp.path().join("a.db"),
+            &path,
+            Value::Null,
+            export_ticket().wrapping_add(1),
+        )
+        .unwrap_err();
+        assert!(err.contains("已取消"));
+        assert!(!path.exists());
+    }
     #[test]
     fn full_export_workflow() {
         let tmp = tempfile::tempdir().unwrap();
@@ -755,6 +905,47 @@ mod tests {
             assert!(name.encode_utf16().count() <= 31)
         }
         assert_eq!(used.len(), 4);
+    }
+
+    #[test]
+    fn repeated_inputs_are_bounded_before_expansion() -> Result<()> {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("sample.db");
+        let folder = tmp.path().join("inputs");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(
+            folder.join("data.csv"),
+            format!(
+                "编号,区域\n{}",
+                (1..=1001)
+                    .map(|n| format!("{n},华东\n"))
+                    .collect::<String>()
+            ),
+        )
+        .unwrap();
+        engine::init(&db)?;
+        engine::sync(&db, Some(&folder), |_, _, _| {})?;
+        let mut args = json!({"entries":vec!["华东";2000],"part":"detail","columnFilter":"区域","mode":"reconcile",
+            "matchMode":"exact","returnColumns":["编号"],"selection":{"all":true}});
+        let msg = command(&db, "export_preview", json!({"args":args})).unwrap_err();
+        assert!(msg.contains("分批导出"), "{msg}");
+        args["entries"] = json!(["华东", "未命中", "华东"]);
+        let mut req: Request = serde_json::from_value(json!({"args":args})).unwrap();
+        let data = read(&db, &mut req, CANCEL.load(Ordering::Acquire))?;
+        assert_eq!(data.total, 2002);
+        assert_eq!(data.rows.len(), 6);
+        let path = tmp.path().join("核对.csv");
+        let n = export_book(
+            &db,
+            &path,
+            json!({"args":args,"stamp":revision(&db)?,"format":"csv",
+            "settings":{"format":"csv","extras":["原序号","命中关键词"]}}),
+        )?;
+        assert_eq!(n, 2002);
+        let text = std::fs::read_to_string(path).unwrap();
+        assert_eq!(text.lines().nth(1001), Some("1001,华东,1,华东"));
+        assert_eq!(text.lines().nth(1002), Some("1,华东,3,华东"));
+        Ok(())
     }
     #[test]
     fn live_selection_exports_filtered_rows_beyond_first_page() -> Result<()> {

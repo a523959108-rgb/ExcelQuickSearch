@@ -78,6 +78,8 @@ jobs:
             cargo test --manifest-path src-tauri/Cargo.toml --release --features custom-protocol --locked --lib engine::validation::million_rows -- --ignored --exact --nocapture
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
+      - name: Check 1000 unchanged files and search during a 500000-row XLSX import
+        run: cargo test --manifest-path src-tauri/Cargo.toml --release --features custom-protocol --locked --lib engine::validation::large_workbook_while_searching -- --ignored --exact --nocapture
       - name: Prepare downloads
         run: |
           $setup = @(Get-ChildItem 'src-tauri/target/release/bundle/nsis/*-setup.exe')
@@ -92,7 +94,9 @@ jobs:
           Copy-Item package portable -Recurse
           Remove-Item "portable/$prefix-setup.exe"
           New-Item -ItemType File -Path portable/portable.flag | Out-Null
-          Copy-Item samples portable/ -Recurse -Exclude '*.py'
+          Copy-Item samples portable/ -Recurse
+          Get-ChildItem portable/samples -File -Recurse -Filter '*.py' | Remove-Item
+          if (Get-ChildItem portable/samples -File -Recurse -Include *.py,*.db,*.ps1,*.bat,*.cmd,*.exe) { throw 'Unexpected file in sample package' }
           Compress-Archive -Path portable/* -DestinationPath "package/$prefix-portable.zip"
           Get-ChildItem package/* -Include *.exe,*.zip | Sort-Object Name | ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash)  $($_.Name)" } | Set-Content package/SHA256SUMS.txt -Encoding ascii
       - uses: actions/upload-artifact@v6

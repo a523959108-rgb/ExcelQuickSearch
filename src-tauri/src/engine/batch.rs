@@ -128,6 +128,37 @@ impl Batch {
         }
         true
     }
+    pub fn visit_detail(
+        &self,
+        a: &Value,
+        mut visit: impl FnMut(i64, usize, &str) -> Fallible<()>,
+    ) -> Fallible<()> {
+        let input_filter = list(&a["inputRows"]);
+        let table = self.detail.as_ref().ok_or("未生成明细")?;
+        let groups = self
+            .positions
+            .iter()
+            .enumerate()
+            .filter_map(|(j, p)| {
+                let n = j + 1;
+                if !input_filter.is_empty()
+                    && !input_filter.iter().any(|v| v.as_u64() == Some(n as u64))
+                {
+                    return None;
+                }
+                p.map(|i| (n, i))
+            })
+            .collect::<Vec<_>>();
+        if groups.iter().map(|(_, i)| table[*i].len()).sum::<usize>() > 2_000_000 {
+            return Err("按序明细超过 200 万行，请拆分关键词或缩小查询范围后分批导出".into());
+        }
+        for (row, i) in groups {
+            for &id in &table[i] {
+                visit(id as i64, row, &self.original[i])?;
+            }
+        }
+        Ok(())
+    }
     pub fn finish(
         self,
         reply: &mut Value,

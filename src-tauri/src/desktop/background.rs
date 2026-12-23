@@ -5,7 +5,7 @@ use std::sync::mpsc;
 pub(super) fn roots(db: &Path) -> Res<Vec<PathBuf>> {
     let c = database::connect(db)?;
     let mut q = c
-        .prepare("SELECT root_path FROM workspaces WHERE enabled=1")
+        .prepare("SELECT root_path FROM workspaces WHERE enabled=1 ORDER BY id")
         .map_err(err)?;
     let paths = q
         .query_map([], |r| r.get::<_, String>(0).map(PathBuf::from))
@@ -125,6 +125,7 @@ pub(super) fn start(app: AppHandle) {
         let mut watcher = None;
         let mut last = u64::MAX;
         let mut due = None;
+        let mut changed = std::collections::HashSet::<PathBuf>::new();
         let mut checked = Instant::now();
         let mut saved = Instant::now();
         loop {
@@ -133,6 +134,7 @@ pub(super) fn start(app: AppHandle) {
             let settings = lib.settings.lock().unwrap().clone();
             if generation != last {
                 watcher.take();
+                changed.clear();
                 due = None;
                 last = generation;
                 checked = Instant::now();
@@ -147,7 +149,11 @@ pub(super) fn start(app: AppHandle) {
                     let make =
                         notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
                             if event.as_ref().map(relevant).unwrap_or(true) {
-                                let _ = send.send((generation, event.is_err()));
+                                let _ = send.send((
+                                    generation,
+                                    event.is_err(),
+                                    event.map(|e| e.paths).unwrap_or_default(),
+                                ));
                             }
                         });
                     if let Ok(mut w) = make {
@@ -162,10 +168,11 @@ pub(super) fn start(app: AppHandle) {
                     }
                 }
             }
-            while let Ok((g, failed)) = rx.try_recv() {
+            while let Ok((g, failed, paths)) = rx.try_recv() {
                 if g != last {
                     continue;
                 }
+                changed.extend(paths);
                 if failed {
                     notify_error(&app, "目录监听中断，将定期比对文件")
                 }
@@ -182,11 +189,16 @@ pub(super) fn start(app: AppHandle) {
                     if last != lib.watches.load(SeqCst) {
                         return Err(BUSY.into());
                     }
-                    engine::sync(db, None, progress(&app))
+                    engine::sync_changed(
+                        db,
+                        &changed.iter().cloned().collect::<Vec<_>>(),
+                        progress(&app),
+                    )
                 });
                 if matches!(&res,Err(e) if e==BUSY) {
                     continue;
                 }
+                changed.clear();
                 due = None;
                 checked = Instant::now();
                 match res {

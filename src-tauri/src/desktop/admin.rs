@@ -328,6 +328,7 @@ pub(super) fn lock(app: &AppHandle) {
     if lib.locking.swap(true, SeqCst) {
         return;
     }
+    output::cancel_export();
     engine::cancel_all();
     lib.generation.fetch_add(1, SeqCst);
     let _ = app.emit("library-locked", ());

@@ -90,8 +90,31 @@ function ResultGroup(p:Board&{anchors:Record<string,Anchor>}){
  const scroller=useRef<HTMLDivElement>(null),drag=useRef<Range>()
  const [range,draw]=useState<Range>()
  const [width,size]=useState(config.width??{})
- const allIds=()=>p.allIds?p.allIds(g):Promise.resolve(items.map(r=>r.id))
- const selected=new Set(choice.ids),all=items.every(h=>selected.has(h.id)),some=items.some(h=>selected.has(h.id))
+ const selected=new Set(choice.ids)
+ const token=p.page?.queryId
+ const partial=!!p.allIds&&(count>items.length||p.page?.total===null)
+ const cached=useRef<{token?:string;promise:Promise<number[]>}>()
+ const [members,storeMembers]=useState<{token?:string;ids:number[]}>()
+ function allIds(){
+  if(!p.allIds)return Promise.resolve(items.map(r=>r.id))
+  if(cached.current&&cached.current.token===token)return cached.current.promise
+  const promise=p.allIds(g)
+  cached.current={token,promise}
+  promise.then(ids=>{
+   if(cached.current?.promise===promise)storeMembers({token,ids})
+  },()=>{if(cached.current?.promise===promise)cached.current=undefined})
+  return promise
+ }
+ const ids=members&&members.token===token?members.ids:undefined
+ const shown=items.filter(h=>selected.has(h.id)).length
+ // A mixed visible page already proves partial selection. Consult all filtered
+ // group IDs only when choices outside this page could change the header.
+ const needGroup=partial&&selected.size>shown&&(shown===0||shown===items.length&&selected.size>=count)
+ useEffect(()=>{
+  if(needGroup&&!ids)void allIds().catch(e=>p.problem(String(e)))
+ },[needGroup,token])
+ const all=partial?!!ids&&ids.length>0&&ids.every(id=>selected.has(id)):shown===items.length
+ const some=shown>0||partial&&!!ids&&ids.some(id=>selected.has(id))
  const highlight=highlighter(query?.query??"")
  const virtual=useVirtualizer({count:items.length,getScrollElement:()=>scroller.current,estimateSize:()=>36,overscan:6})
  const virtualRows=virtual.getVirtualItems()
@@ -190,7 +213,7 @@ function ResultGroup(p:Board&{anchors:Record<string,Anchor>}){
   </section>)}</div>:<div ref={scroller} className="sheet">
    <table>
     <thead><tr>
-     <th className="lead"><input type="checkbox" aria-label="全选本组所有页面" checked={all&&choice.ids.length>=count} ref={node=>{if(node)node.indeterminate=some&&(!all||choice.ids.length<count)}} onChange={()=>exec(()=>whole())}/>原表位置</th>
+     <th className="lead"><input type="checkbox" aria-label="全选本组所有页面" checked={all} ref={node=>{if(node)node.indeterminate=some&&!all}} onChange={()=>exec(()=>whole())}/>原表位置</th>
      {sourceCol&&<th>来源文件 / 工作表 · 表块</th>}{batch&&<th>命中关键词</th>}{p.remove&&<th>备注</th>}
      {compact?<><th>来源文件</th><th>工作表 · 表块</th><th>命中摘要</th></>:columns.map(name=>{
       const sorted=query?.sort?.column===name,active=query?.filters?.some(r=>r.column===name&&r.group===g)
