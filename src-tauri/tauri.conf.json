@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "ExcelQuickSearch",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "identifier": "com.a523959108.eqs.preview",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -12,7 +12,7 @@
   "app": {
     "windows": [{
       "label": "main", "title": "ExcelQuickSearch · 本地表格检索",
-      "width": 1320, "height": 840, "minWidth": 1060, "minHeight": 700, "center": true
+      "width": 1320, "height": 840, "minWidth": 1024, "minHeight": 680, "center": true
     }],
     "security": {
       "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'; frame-src 'none'"

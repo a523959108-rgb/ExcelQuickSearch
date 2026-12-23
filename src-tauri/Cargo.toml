@@ -1,6 +1,6 @@
 [package]
 name = "excel-quick-search"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 publish = false
 
@@ -12,13 +12,20 @@ name = "ExcelQuickSearch"
 path = "src/main.rs"
 
 [dependencies]
+pinyin = "0.10"
+aho-corasick = "1"
+zeroize = "1"
+fs2 = "0.4"
+notify = "8"
+rayon = "1"
+chardetng = "0.1"
 calamine = { version = "0.31", features = ["dates"] }
 chrono = "0.4"
 csv = "1"
 encoding_rs = "0.8"
 quick-xml = "0.38"
-rusqlite = { version = "0.32", features = ["bundled"] }
-rust_xlsxwriter = "0.90"
+rusqlite = { version = "0.32", features = ["bundled-sqlcipher","backup"] }
+rust_xlsxwriter = { version = "0.90", features = ["constant_memory"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -27,13 +34,16 @@ walkdir = "2"
 zip = { version = "4", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-global-shortcut = "2"
+rusqlite = { version = "0.32", features = ["bundled-sqlcipher-vendored-openssl"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 clipboard-win = "5"
 
 [target.'cfg(windows)'.build-dependencies]
 tauri-build = "2"
+cc = "1"
 
 [features]
 custom-protocol = ["tauri/custom-protocol"]
