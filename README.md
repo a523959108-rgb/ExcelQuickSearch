@@ -2,6 +2,22 @@
 
 Windows 本地表格检索、批量对账、图钉对照和带列头导出。数据保存在本机，日常搜索和导出无需安装办公软件。以 Windows 11 x64 为主，支持调用 Excel 和 WPS 表格。
 
+## 0.5.0-beta.1 预览版
+
+[日常使用推荐 0.4.0 稳定版](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.4.0)。Beta 用于测试硬件加速和可选缓存。
+
+[下载便携包和样表](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.5.0-beta.1/ExcelQuickSearch-0.5.0-beta.1-x64-portable.zip) · [Beta 安装包](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.5.0-beta.1/ExcelQuickSearch-0.5.0-beta.1-x64-setup.exe) · [变更与校验值](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.5.0-beta.1)
+
+可与 0.4.0 稳定版并装。请解压到新目录，保留 `npu` 子目录，打开 `ExcelQuickSearchBeta.exe`，另建测试库。两版请勿共用正在使用的数据库。程序未签名，运行需要 WebView2。
+
+1. 用 `samples/07_主表筛选与机会点联查` 打开「左右联查 → 批量比对」。筛选北区后，选 A 主表「机会点编码」和 B 明细「机会点编/名称」。切换普通、多核 CPU 和 WebGPU，核对 3 行主表、4 条明细和实际耗时。默认多核 CPU，记住上次选择。GPU 只接收临时整数键，CPU 逐条核验。加密库、不可用的显卡或校验失败时用 CPU。小表使用显卡可能更慢。
+2. 在选择目标列时点「推荐对应列」，检查候选和理由。先在 CPU 上计算，可点「用 Intel NPU 试算」。使用本地 OpenVINO 模型，仅传入表头特征。需匹配的 Intel NPU 驱动和 VC++ 2015–2022 x64 运行库。若显示 CPU，请看回退原因。选择后才应用。
+3. 普通库可在「设置 → 计算与缓存」测试本机 Redis 后点「本次开启」。仅连接已有的 `127.0.0.1:6379` 服务，暂未支持认证，请勿为此关闭服务的认证。重复相同标准查询，观察底栏是否出现「Redis 命中」。Redis 默认关闭，软件不会安装后台服务。加密资料库不使用 Redis，可另建普通测试库试用。
+
+[十万行合成样表与核对清单](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.5.0-beta.1/ExcelQuickSearch-Beta-100k.zip)包含 A、B 两个 CSV 和参考答案。只添加解压后的 data 文件夹，按上述两列比对，未筛选时应展开 66,667 行，只筛主表北区后为 33,333 行。若已开启本机 Redis，可依次搜索 `分区:北区`、`分区:南区`、`分区:北区`，每次等到 50,000 行完整统计出现，120 秒内第三次查询可验证命中。仅一页的小结果可能不使用缓存。
+
+打开工作簿、首次建库及首屏速查仍走原有本地流程。可从「设置 → 诊断与日志」导出排错记录，反馈时请一并记录计算方式、显示的设备与耗时，先检查再分享。
+
 ## 试用 0.4.0
 
 - [便携包（含模拟样表）](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.4.0/ExcelQuickSearch-0.4.0-x64-portable.zip) · [安装包](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.4.0/ExcelQuickSearch-0.4.0-x64-setup.exe) · [发布记录和校验值](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.4.0)
