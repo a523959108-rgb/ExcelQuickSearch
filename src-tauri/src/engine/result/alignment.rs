@@ -74,7 +74,7 @@ pub(crate) fn align(c: &Connection, a: &Value) -> Fallible<Value> {
     let pref = manage::prefs(c)?;
     let target_key = linked::alignment_key(&left.headers[left.col], &right.headers[right.col]);
     let source_key = linked::alignment_key(&right.headers[right.col], &left.headers[left.col]);
-    let mut index: HashMap<String, (Vec<i64>, bool)> = HashMap::new();
+    let mut index: HashMap<String, (Vec<i64>, usize)> = HashMap::new();
     let mut bytes = 0usize;
     let mut target=c.prepare("SELECT id,json_extract(values_json,?2),CASE WHEN ?3 THEN cell_meta_json END FROM rows WHERE sheet_id=?1 ORDER BY excel_row_num")?;
     let mut data = target.query(params![right.id, format!("$[{}]", right.col), visible])?;
@@ -105,6 +105,8 @@ pub(crate) fn align(c: &Connection, a: &Value) -> Fallible<Value> {
         (0usize, 0usize, 0usize, 0usize, 0usize);
     let mut rows = source.query([left.id])?;
     let mut reply_bytes = 0usize;
+    let unique = yes(&a["uniqueTargets"]);
+    let (mut details, mut distinct) = (0usize, 0usize);
     while let Some(r) = rows.next()? {
         check(task)?;
         let mut h = read(r, true)?;
@@ -139,8 +141,16 @@ pub(crate) fn align(c: &Connection, a: &Value) -> Fallible<Value> {
             continue;
         }
         let ids: &[i64] = if let Some((ids, used)) = ids {
-            *used = true;
+            *used += 1;
+            details += n;
+            if *used == 1 {
+                distinct += n;
+            } else if unique {
+                continue;
+            }
             ids
+        } else if unique {
+            continue;
         } else {
             &[]
         };
@@ -166,8 +176,15 @@ pub(crate) fn align(c: &Connection, a: &Value) -> Fallible<Value> {
             );
         }
     }
+    // Only materialize source multiplicities for this page. Each matched
+    // run is counted across the entire filtered master, even on page one.
+    for item in &mut items {
+        let key = source_key(text(&item["left"][left.col]));
+        item["sourceCount"] = index.get(&key).map_or(0, |entry| entry.1).into();
+        item["key"] = key.into();
+    }
     let mut empty = vec![];
-    if yes(&a["hideEmpty"]) && index.values().any(|e| e.1) {
+    if yes(&a["hideEmpty"]) && index.values().any(|e| e.1 > 0) {
         // A nonempty cell on a later page must keep its column on page one.
         let mut candidates: Vec<_> = (0..right.headers.len()).collect();
         let mut scan =
@@ -179,7 +196,9 @@ pub(crate) fn align(c: &Connection, a: &Value) -> Fallible<Value> {
             let id = r.get::<_, i64>(0)?;
             if index
                 .get(&target_key(&values[right.col]))
-                .is_some_and(|(ids, used)| *used && (!visible || ids.binary_search(&id).is_ok()))
+                .is_some_and(|(ids, used)| {
+                    *used > 0 && (!visible || ids.binary_search(&id).is_ok())
+                })
             {
                 candidates.retain(|&i| values[i].trim().is_empty());
                 if candidates.is_empty() {
@@ -190,7 +209,7 @@ pub(crate) fn align(c: &Connection, a: &Value) -> Fallible<Value> {
         empty = candidates.into_iter().map(|i| &right.headers[i]).collect();
     }
     Ok(
-        json!({"items":items,"total":total,"one":one,"many":many,"none":none,"blank":blank,"empty":empty,
+        json!({"items":items,"total":total,"details":details,"distinct":distinct,"one":one,"many":many,"none":none,"blank":blank,"empty":empty,
         "revision":revision,"stale":left.stale||right.stale}),
     )
 }

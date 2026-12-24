@@ -14,7 +14,8 @@ import "./AlignmentEngine.css"
 type Pair=Report["items"][number]
 type State=Pair["status"]
 type Props={source:Source;targets:Source[];lookup:Lookup;query:Query;pref:UI;patch:Patch;revision:number;close:()=>void}
-const title={one:"一对一",many:"多条",none:"未匹配",blank:"主键空"}
+const title={one:"匹配单条",many:"匹配多条",none:"未匹配",blank:"主键空"}
+const relation=(p:Pair)=>p.count?(p.sourceCount>1?"多":"一")+"对"+(p.count>1?"多":"一"):title[p.status]
 const describe=(s:Source)=>s.file+" / "+s.sheet+" · "+s.block
 const path=(s:Source)=>s.path+"\n工作表　"+s.sheet+"　表块　"+s.block
 const ref=(s:Source,column:string)=>({fileId:s.fileId,sheet:s.sheet,block:s.block,column})
@@ -90,6 +91,8 @@ export function Alignment({source,targets,lookup,query,pref,patch,revision,close
  const [index,pick]=useState(()=>Math.max(0,targets.findIndex(t=>t.headers.includes(column))))
  const target=targets[index]??targets[0]
  const [destination,choose]=useState("")
+ const [unique,setUnique]=useState(false)
+ const [ambiguous,warn]=useState(false)
  const [offset,go]=useState(0),[status,filter]=useState("all")
  const [error,fail]=useState(""),[message,note]=useState("")
  const [busy,pending]=useState(false),[report,show]=useState<Report>()
@@ -109,32 +112,36 @@ export function Alignment({source,targets,lookup,query,pref,patch,revision,close
  useEffect(()=>{
   let live=true
   selectedByUser.current=false
-  choose("");show(undefined);fail("");note("");go(0);filter("all")
+  choose("");warn(false);show(undefined);fail("");note("");go(0);filter("all")
   engine<string[]>("linked_targets",{column,names:candidates}).then(names=>{
-   if(live&&!selectedByUser.current)choose(lookup.mappings[column]?.find(s=>candidates.includes(s))??names.find(s=>s===column)??names[0]??"")
+   if(live&&!selectedByUser.current){
+    const mapped=Object.hasOwn(lookup.mappings,column)?lookup.mappings[column].filter(s=>candidates.includes(s)):names
+    warn(mapped.length>1)
+    choose(mapped.length===1?mapped[0]:"")
+   }
   }).catch(e=>{if(live)fail(String(e))})
   return ()=>{live=false}
  },[column,candidates,lookup.mappings])
  useEffect(()=>{
-  show(undefined);note("");fail("");go(0);filter("all");pending(false)
+  show(undefined);setUnique(false);note("");fail("");go(0);filter("all");pending(false)
   return ()=>{requestId.current++;session.reset()}
  },[session,mode,column,index,destination,revision,pref.dbId,lookup.filter,lookup.sourceFilters,query.visibleOnly,query.onlineOnly])
  function chooseField(name:string){
   if(busy)return
   selectedByUser.current=true
-  choose(name)
+  choose(name);warn(false)
  }
- async function run(start=0,which=status,hideEmpty=!!pref.lookupHideEmpty,fresh=false,size=limit){
+ async function run(start=0,which=status,hideEmpty=!!pref.lookupHideEmpty,fresh=false,size=limit,uniqueTargets=unique&&which!=="none"&&which!=="blank"){
   if(!destination||busy)return
   const request=++requestId.current
   pending(true);fail("");note("");progress("正在按主表行号对齐…")
   try{
    const data=await session.read(mode,{dbId:pref.dbId,revision,source:ref(source,column),target:ref(target,destination),
-    offset:start,limit:size,status:which,hideEmpty,query:lookup.filter,visibleOnly:query.visibleOnly,onlineOnly:query.onlineOnly,
+    offset:start,limit:size,status:which,hideEmpty,uniqueTargets,query:lookup.filter,visibleOnly:query.visibleOnly,onlineOnly:query.onlineOnly,
     sourceFilters:lookup.sourceFilters?.map(r=>({column:r.column,values:r.values.map(v=>v.key)}))},fresh,
     label=>{if(request===requestId.current)progress(label)})
    if(request!==requestId.current)return
-   show(data);go(start);filter(which);scroll(0)
+   show(data);setUnique(uniqueTargets);go(start);filter(which);scroll(0)
   }catch(e){if(request===requestId.current){fail(String(e));show(undefined)}}
   finally{if(request===requestId.current)pending(false)}
  }
@@ -142,9 +149,12 @@ export function Alignment({source,targets,lookup,query,pref,patch,revision,close
   if(!report?.items.length)return
   const indexes=(s:Source,fields:string[])=>fields.map(n=>s.headers.indexOf(n))
   const a=indexes(source,left),b=indexes(target,right)
-  try{await copyTable({headers:["主表行号",...left.map(n=>"主表 · "+n),"匹配情况","目标行号",...right.map(n=>"目标 · "+n)],
-    rows:report.items.map(p=>[String(p.sourceRow),...a.map(i=>p.left[i]),title[p.status],String(p.targetRow??""),...b.map(i=>p.right[i]??"")])})
-   note("已复制本页 "+num(report.items.length)+" 行")
+  try{await copyTable(unique?{
+    headers:["目标行号",...right],
+    rows:report.items.map(p=>[String(p.targetRow),...b.map(i=>p.right[i]??"")])
+   }:{headers:["主表行号",...left.map(n=>"主表 · "+n),"匹配情况","目标行号",...right.map(n=>"目标 · "+n)],
+    rows:report.items.map(p=>[String(p.sourceRow),...a.map(i=>p.left[i]),relation(p),String(p.targetRow??""),...b.map(i=>p.right[i]??"")])})
+   note("已复制本页 "+num(report.items.length)+(unique?" 条独立目标记录":" 行明细"))
   }catch(e){fail(String(e))}
  }
  function scroll(top:number){
@@ -163,7 +173,7 @@ export function Alignment({source,targets,lookup,query,pref,patch,revision,close
     <div><label><b>目标表</b><select className="grow" aria-label="比对目标表" disabled={busy} value={index} title={path(target)} onChange={e=>pick(+e.target.value)}>
       {targets.map((s,i)=><option key={i} value={i}>{describe(s)}　{formatDir(s.path)}</option>)}</select></label>
      <div className="line al-destination"><label className="grow">对应列<select className="grow" aria-label="目标比对列" value={destination} disabled={busy} onChange={e=>chooseField(e.target.value)}>
-      <option value="">选择对应列</option>{target.headers.map(n=><option key={n}>{n}</option>)}</select></label>
+      <option value="">{ambiguous?"多个候选，请确认对应列":"选择对应列"}</option>{target.headers.map(n=><option key={n}>{n}</option>)}</select></label>
       {!busy&&<FieldAdvice column={column} names={target.headers} onPick={chooseField}/>}
      </div>
     </div>
@@ -174,13 +184,13 @@ export function Alignment({source,targets,lookup,query,pref,patch,revision,close
     </select></label>
     <button className="primary" disabled={!destination||busy} onClick={()=>run(0,"all",!!pref.lookupHideEmpty,true)}>{busy&&<RefreshCw className="spin"/>}{busy?"比对中…":"开始比对"}</button>
     <Tick label="忽略全空列" v={!!pref.lookupHideEmpty} change={v=>{if(!busy){patch({lookupHideEmpty:v});if(report)void run(offset,status,v)}}}/>
-    <small className="clip grow" title={lookup.filter}>沿用主表{lookup.sourceFilters?.length?" "+lookup.sourceFilters.length+" 列":""}筛选{lookup.filter?"及搜索词「"+lookup.filter+"」":""} · 整格匹配，空值不互配</small>
+    <small className="clip grow" title={lookup.filter}>沿用主表{lookup.sourceFilters?.length?" "+lookup.sourceFilters.length+" 列":""}筛选{lookup.filter?"及搜索词「"+lookup.filter+"」":""} · 按编码或名称整格匹配，空值不互配</small>
     <label>每页<select aria-label="比对每页行数" value={limit} disabled={busy} onChange={e=>{
      const size=+e.target.value
      resize(size)
      if(report)void run(0,status,!!pref.lookupHideEmpty,false,size)
     }}>{distinct([10,25,50,100].map(n=>Math.min(n,maxRows))).map(n=><option key={n}>{n}</option>)}</select></label>
-    <button disabled={busy||!report?.items.length} onClick={copy}><Copy/>复制本页</button>
+    <button disabled={busy||!report?.items.length} onClick={copy}><Copy/>{unique?"复制本页独立目标":"复制本页"}</button>
    </div>
    <small className={"al-engine clip"+(report?.stats.reason?" warn":"")} role="status" title={detail}>{detail}</small>
    {error&&<span role="alert" className="error">{error}</span>}
@@ -190,6 +200,12 @@ export function Alignment({source,targets,lookup,query,pref,patch,revision,close
     {(Object.keys(title) as State[]).map(k=><button key={k} className={status===k?"active":"bare"} disabled={busy||!report[k]} onClick={()=>run(0,k)}>{title[k]} {num(report[k])}</button>)}
     <div className="grow"/>{report.stale&&<small className="warn">含未同步的旧数据</small>}
    </div>
+   <div className="line al-counts">
+    <strong className={report.details>report.distinct?"warn":""}>{num(report.details)} 条匹配明细 · {num(report.distinct)} 条独立目标记录</strong>
+    <small className="grow clip" title="同一笔金额可能多次出现。独立目标按本次筛选的全部页去重，只复制目标表可见列和行号。">{unique?"同一目标行只计一次，左侧显示首条关联":"汇总金额前请切换到独立目标，避免重复计入"}</small>
+    <button disabled={busy||!unique} className={!unique?"active":""} onClick={()=>run(0,status,!!pref.lookupHideEmpty,false,limit,false)}>保留明细</button>
+    <button disabled={busy||unique||!report.distinct} className={unique?"active":""} onClick={()=>run(0,status,!!pref.lookupHideEmpty,false,limit,true)}>按目标行汇总</button>
+   </div>
    {report.items.length?<div className="al-grid" ref={container} aria-busy={busy} onMouseMove={e=>{
      const row=(e.target as HTMLElement).closest<HTMLElement>("[data-n]")
      if(!row)return
@@ -198,13 +214,13 @@ export function Alignment({source,targets,lookup,query,pref,patch,revision,close
     }}>
     <Lane headers={source.headers} fields={left} items={report.items} left scroll={scroll} frozen={layout.frozen.length?distinct([column,...layout.frozen]):[]}/>
     <div className="al-states" onWheel={e=>scroll(e.currentTarget.scrollTop+e.deltaY)}>
-     <b>匹配情况</b>{report.items.map((p,i)=><span key={i} className={"al-"+p.status} data-n={i} title={title[p.status]}>{p.status==="many"?p.ordinal+" / "+p.count:title[p.status]}</span>)}
+     <b>匹配情况</b>{report.items.map((p,i)=><span key={i} className={"al-"+p.status} data-n={i} title={"比对值「"+p.key+"」 · "+(p.count?"主表 "+p.sourceCount+" 行 × 目标 "+p.count+" 行 · 当前第 "+p.ordinal+" 条":relation(p))}>{relation(p)}{p.count>0&&<small> {p.sourceCount}×{p.count}</small>}</span>)}
     </div>
     <Lane headers={target.headers} fields={right} items={report.items} left={false} scroll={scroll} frozen={[]}
      copyCell={value=>{void copyText(value).then(()=>note("已复制单元格")).catch(e=>fail(String(e)))}}/>
    </div>:<div className="center">主表筛选范围内没有可比对的行</div>}
    <div className="line">
-    <small className="grow">{message||"按主表原行号排列，同一行匹配多条时逐条展开。比对列始终显示在前。"}</small>
+    <small className="grow">{message||"悬停匹配情况查看实际比对值。右侧单击复制值。"}</small>
     <button className="icon" aria-label="比对上一页" disabled={busy||!offset} onClick={()=>run(Math.max(0,offset-limit))}><ChevronLeft/></button>
     {report.total?num(offset+1)+"–"+num(offset+report.items.length):"0"} / {num(report.total)} 行
     <button className="icon" aria-label="比对下一页" disabled={busy||offset+limit>=report.total} onClick={()=>run(offset+limit)}><ChevronRight/></button>

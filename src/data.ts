@@ -7,15 +7,15 @@ export type Kind="pin"|"collection"
 export type Area=Kind|"result"
 export type SheetRef={fileId:number;sheet:string}
 export type BlockRef=SheetRef & {block:string}
-export type LinkedCell={source:SheetRef;column:string;value:string;matchMode:"exact"|"contains";targets?:string[]}
+export type LinkedCell={source:BlockRef;blocks?:BlockRef[];column:string;value:string;matchMode:"exact"|"contains";targets?:string[]}
 export type SourceFilter={column:string;values:{key:string;label:string}[]}
 export type Lookup={
- source:BlockRef;filter:string;sourceFilters?:SourceFilter[];preferredFields:string[];matchMode:LinkedCell["matchMode"]
+ source:BlockRef;blocks?:BlockRef[];filter:string;sourceFilters?:SourceFilter[];preferredFields:string[];matchMode:LinkedCell["matchMode"]
  mappings:Record<string,string[]>;selected?:{id:number;row:number;column:string;revision:number}
 }
 export interface Source extends SheetRef {workspaceId:number;file:string;block:string;headers:string[];path:string;keyColumns:string[];rows?:number}
 export interface Hit extends Source {
-  id:number;row:number;firstCol:number;values:string[];pinned:boolean;stale:boolean
+  id:number;row:number;firstCol:number;values:string[];pinned:boolean;pinId?:number|null;stale:boolean
   group:string;schema:string;types:string[];meta:any;matchedKeywords:string[];reasons:string[];matchedColumns:string[];inputRow?:number
   note:string;groupName:string;projection:string[];state:string;capturedMs:number;memoryOnly?:boolean
 }
@@ -25,11 +25,11 @@ export type Scope={workspaceId?:number;fileId?:number;sheet?:string;sheetScope?:
 export type Rule={column:string;value:string;exact?:boolean;group?:string}
 export type Sort={column:string;desc:boolean;type:"auto"|"text"|"date"|"number"}
 export type BatchMode="lookup"|"reconcile"
-export type Batch={mode:BatchMode;entries:string[];columnFilter?:string;returnColumns?:string[];matchMode:"contains"|"exact";part?:"main"|"detail"}
+export type Batch={mode:BatchMode;entries:string[];columnFilter?:string;columnExact?:boolean;returnColumns?:string[];matchMode:"contains"|"exact";part?:"main"|"detail"}
 export type GroupBy="sheet"|"schema"|"union"
-export type Query=Scope&Partial<Batch>&{query:string;filters?:Rule[];sort?:Sort;groupBy:GroupBy;dedup?:"row";primaryFields?:string[];primarySource?:SheetRef;linkedCell?:LinkedCell;enhancements?:string[];revision?:number;dbId?:string}
-export type LookupRow={inputRow:number;raw:string;status:"blank"|"none"|"one"|"many";duplicate:boolean;count:number;output:string[]}
-export type Page={cache?:'hit'|'stored'|'large'|'offline'|'busy';screenId?:number;items:Hit[];total:number|null;hasMore:boolean;dbId:string;revision:number;queryId:string;groups:Group[];sheetCounts?:(SheetRef&{count:number})[];duplicates?:number;suggestions:Hit[];suggestionCount:number;tookMs:number;matchedKeywords?:string[];unmatchedKeywords?:string[];inputRows?:number;uniqueCount?:number;main?:LookupRow[];detailCount?:number;memoryOnly?:boolean;warnings?:string[]}
+export type Query=Scope&Partial<Batch>&{query:string;filters?:Rule[];filtersLocked?:boolean;expandPrimary?:boolean;sort?:Sort;groupBy:GroupBy;dedup?:"row";primaryFields?:string[];primarySource?:SheetRef;linkedCell?:LinkedCell;enhancements?:string[];revision?:number;dbId?:string}
+export type LookupRow={inputRow:number;raw:string;status:"blank"|"none"|"one"|"many";duplicate:boolean;count:number;output:string[];matched:string;note:string}
+export type Page={cache?:'hit'|'stored'|'large'|'offline'|'busy';screenId?:number;items:Hit[];total:number|null;hasMore:boolean;dbId:string;revision:number;queryId:string;groups:Group[];sheetCounts?:(SheetRef&{count:number})[];duplicates?:number;supplementCount?:number;suggestions:Hit[];suggestionCount:number;tookMs:number;matchedKeywords?:string[];unmatchedKeywords?:string[];inputRows?:number;uniqueCount?:number;main?:LookupRow[];mainHeaders?:string[];detailCount?:number;memoryOnly?:boolean;warnings?:string[]}
 export type Choice={ids:number[];cells:Record<number,string[]>}
 export const clearChoice=():Choice=>({ids:[],cells:{}})
 export type Totals={rows:number;sources:number;nonEmpty:number;numericCount:number;byUnit:{unit:string;count:number;sum:number;average:number}[]}
@@ -41,7 +41,13 @@ export type Layout="top"|"right"|"full"|"fold"
 export type Mode="excel"|"card"|"markdown"|"plain"|"custom"
 export type CopySpec={name:string;pattern:string;separator:string}
 export type QuickCondition={name:string;query:string}
+export type LookupPreset={
+ name:string;lookup:Lookup;parts:{ref:BlockRef;path:string;headers:string[];order?:string[]}[]
+ onlineOnly?:boolean;visibleOnly?:boolean;hideEmpty?:boolean
+ master?:{hidden:string[];frozen:string[]}
+}
 export type UI={
+ lookupPresets?:LookupPreset[]
  alignmentMode?:"plain"|"cpu"|"gpu"
  quickConditions?:QuickCondition[]|null
  groupBy?:GroupBy;treeHidden?:boolean;activeView?:number
@@ -150,4 +156,4 @@ export function summary(items:Hit[]):Totals{
 }
 export const unitName=(h:Hit,i:number)=>h.meta?.units?.[i]||h.headers[i]?.match(/[（(]([^()（）]+)[）)]/)?.[1]||""
 export type Columns=UI["columns"]
-export type ExportSource={id:string;label:string;rows:Hit[];args?:Record<string,unknown>}
+export type ExportSource={filteredOut?:number;id:string;label:string;rows:Hit[];args?:Record<string,unknown>}

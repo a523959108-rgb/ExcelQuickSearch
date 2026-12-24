@@ -3,9 +3,10 @@ import {createPortal} from "react-dom"
 import {invoke} from "@tauri-apps/api/core"
 import {Cpu,ScanSearch} from "lucide-react"
 import {Modal} from "./Chrome"
+import {engine,type LinkedCell} from "./data"
 import "./FieldAdvice.css"
 
-type Props={column:string;names:string[];onPick:(name:string)=>void}
+type Props={column:string;names:string[];cell?:LinkedCell;onPick:(name:string)=>void}
 type Result={
  device:"CPU"|"NPU";reason:string;elapsedMs:number;maxError?:number
  items:{name:string;score:number;why:string}[]
@@ -25,7 +26,16 @@ export function FieldAdvice(props:Props){
  </>
 }
 
-function AdviceDialog({column,names,onPick,close}:Props&{close:()=>void}){
+function AdviceDialog({column,names,onPick,close,cell}:Props&{close:()=>void}){
+ const [preview,show]=useState("")
+ useEffect(()=>{
+  if(!cell||cell.column!==column)return
+  let active=true
+  engine<{key:string;rule:string;targets:{name:string;rule:string}[]}>("linked_preview",{column,names,value:cell.value,targets:cell.targets})
+   .then(res=>{if(active)show("本次联查 · "+res.rule+"「"+res.key+"」 · "+(cell.matchMode==="exact"?"整格":"包含")+" → "+(res.targets.map(t=>t.name+"（"+t.rule+"）").join("、")||"没有自动对应列"))})
+   .catch(()=>{if(active)show("无法预览当前联查值")})
+  return ()=>{active=false}
+ },[column,names,cell])
  const [result,setResult]=useState<Result>()
  const [error,setError]=useState("")
  const [attempt,retry]=useState(0)
@@ -44,7 +54,8 @@ function AdviceDialog({column,names,onPick,close}:Props&{close:()=>void}){
  return <Modal title="推荐对应列" close={close}>
   <div className="field-advice">
    <div className="line"><small>主表列</small><strong className="clip" title={column}>{column}</strong></div>
-   <p>仅在本机分析表头。匹配分只用于排序，请核对后选择对应列。</p>
+   <p>只推荐表头，不读取单元格。评分用于排序，请核对实际取值和匹配规则后再比对。</p>
+   {preview&&<small className="clip accent" title={preview}>{preview}</small>}
    <div role="status" aria-live="polite">
     {busy?(attempt?"正在试算 Intel NPU 并核对 CPU 结果，最多等待 20 秒…":"正在比较表头…"):result&&<>
      <strong>{result.device==="NPU"?"Intel NPU":"CPU"}</strong> · {result.elapsedMs||"< 1"} ms

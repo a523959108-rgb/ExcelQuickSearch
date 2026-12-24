@@ -9,6 +9,8 @@ pub(super) struct Batch {
     positions: Vec<Option<usize>>,
     counts: Vec<usize>,
     outputs: Vec<Vec<String>>,
+    matched: Vec<Vec<String>>,
+    notes: Vec<Vec<String>>,
     field: String,
     returns: Vec<String>,
     matcher: Option<AhoCorasick>,
@@ -46,9 +48,24 @@ impl Batch {
         } else {
             Some(AhoCorasick::new(original.iter().map(|s| query::fold(s)))?)
         };
-        let field = query::fold(text(&a["columnFilter"]).trim());
+        let reconcile = text(&a["mode"]) == "reconcile";
+        let mut field = query::fold(text(&a["columnFilter"]).trim());
+        // Keep the existing "=header" syntax. Column strictness is independent of value matching.
+        if !field.is_empty()
+            && !field.starts_with('=')
+            && a["columnExact"].as_bool().unwrap_or(reconcile)
+        {
+            field.insert(0, '=');
+        }
         let returns = strings(&a["returnColumns"]);
-        if text(&a["mode"]) == "reconcile" && (field.is_empty() || returns.is_empty()) {
+        let mut names = HashSet::new();
+        if returns
+            .iter()
+            .any(|name| name.trim().is_empty() || !names.insert(query::fold(name)))
+        {
+            return Err("回填列有空白或重名，请修改".into());
+        }
+        if reconcile && (field.is_empty() || field == "=" || returns.is_empty()) {
             return Err("请选择匹配列和回填列".into());
         }
         let detail = (text(&a["part"]) == "detail").then(|| vec![Vec::new(); n]);
@@ -59,6 +76,8 @@ impl Batch {
             positions,
             counts: vec![0; n],
             outputs: vec![Vec::new(); n],
+            matched: vec![Vec::new(); n],
+            notes: vec![Vec::new(); n],
             field,
             returns,
             matcher,
@@ -96,6 +115,13 @@ impl Batch {
             }
             if ids.len() != start {
                 h.matched_columns.push(h.headers[i].clone());
+                if !self.returns.is_empty() {
+                    for &id in &ids[start..] {
+                        if !self.matched[id].contains(&h.headers[i]) {
+                            self.matched[id].push(h.headers[i].clone());
+                        }
+                    }
+                }
             }
         }
         if ids.is_empty() {
@@ -110,20 +136,22 @@ impl Batch {
                 detail[i].push(index);
             }
             if self.counts[i] == 1 {
-                self.outputs[i] =
-                    self.returns
-                        .iter()
-                        .map(|name| {
-                            let key = query::fold(name);
-                            let mut matches = (0..h.headers.len())
-                                .filter(|&j| query::allows(h, pref, a, &key, j));
-                            let column =
-                                h.headers.iter().position(|s| *s == *name).or_else(|| {
-                                    matches.next().filter(|_| matches.next().is_none())
-                                });
-                            column.map(|j| h.values[j].clone()).unwrap_or_default()
-                        })
-                        .collect();
+                for name in &self.returns {
+                    // Output is always by exact header: never borrow a similarly named column.
+                    let key = format!("={}", query::fold(name));
+                    let mut matches =
+                        (0..h.headers.len()).filter(|&j| query::allows(h, pref, a, &key, j));
+                    let (value, issue) = match (matches.next(), matches.next()) {
+                        (None, _) => (String::new(), "缺列"),
+                        (_, Some(_)) => (String::new(), "重名列"),
+                        (Some(j), _) if h.values[j].trim().is_empty() => (String::new(), "空值"),
+                        (Some(j), _) => (h.values[j].clone(), ""),
+                    };
+                    if !issue.is_empty() {
+                        self.notes[i].push(format!("{name}（{issue}）"));
+                    }
+                    self.outputs[i].push(value);
+                }
             }
         }
         true
@@ -173,11 +201,22 @@ impl Batch {
         let mut detail_count = 0usize;
         let input_filter = list(&a["inputRows"]);
         let only_main = text(&a["part"]) == "main";
-        let headers: Vec<String> = ["原序号", "原词", "状态", "命中数"]
-            .into_iter()
-            .map(String::from)
-            .chain(self.returns.iter().cloned())
-            .collect();
+        // The exporter keys assignments by header. Keep business labels intact and make
+        // metadata unambiguous even if a source has a field named "匹配状态" or "重复输入".
+        let mut names: HashSet<_> = self.returns.iter().map(|s| query::fold(s)).collect();
+        let mut system = |label: &str| {
+            let mut name = label.to_string();
+            while !names.insert(query::fold(&name)) {
+                name.push_str("_系统");
+            }
+            name
+        };
+        let mut headers = ["原序号", "原词", "匹配状态", "命中数"]
+            .map(&mut system)
+            .to_vec();
+        headers.extend(self.returns.iter().cloned());
+        headers.extend(["重复输入", "命中字段", "回填说明"].map(system));
+        reply["mainHeaders"] = json!(headers);
         let schema = hash(&json!(headers).to_string());
         for (j, pos) in self.positions.iter().enumerate() {
             let row = j + 1;
@@ -193,7 +232,16 @@ impl Batch {
                 (_, 1) => ("one", "唯一命中"),
                 _ => ("many", "多条命中"),
             };
-            main.push(json!({"inputRow":row,"raw":self.inputs[j],"status":status,"duplicate":duplicate,"count":count,"output":output}));
+            let matched = pos.map(|i| self.matched[i].join("、")).unwrap_or_default();
+            let note = match (pos, count) {
+                (Some(i), 1) => self.notes[*i].join("、"),
+                (_, 2..) => "请核对明细，未自动回填".to_owned(),
+                _ => String::new(),
+            };
+            main.push(
+                json!({"inputRow":row,"raw":self.inputs[j],"status":status,"duplicate":duplicate,
+                "count":count,"output":output,"matched":matched,"note":note}),
+            );
             detail_count += count;
             if !input_filter.is_empty()
                 && !input_filter.iter().any(|n| n.as_u64() == Some(row as u64))
@@ -208,6 +256,11 @@ impl Batch {
                     count.to_string(),
                 ];
                 values.extend(output);
+                values.extend([
+                    if duplicate { "是" } else { "否" }.to_owned(),
+                    matched,
+                    note,
+                ]);
                 detail.push(Hit {
                     id: -(row as i64),
                     row: row as u32,
@@ -218,7 +271,7 @@ impl Batch {
                     input_row: Some(row),
                     group: schema.clone(),
                     schema: schema.clone(),
-                    sheet: "回填主表".into(),
+                    sheet: "回填表".into(),
                     ..Hit::default()
                 });
             } else if let (Some(index), Some(table)) = (pos, &self.detail) {

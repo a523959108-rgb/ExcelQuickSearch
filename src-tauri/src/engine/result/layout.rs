@@ -69,7 +69,7 @@ impl Layout {
             .is_some_and(|(id, name)| h.file_id == *id && h.sheet == *name)
     }
 
-    fn key(&self, h: &Hit) -> Option<Box<[String]>> {
+    pub(super) fn key(&self, h: &Hit) -> Option<Box<[String]>> {
         if self.fields.is_empty() {
             return None;
         }

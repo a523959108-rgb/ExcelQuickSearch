@@ -56,6 +56,7 @@ export function Modal({title,children,close,drawer=false,wide=false}:{
   useEffect(()=>{
     const el=ref.current!
     el.showModal()
+    el.querySelector<HTMLElement>("[data-initial-focus]")?.focus()
     return ()=>el.close()
   },[])
   return <dialog ref={ref} className={drawer?"drawer":wide?"wide":""}

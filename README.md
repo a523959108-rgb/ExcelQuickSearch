@@ -2,25 +2,37 @@
 
 Windows 本地表格检索、批量对账、图钉对照和带列头导出。数据保存在本机，日常搜索和导出无需安装办公软件。以 Windows 11 x64 为主，支持调用 Excel 和 WPS 表格。
 
-## 0.5.0-beta.2 预览版
+## 0.5.0-beta.3 预览版
 
 [日常使用推荐 0.4.0 稳定版](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.4.0)。Beta 用于测试硬件加速和可选缓存。
 
-[下载便携包和样表](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.5.0-beta.2/ExcelQuickSearch-0.5.0-beta.2-x64-portable.zip) · [Beta 安装包](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.5.0-beta.2/ExcelQuickSearch-0.5.0-beta.2-x64-setup.exe) · [变更与校验值](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.5.0-beta.2)
+[下载便携包和样表](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.5.0-beta.3/ExcelQuickSearch-0.5.0-beta.3-x64-portable.zip) · [Beta 安装包](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.5.0-beta.3/ExcelQuickSearch-0.5.0-beta.3-x64-setup.exe) · [变更与校验值](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.5.0-beta.3)
 
 可与 0.4.0 稳定版并装。请解压到新目录，保留 `npu` 子目录，打开 `ExcelQuickSearchBeta.exe`，另建测试库。两版请勿共用正在使用的数据库。程序未签名，运行需要 WebView2。
 
-### 从 Beta.1 更新
+### 这次怎么核对一份业务清单
 
-已安装 Beta.1 的用户请关闭软件，运行新版安装包并点「更新」。便携版请解压到新目录，选择打开已有的 Beta 测试库。手动指定过目标列时，请在「目标列」里点「恢复自动」再试新的匹配规则。
+1. **客户改名了，合同还在吗？** 加入 `samples/05_主字段对照`，只勾选「客户名录」「合同明细」，搜「示例青禾科技」。在「主字段对照」中选「客户编码」，主表选「客户名录」。直接命中 3 行。点「按编码补齐明细」后，HT-003 会以「补入」标记出现，改过的名称标黄。再点「仅看直接命中」即可返回。补齐会检查选定范围内的全部页，建议先圈定来源。
+2. **防止把备份重复算进去。** 在「左右联查」核对目标范围，按需点「排除疑似备份」，把常用组合保存为「联查方案」。同一张工作表可选另一个表块。左侧点一格发起联查，右侧点一格复制原值。换行时保留相同结果表的横向位置。混合的「编码 / 名称」也能反查。批量比对遇到多对多时，先核对匹配明细和独立目标数量，汇总金额请点「按目标行汇总」。
+3. **交付给同事。** 要把结果贴回原清单，请下载「回填表」，含空行、重复输入与未命中。只要查出的记录，请下载「命中明细」。多版本对比可先「预览重复率」，有歧义时试用组合键。点「导出全部差异」得到含版本来源、字段修改、整行增删、结构变化、待核对的工作簿。
+
+![按客户编码补入改名合同 HT-003，标出名称差异](docs/beta3/supplement.png)
+
+**常用操作**　在搜索框按 ↓ 进入结果，方向键移动，空格勾选，Ctrl+C 复制，Esc 返回。拖列名或六点手柄调序，拖右边缘调宽。列被遮挡时悬停读值，点「详情」旁的 › 向右查看。最近一次列调整、范围或筛选操作可点「撤销」或按 Ctrl+Z。换关键词前点「锁定临时筛选」可保留列条件。搜不到时可保留关键词扩大工作表范围。
+
+[复审逐项验收与操作边界](docs/beta3/review.md) · [多版本操作](docs/version-comparison.md) · [完整变更](CHANGELOG.md)
+
+### 从 Beta.2 更新
+
+已安装 Beta.2 的用户请关闭软件，运行新版安装包并点「更新」。便携版请解压到新目录，选择打开已有的 Beta 测试库。手动指定过目标列时，请在「目标列」里点「恢复自动」再试新的匹配规则。
 
 - **左右联查**会识别「CRM 机会点编码」和「机会点编码」。将 `samples/08_CRM机会点联查` 加入测试库，选 A 为主表、B 为目标表。点 A 的 OP-001，应得到 HT-001、HT-002 两份合同。点 OP-003 应无结果。CPU 和 Intel NPU 推荐共用这套字段规则，无需开启 NPU。
 - **左键复制**适用于查出的非空数据格，一次复制一个完整原值。单击左侧主表仍会发起联查。点击空单元格会保留剪贴板内容。结果格右键可查看完整内容、复制可见行、筛选、钉住或打开原表。整行或多行按原来的勾选加 Ctrl+C 操作。
 - **调列宽**请拖动表头右边缘，双击边缘按本页适配，方向键微调。标准查询、联查两侧、批量比对和版本对比都可调整。结果表与联查主表还可以右键表头恢复默认列宽。
-- **调列序**请按住结果表头左边的六点手柄拖动，靠近左右边缘可自动滚动，Esc 取消。单击手柄选择整列。
+- **调列序**请按住结果表头的列名或六点手柄拖动，靠近左右边缘可自动滚动，Esc 取消。单击手柄选择整列。
 
 <details>
-<summary>查看第 08 组样表的操作截图</summary>
+<summary>查看第 08 组样表的操作截图（Beta.2）</summary>
 
 在左侧选择 OP-001 后，右侧会出现两份合同。图中已将「备注」移至首列。表头右侧的绿色竖线是调宽位置，左侧的六点手柄用来调整列序。
 
@@ -42,7 +54,7 @@ Windows 本地表格检索、批量对账、图钉对照和带列头导出。数
 2. 在选择目标列时点「推荐对应列」，检查候选和理由。先在 CPU 上计算，可点「用 Intel NPU 试算」。使用本地 OpenVINO 模型，仅传入表头特征。需匹配的 Intel NPU 驱动和 VC++ 2015–2022 x64 运行库。若显示 CPU，请看回退原因。选择后才应用。
 3. 普通库可在「设置 → 计算与缓存」测试本机 Redis 后点「本次开启」。仅连接已有的 `127.0.0.1:6379` 服务，暂未支持认证，请勿为此关闭服务的认证。重复相同标准查询，观察底栏是否出现「Redis 命中」。Redis 默认关闭，软件不会安装后台服务。加密资料库不使用 Redis，可另建普通测试库试用。
 
-[十万行合成样表与核对清单](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.5.0-beta.2/ExcelQuickSearch-Beta-100k.zip)包含 A、B 两个 CSV 和参考答案。只添加解压后的 data 文件夹，按上述两列比对，未筛选时应展开 66,667 行，只筛主表北区后为 33,333 行。若已开启本机 Redis，可依次搜索 `分区:北区`、`分区:南区`、`分区:北区`，每次等到 50,000 行完整统计出现，120 秒内第三次查询可验证命中。仅一页的小结果可能不使用缓存。
+[十万行合成样表与核对清单](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.5.0-beta.3/ExcelQuickSearch-Beta-100k.zip)包含 A、B 两个 CSV 和参考答案。只添加解压后的 data 文件夹，按上述两列比对，未筛选时应展开 66,667 行，只筛主表北区后为 33,333 行。若已开启本机 Redis，可依次搜索 `分区:北区`、`分区:南区`、`分区:北区`，每次等到 50,000 行完整统计出现，120 秒内第三次查询可验证命中。仅一页的小结果可能不使用缓存。
 
 打开工作簿、首次建库及首屏速查仍走原有本地流程。可从「设置 → 诊断与日志」导出排错记录，反馈时请一并记录计算方式、显示的设备与耗时，先检查再分享。
 
@@ -108,11 +120,11 @@ Windows 本地表格检索、批量对账、图钉对照和带列头导出。数
 
 ## GitHub 云编译
 
-推送到 main 或发起指向它的 PR 会触发 [Windows x64 工作流](.github/workflows/windows.yml)，仅文档变化除外。可从 [Actions](https://github.com/a523959108-rgb/ExcelQuickSearch/actions/workflows/windows.yml) 手动运行。工作流核对数据契约和样表，构建 Tauri 桌面程序，检查 EXE 的运行库依赖，执行 Rust 测试和实际 EXE 的 `--self-test`。随后上传待验证的程序、安装包、便携包、构建号和 SHA-256 清单供并行试机。再生成百万行测试数据，分别验证普通与加密库。另测 1,000 个未变文件跳过和导入单张 50 万行 XLSX 时的并发检索。以全部测试通过后的 Release 为下载入口。
+推送到 main、beta 或向这两个分支发起 PR 会触发 [Windows x64 工作流](.github/workflows/windows.yml)，仅文档变化除外。可从 [Actions](https://github.com/a523959108-rgb/ExcelQuickSearch/actions/workflows/windows.yml) 手动运行。工作流核对数据契约和样表，构建 Tauri 桌面程序，检查 EXE 的运行库依赖，执行 Rust 测试和实际 EXE 的 `--self-test`。随后上传待验证的程序、安装包、便携包、构建号和 SHA-256 清单供并行试机。再生成百万行测试数据，分别验证普通与加密库。另测 1,000 个未变文件跳过和导入单张 50 万行 XLSX 时的并发检索。以全部测试通过后的 Release 为下载入口。
 
 ## 开发
 
-Windows 需 Node.js 22、Rust stable MSVC、Visual Studio C++ 工具、Perl、NASM 和 WebView2。Beta 构建还需 Python、CMake 和 PowerShell 7。在仓库根目录执行 `npm ci`、`pwsh -File npu/prepare.ps1`、`npm run tauri dev`。准备脚本下载并校验固定版本的 OpenVINO，构建独立推理程序并收集许可声明。核心测试见 `cargo test --locked --manifest-path src-tauri/Cargo.toml --lib`。生成压力样本后执行 `cargo test --release --locked --manifest-path src-tauri/Cargo.toml --lib engine::validation::million_rows -- --ignored --exact --nocapture`，环境变量 `EQS_BENCH_ENCRYPTED=1` 启用加密。测试计时范围为引擎调用，界面和办公套件需另测。3.1 为目标需求版本，桌面实现的调用接口见 src/data.ts 和 src-tauri/src/desktop.rs。
+Windows 需 Node.js 22、Rust stable MSVC、Visual Studio C++ 工具、Perl、NASM 和 WebView2。Beta 构建还需 Python、CMake 和 PowerShell 7。在仓库根目录执行 `npm ci`、`pwsh -File npu/prepare.ps1`、`npm run tauri dev`。准备脚本下载并校验固定版本的 OpenVINO，构建独立推理程序并收集许可声明。批量输入测试见 `node --experimental-strip-types --test tests/batchInput.test.mjs`。核心测试见 `cargo test --locked --manifest-path src-tauri/Cargo.toml --lib`。生成压力样本后执行 `cargo test --release --locked --manifest-path src-tauri/Cargo.toml --lib engine::validation::million_rows -- --ignored --exact --nocapture`，环境变量 `EQS_BENCH_ENCRYPTED=1` 启用加密。测试计时范围为引擎调用，界面和办公套件需另测。3.1 为目标需求版本，桌面实现的调用接口见 src/data.ts 和 src-tauri/src/desktop.rs。
 
 ## 项目资料
 

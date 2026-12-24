@@ -15,8 +15,8 @@ function currentLookup(view:View,revision?:number):View{
  return {...view,lookup:{...view.lookup,selected:undefined},query:{...view.query,linkedCell:undefined,filters:undefined}}
 }
 export const single=(q:Query,query:string):Query=>{
- const {entries,returnColumns,columnFilter,matchMode,mode,part,filters,sort,...rest}=q
- return {...rest,query}
+ const {entries,returnColumns,columnFilter,columnExact,matchMode,mode,part,filters,filtersLocked,sort,expandPrimary,...rest}=q
+ return {...rest,query,...filtersLocked&&filters?.length?{filters,filtersLocked}: {},...expandPrimary&&query===q.query?{expandPrimary}: {}}
 }
 export function useEvent<T>(event:string,callback:(data:T)=>void){
  const ref=useRef(callback);ref.current=callback

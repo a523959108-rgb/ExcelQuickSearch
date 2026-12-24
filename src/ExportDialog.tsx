@@ -5,7 +5,7 @@ import {Modal} from './Chrome'
 import {address,num,type Hit,type UI} from './data'
 import './ExportDialog.css'
 
-type Source={id:string,label:string,rows?:Hit[]|(()=>Promise<Hit[]>),args?:object,total?:number}
+type Source={filteredOut?:number,id:string,label:string,rows?:Hit[]|(()=>Promise<Hit[]>),args?:object,total?:number}
 type Props={sources:Source[],columns?:UI['columns'],source:boolean,close:()=>void,onSaved:(path:string,count:number)=>void}
 type Settings={format:'xlsx'|'csv',merged:boolean,extras:string[],order:Record<string,string[]>,rename:Record<string,Record<string,string>>,names:Record<string,string>,mergedName:string}
 type Template={name:string,settings:Settings}
@@ -66,7 +66,15 @@ export function ExportDialog({sources,source,close,onSaved}:Props) {
  },[busy])
  const [error,setError]=useState('')
  const [hint,setHint]=useState('')
+ // Invalidate the previous selection and payload in the same render as the
+ // scope switch. A rapid save must never export the previous (wider) range.
+ const chooseSource=(next:number)=>{
+   if(next===idx||next<0)return
+   setData(undefined);setIdx(next)
+ }
  const src=sources[idx]
+ const resultName=src?.id==='main'?'回填表':src?.id==='detail'?'按序明细':
+  src?.id==='all'&&(src.args as {mode?:string}|undefined)?.mode==='reconcile'?'命中明细':'查询结果'
  const patch=(changes:Partial<Settings>)=>{set({...s,...changes});setHint('')}
  useEffect(()=>{
     api<Template[]>('export_templates').then(setTemplates).catch(e=>setError(String(e)))
@@ -83,7 +91,7 @@ export function ExportDialog({sources,source,close,onSaved}:Props) {
         const p=await api<Preview>('export_preview',payload)
         if(!live)return
         const settings=defaults()
-        const detail=(src.args as {part?:string}|undefined)?.part==='detail'||src.label.includes('明细')
+        const detail=src.id==='detail'
         settings.extras=[...(source&&src.id!=='main'?extras.slice(0,4):[]),...(p.hasKeywords?['命中关键词']:[]),
           ...(p.hasNotes||src.label.includes('图钉')?['备注']:[]),...(detail?['原序号']:[])]
         settings.order=Object.fromEntries(p.groups.map(g=>[g.id,g.headers]))
@@ -131,7 +139,7 @@ export function ExportDialog({sources,source,close,onSaved}:Props) {
    if(!data)return
    setBusy('正在导出');setError('')
    try{
-     const out=await invoke<{path:string,count:number}|null>('export_book',{request:{...data.payload,stamp:data.preview.stamp,settings:s,format:s.format,fileName:'查询结果.'+s.format}})
+     const out=await invoke<{path:string,count:number}|null>('export_book',{request:{...data.payload,stamp:data.preview.stamp,settings:s,format:s.format,fileName:resultName+'.'+s.format}})
      if(out){onSaved(out.path,out.count);close()}
    }catch(e){setError(String(e))}
    finally{setBusy('')}
@@ -141,10 +149,10 @@ export function ExportDialog({sources,source,close,onSaved}:Props) {
  const grouping=(src?.args as {groupBy?:string}|undefined)?.groupBy
  const splitLabel=grouping==='union'?'按当前合并列导出':(grouping==='sheet'?'按来源':'按表头')+(csv?'分文件':'分工作表')
  const existing=templates.some(t=>t.name===name.trim())
- return <Modal title="下载为新表格" close={()=>{if(busy)cancel();close()}}>
+ return <Modal title={resultName==='查询结果'?'下载为新表格':'下载'+resultName} close={()=>{if(busy)cancel();close()}}>
  <div className="eqs-export">
    <div className="line">
-    <label>数据范围<select value={idx} disabled={!!busy} onChange={e=>setIdx(+e.target.value)}>
+    <label>数据范围<select value={idx} disabled={!!busy} onChange={e=>chooseSource(+e.target.value)}>
       {sources.map((x,i)=><option key={x.id} value={i}>{x.label}</option>)}
     </select></label>
     <label>文件格式<select value={s.format} onChange={e=>patch({format:e.target.value as Settings['format']})}>
@@ -155,6 +163,11 @@ export function ExportDialog({sources,source,close,onSaved}:Props) {
     </select>
     <span className="grow"/>{p&&<b className="accent">共 {num(p.total)} 行</b>}
    </div>
+   {!!src?.filteredOut&&<div className="line warn" role="status">
+    <span>有 {num(src.filteredOut)} 行已选数据被筛选隐藏，{src.id.endsWith('-visible')?'本次不导出这些行。':'本次仍会导出这些行。'}</span>
+    {!src.id.endsWith('-visible')&&sources.some(x=>x.id===src.id+'-visible')&&
+      <button className="bare accent" disabled={!!busy} onClick={()=>chooseSource(sources.findIndex(x=>x.id===src.id+'-visible'))}>仅下载已选且通过筛选的行</button>}
+   </div>}
    {p&&g&&table&&<div className="ex-layout">
      <div className="ex-fields">
        <label>表头组<select className="grow" value={group} onChange={e=>setGroup(+e.target.value)}>
@@ -204,6 +217,8 @@ export function ExportDialog({sources,source,close,onSaved}:Props) {
      {existing&&<button onClick={()=>void update('export_remove')}><Trash2/>删除</button>}
    </div>}
    {hint&&<p role="status">{hint}</p>}
+   {p&&src.id==='main'&&<p>按原序保留空行、重复输入及未命中项。多条命中请核对明细，缺列与空值见「回填说明」。</p>}
+   {p&&resultName==='命中明细'&&<p>仅包含筛选后命中的来源行，未命中项请在「回填表」中查看。</p>}
    {p&&src.id==='detail'&&<p>明细按输入顺序展开，重复关键词会重复列出命中行。单次最多导出 200 万行。</p>}
    {!!p?.stale&&<p>含 {p.stale} 条旧版记录，请核实来源状态。</p>}
    {(error||table?.problem||!sources.length)&&<div className="line"><p className="error grow" role="alert">{error||table?.problem||'请先选择要导出的数据'}</p>{error&&<button disabled={!!busy} onClick={()=>reload(tick+1)}>重新预览</button>}</div>}

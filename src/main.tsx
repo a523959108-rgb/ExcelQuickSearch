@@ -2,7 +2,7 @@ import {useState,useRef,useEffect,useMemo} from "react"
 import {createRoot} from "react-dom/client"
 import {create} from "zustand"
 import {invoke} from "@tauri-apps/api/core"
-import {SquareSplitHorizontal,MousePointerClick,GitCompareArrows,PanelLeftOpen,KeyRound,Search,Settings2,X,Plus,History as Clock,SlidersHorizontal,Copy,Pin,Download,CircleHelp,RefreshCw,FolderPlus,ListChecks,Files,ChevronLeft,ChevronRight,Database,Table2,LockKeyhole,TriangleAlert,FileSearch,BookOpenText,Ellipsis,SunMoon,Activity} from "lucide-react"
+import {Undo2,SquareSplitHorizontal,MousePointerClick,GitCompareArrows,PanelLeftOpen,KeyRound,Search,Settings2,X,Plus,History as Clock,SlidersHorizontal,Copy,Pin,Download,CircleHelp,RefreshCw,FolderPlus,ListChecks,Files,ChevronLeft,ChevronRight,Database,Table2,LockKeyhole,TriangleAlert,FileSearch,BookOpenText,Ellipsis,SunMoon,Activity} from "lucide-react"
 import {Brand,Modal,SyntaxHelp} from "./Chrome"
 import {Versions} from "./Versions"
 import {QuickBar,QuickEditor} from "./QuickConditions"
@@ -68,7 +68,7 @@ function zone(){return {choice:clearChoice(),group:"",filter:""}}
 function Workbench({library,manage,reload}:{library:string;manage:()=>void;reload:{current:()=>void}}){
  const d=useDesk(problem,notify)
  reload.current=d.refresh
- const {current,view,pref,patch,stats,catalog,query,input,page,args,apply,update,snapshots,resnap,action}=d
+ const {current,view,pref,stats,catalog,query,input,page,args,update,snapshots,resnap,action}=d
  const [fold,setFold]=useState({closed:false})
  const [popup,show]=useState<Popup>()
  const [mode,format]=useState<Mode>("excel"),[header,head]=useState(true),[source,origin]=useState(false)
@@ -82,6 +82,31 @@ function Workbench({library,manage,reload}:{library:string;manage:()=>void;reloa
  useEffect(()=>{
   if(!current.choice.ids.length)for(const k in anchors.current[current.id])delete anchors.current[current.id][k]
  },[current.choice])
+ const linkedPositions=useRef(new Map<number,Map<string,number>>())
+ useEffect(()=>{
+  for(const id of linkedPositions.current.keys())if(!d.tabs.some(t=>t.id===id))linkedPositions.current.delete(id)
+ },[d.tabs])
+ if(view.lookup&&!linkedPositions.current.has(current.id))linkedPositions.current.set(current.id,new Map())
+ const [undo,setUndo]=useState<{id:number;label:string;run:()=>void}>()
+ const patch:typeof d.patch=changes=>{
+  if(changes.columns||changes.masterColumns){
+   const before={...changes.columns?{columns:pref.columns}:{},...changes.masterColumns?{masterColumns:pref.masterColumns??{}}:{}}
+   setUndo({id:current.id,label:"列调整",run:()=>d.patch(before)})
+  }
+  d.patch(changes)
+ }
+ const apply:typeof d.apply=(next,...other)=>{
+  if(next.query===query.query&&next.entries===query.entries&&next.linkedCell===query.linkedCell&&
+   (next.filters!==query.filters||next.sort!==query.sort||next.filtersLocked!==query.filtersLocked||next.expandPrimary!==query.expandPrimary||next.sheetScope!==query.sheetScope)){
+   setUndo({id:current.id,label:"范围或条件",run:()=>d.apply(query,true)})
+  }
+  d.apply(next,...other)
+ }
+ useEffect(()=>setUndo(undefined),[current.id,pref.dbId,query.query,query.entries,query.linkedCell])
+ function revert(){
+  if(!undo||undo.id!==current.id)return
+  undo.run();setUndo(undefined);notify("已撤销"+undo.label)
+ }
  const positions=useRef<Record<string,number[][]>>({})
  const close=()=>show(undefined)
  const common={close,pref,patch}
@@ -94,6 +119,11 @@ function Workbench({library,manage,reload}:{library:string;manage:()=>void;reloa
  const enabled=area!=="result"||live
  const scope:Scope={...scopes(query),sheetScope:query.sheetScope,history:query.history,onlineOnly:query.onlineOnly,visibleOnly:query.visibleOnly,searchFormulas:query.searchFormulas}
  const scoped=Object.values(scope).some(Boolean)
+ const limited=!!(query.sheetScope?.length||query.workspaceId||query.fileId||query.sheet||query.block)
+ const scopeName=query.sheetScope?.length?query.sheetScope.map(s=>s.sheet).join("、"):query.sheet||catalog.find(c=>c.fileId===query.fileId)?.file||stats.roots.find(r=>r.id===query.workspaceId)?.path
+ function widen(){
+  apply({...query,workspaceId:undefined,fileId:undefined,sheet:undefined,sheetScope:undefined,block:undefined},true)
+ }
  function scopeApply(next:Scope){
   apply({...query,workspaceId:undefined,fileId:undefined,sheet:undefined,sheetScope:undefined,block:undefined,history:undefined,onlineOnly:undefined,visibleOnly:undefined,searchFormulas:undefined,...next},true)
  }
@@ -103,7 +133,7 @@ function Workbench({library,manage,reload}:{library:string;manage:()=>void;reloa
  const outsideMain=query.primarySource&&!scopedSources.some(c=>c.fileId===query.primarySource!.fileId&&c.sheet===query.primarySource!.sheet&&query.primaryFields?.every(f=>c.headers.includes(f)))
  const fieldName=query.primaryFields?.join(" + ")
  function displayMode(groupBy:GroupBy){
-  apply({...query,groupBy,filters:[]})
+  apply({...query,groupBy,filters:[],filtersLocked:undefined})
  }
  const filtered=(kind:Kind)=>{
   const z=zones[kind],needle=z.filter.trim().toLowerCase()
@@ -153,6 +183,7 @@ function Workbench({library,manage,reload}:{library:string;manage:()=>void;reloa
  useEffect(()=>{
   const node=scroll.current
   if(!node||!page)return
+  if(view.lookup){node.scrollTop=0;return}
   const key=[current.id,current.offset,JSON.stringify(query)].join("|")
   const nodes=()=>[node,...node.querySelectorAll<HTMLElement>(".sheet")]
   const restore=positions.current[key]
@@ -178,8 +209,11 @@ function Workbench({library,manage,reload}:{library:string;manage:()=>void;reloa
  }
  function pin(hit:Hit){
   close()
-  const old=hit.pinned&&pins.find(p=>p.path===hit.path&&p.sheet===hit.sheet&&p.block===hit.block&&p.row===hit.row)
-  if(old)inspect(old,"pin");else task(()=>add("pin",remember(hit)))
+  if(!hit.pinned){task(()=>add("pin",remember(hit)));return}
+  const old=pins.find(p=>p.id===hit.pinId&&p.path===hit.path&&p.sheet===hit.sheet&&p.block===hit.block&&p.row===hit.row&&p.schema===hit.schema)
+  if(old){inspect(old,"pin");return}
+  patch({layout:"top"});zoneChange("pin",{group:"",filter:""});resnap()
+  problem("无法唯一确认这条图钉，已展开图钉区。请核对原表和快照内容。")
  }
  function check(records:Hit[]){
   if(d.progress||d.pending){problem("来源正在同步，请完成后再次核对");return}
@@ -190,7 +224,7 @@ function Workbench({library,manage,reload}:{library:string;manage:()=>void;reloa
   })
  }
  function board(a:Area):Board{
-  return {area:a,pref,patch,problem,notify,items:a==="result"?page?.items??[]:filtered(a),choice:a==="result"?current.choice:zones[a].choice,
+  return {area:a,pref,patch,problem,notify,linkedScroll:a==="result"&&view.lookup?linkedPositions.current.get(current.id):undefined,items:a==="result"?page?.items??[]:filtered(a),choice:a==="result"?current.choice:zones[a].choice,
    pick:c=>{focus(a);if(a==="result")d.pick(c);else zoneChange(a,{choice:c})},
    open:h=>open(h,a),detail:h=>inspect(h,a),pin,collect:hit=>show({collect:remember(hit)})}
  }
@@ -199,7 +233,9 @@ function Workbench({library,manage,reload}:{library:string;manage:()=>void;reloa
   return <Snapshots board={board(kind)} all={snapshots[kind]} enabled={area===kind} {...{check,refresh:resnap,group:z.group,filter:z.filter}} close={()=>{collect(false);focus("result")}}
     choose={s=>zoneChange(kind,{group:s})} onFilter={s=>zoneChange(kind,{filter:s})}/>
  }
- function output(part?:"detail"|"main"){
+ const missingRows=page?.main?.filter(r=>r.status==="none").length??0
+ const mainLabel="回填表（"+num(page?.main?.length??0)+" 行，含 "+num(missingRows)+" 条未命中）"
+ function output(part?:"detail"|"main"|"all"){
   const sources:ExportSource[]=[]
   function push(id:string,label:string,rows:Hit[],queryArgs?:Record<string,unknown>){
    if(rows.length||queryArgs)sources.push({id,label,rows,args:queryArgs})
@@ -210,8 +246,8 @@ function Workbench({library,manage,reload}:{library:string;manage:()=>void;reloa
     push("selected","结果 · 已选全部 "+num(n)+" 行",[],selectionArgs(current.choice,true))
     if(query.filters?.length)push("selected-visible","结果 · 已选且通过筛选",[],selectionArgs(current.choice))
    }
-   if(page?.total)push("all","筛选后全部结果 · "+num(page.total)+" 行",[],selectionArgs())
-   if(page?.main?.length&&query.mode==="reconcile")push("main","回填主表 · "+num(page.main.length)+" 行",[],{...args,part:"main"})
+   if(page?.total)push("all",(query.entries?"命中明细":"筛选后全部结果")+" · "+num(page.total)+" 行",[],selectionArgs())
+   if(page?.main?.length&&query.mode==="reconcile")push("main",mainLabel,[],{...args,part:"main"})
    if(page?.detailCount)push("detail","按序明细 · "+num(page.detailCount)+" 行",[],{...selectionArgs(),part:"detail"})
   }
   for(const kind of ["pin","collection"] as const){
@@ -223,7 +259,13 @@ function Workbench({library,manage,reload}:{library:string;manage:()=>void;reloa
   const i=part?sources.findIndex(s=>s.id===part):area==="result"?0:sources.findIndex(s=>s.id.startsWith(area))
   if(i>0)sources.unshift(...sources.splice(i,1))
   if(!sources.length){problem("请先查询或选择需要下载的数据");return}
-  show({sources})
+  if(query.filters?.length&&current.choice.ids.length){
+   const n=current.choice.ids.length
+   task(async()=>{
+    const kept=await engine<Totals>("summarize",selectionArgs(current.choice))
+    show({sources:sources.map(s=>s.id==="selected"||s.id==="selected-visible"?{...s,filteredOut:n-kept.rows}:s)})
+   })
+  }else show({sources})
  }
  function copy(table:TableData,includeHeader:boolean,method:string="excel"){
   task(async()=>{
@@ -274,8 +316,15 @@ function Workbench({library,manage,reload}:{library:string;manage:()=>void;reloa
   function keys(e:KeyboardEvent){
    if(popup==="versions"||document.querySelector("dialog[open]")||e.isComposing)return
    const key=e.key.toLowerCase()
-   if(key==="escape"){if(batch)expand(false);else select(clearChoice());return}
+   if(e.defaultPrevented)return
+   if(key==="escape"){
+    if(batch)expand(false)
+    else if((e.target as HTMLElement)?.closest?.(".results .sheet"))focusInput()
+    else select(clearChoice())
+    return
+   }
    if(!(e.ctrlKey||e.metaKey))return
+   if(key==="z"&&!e.shiftKey&&undo&&!((e.target as HTMLElement)?.closest?.("textarea,input:not([type=checkbox]),[contenteditable=true]"))){e.preventDefault();revert();return}
    if(key==="k"||key==="f"){e.preventDefault();focusInput();return}
    if(key==="t"){e.preventDefault();if(e.shiftKey)d.restore();else d.create();focusInput();return}
    if(key!=="c"||!count||window.getSelection()?.toString())return
@@ -315,7 +364,15 @@ function Workbench({library,manage,reload}:{library:string;manage:()=>void;reloa
    <div className="line input grow">
     <Search/><input ref={search} autoFocus aria-label="搜索表格" placeholder={query.entries?"当前为批量结果，输入关键词切回单搜":"搜索客户、合同号或项目 · Ctrl + K"} value={input}
      onCompositionStart={()=>d.composing(true)} onCompositionEnd={()=>d.composing(false)}
-     onChange={e=>singleInput(e.target.value)} onKeyDown={e=>{if(e.key==="Enter"&&!e.nativeEvent.isComposing)runQuery()}}/>
+     onChange={e=>singleInput(e.target.value)} title="按 ↓ 进入结果，空格勾选，Esc 回到搜索框"
+     onKeyDown={e=>{
+      if(d.ime||e.nativeEvent.isComposing||e.keyCode===229)return
+      if(e.key==="Enter")runQuery()
+      if(e.key==="ArrowDown"&&!d.waiting){
+       const first=scroll.current?.querySelector<HTMLInputElement>(".sheet tbody .lead input")
+       if(first){e.preventDefault();first.focus();focus("result")}
+      }
+     }}/>
     {(input||query.entries)&&<button className="icon" title="清空查询" onClick={reset}><X/></button>}
     <button className="icon" title="搜索语法" onClick={()=>show("help")}><CircleHelp/></button>
    </div>
@@ -333,9 +390,10 @@ function Workbench({library,manage,reload}:{library:string;manage:()=>void;reloa
    {pref.treeHidden&&<button className="bare" title="展开工作表导航" onClick={()=>patch({treeHidden:false})}><PanelLeftOpen/>工作表</button>}
    <QuickBar pref={pref} input={input} edit={condition=>show({condition})} apply={s=>{singleInput(s);search.current?.focus()}}/>
    <button className="icon" title="别名与词典" onClick={()=>show("aliases")}><BookOpenText/></button>
-   {scoped&&<button className="bare accent" onClick={()=>scopeApply({})}>取消范围<X/></button>}
+   {scoped&&<button className="bare accent" title={"取消搜索范围 · "+(scopeName||"已限定范围")} onClick={()=>scopeApply({})}><span className="clip">{scopeName?"只搜 "+scopeName:"取消范围"}</span><X/></button>}
    </>}
-   {!!(query.filters?.length||query.sort)&&<button className="bare accent" onClick={()=>apply({...query,filters:[],sort:undefined})}>清除筛选与排序<X/></button>}
+   {!lookup&&!!query.filters?.length&&<button className={query.filtersLocked?"active":"bare"} aria-pressed={!!query.filtersLocked} title={query.filters.map(f=>f.column+" = "+f.value).join("、")+(query.filtersLocked?" · 换词保留，点击解锁":" · 换词清除，点击锁定")} onClick={()=>apply({...query,filtersLocked:!query.filtersLocked})}>{query.filtersLocked?"已锁定筛选":"锁定临时筛选"}</button>}
+   {!!(query.filters?.length||query.sort)&&<button className="bare accent" onClick={()=>apply({...query,filters:[],filtersLocked:undefined,sort:undefined})}>清除筛选与排序<X/></button>}
    <select aria-label="展示方式" title="切换展示方式会清除原分组的列筛选" value={query.groupBy} onChange={e=>displayMode(e.target.value as GroupBy)}>
     <option value="sheet">按来源独立展示</option><option value="schema">相同表头合并</option><option value="union">全部合并展示</option>
    </select>
@@ -344,7 +402,7 @@ function Workbench({library,manage,reload}:{library:string;manage:()=>void;reloa
    <button className="bare" onClick={()=>update({view:{...view,compact:!view.compact}})}><Table2/>{view.compact?"分组表格":"紧凑摘要"}</button>
    <button className="icon" title="更多操作" onClick={openMore}><Ellipsis/></button>
   </div>
-  {batch&&!lookup&&<BatchPanel key={current.id} {...common} close={()=>expand(false)} initial={query.entries?query:undefined} run={b=>{
+  {batch&&!lookup&&<BatchPanel catalog={scopedSources} key={current.id} {...common} close={()=>expand(false)} initial={query.entries?query:undefined} run={b=>{
    apply({...single(query,""),...b},true);expand(false);focus("result")
    if(pref.layout==="full")patch({layout:"top"})
   }}/>}
@@ -354,6 +412,7 @@ function Workbench({library,manage,reload}:{library:string;manage:()=>void;reloa
     <button title="关闭此标签" className="icon" onClick={()=>d.remove(t)}><X/></button>
    </div>)}
    <button className="icon" title="新建查询 Ctrl+T" onClick={()=>{d.create();expand(false);focusInput()}}><Plus/></button></div>
+   {undo&&undo.id===current.id&&<button className="bare" title={"撤销"+undo.label+" · Ctrl+Z"} onClick={revert}><Undo2/>撤销</button>}
    <button title="复制标签页" className="icon" onClick={()=>d.create(view)}><Files/></button>
    <button disabled={!d.closed} title="恢复上个关闭标签" className="icon" onClick={d.restore}><Clock/></button>
    <button className={"bare"+(docked?" accent":"")} disabled={!hasPins} onClick={()=>patch({layout:docked?"fold":"top"})}><Pin/>图钉 {pins.length}</button>
@@ -366,7 +425,7 @@ function Workbench({library,manage,reload}:{library:string;manage:()=>void;reloa
    {invalidSource?"当前来源已失效，请重新绑定":(page?.warnings?.[0]||"仅在已读取范围内查询")+"　"+issueText}
   </button>}
   <div className="line actions">
-   <strong className="clip" title={"当前操作对象为"+areaLabel[area]}>{areaLabel[area]} · 已选 {num(count)} 行</strong>
+   <strong className="clip" title={"当前操作对象为"+areaLabel[area]}>{areaLabel[area]} · 已选 {Object.keys(choice.cells).length?[count>Object.keys(choice.cells).length?num(count-Object.keys(choice.cells).length)+" 整行":"",num(Object.values(choice.cells).reduce((n,a)=>n+a.length,0))+" 格"].filter(Boolean).join(" + "):num(count)+" 行"}</strong>
    {!!count&&<button className="icon" title="清空当前选择" onClick={()=>select(clearChoice())}><X/></button>}
    {area==="result"&&<>
     <button className="bare" disabled={!complete||!page?.total||busy} title="选择所有页面" onClick={()=>task(async()=>select({ids:await engine<number[]>("ids",args),cells:{}}))}>全选</button>
@@ -380,14 +439,18 @@ function Workbench({library,manage,reload}:{library:string;manage:()=>void;reloa
    <label><input type="checkbox" disabled={copyMode} checked={copyMode||header} onChange={e=>head(e.target.checked)}/>表头</label>
    <Tick v={source} label="来源" change={origin}/>
    <button disabled={disabled} title="复制当前选区 Ctrl+C" onClick={copyCurrent}><Copy/>复制</button>
-   <button disabled={busy||!pins.length&&!lists.length&&!page?.total&&!page?.main?.length} className="primary" onClick={()=>output()}><Download/>下载新表</button>
+   {!(area==="result"&&query.mode==="reconcile"&&page?.main?.length&&!count)&&<button disabled={busy||!pins.length&&!lists.length&&!page?.total&&!page?.main?.length} className="primary" onClick={()=>output()}><Download/>{query.mode==="reconcile"&&area==="result"&&count?"下载选中":"下载新表"}</button>}
   </div>
   {query.entries&&page&&<div className="line batchbar">
    <strong>{query.mode==="reconcile"?"按序回填":"批量检索"}</strong>
    <small>输入 {page.inputRows} 行　去重 {page.uniqueCount} 词　命中 {page.matchedKeywords?.length} 词　来源 {currentTotal} 行</small>
    <button className="bare accent" onClick={()=>show("missing")} disabled={!page.unmatchedKeywords?.length}>未命中 {page.unmatchedKeywords?.length} 词</button>
    {query.mode==="reconcile"&&<button className="bare accent" onClick={()=>show("main")}>回填主表</button>}
-   <button className="bare accent" onClick={()=>show("detail")}>逐项明细 {page.detailCount} 行</button>
+   <button className="bare accent" onClick={()=>show("detail")}>按序明细 {page.detailCount} 行</button>
+    {query.mode==="reconcile"&&!!page.main?.length&&<>
+     <button disabled={busy||!live} className="primary" onClick={()=>output("main")}>下载{mainLabel}</button>
+     <button disabled={busy||!live||!page.total} onClick={()=>output("all")}>下载命中明细（{num(page.total??0)} 行）</button>
+    </>}
    <div className="grow"/><button className="icon" title="退出批量结果" onClick={reset}><X/></button>
   </div>}
   <div className={"workarea"+(linked?" linked-work":"")}>
@@ -397,6 +460,10 @@ function Workbench({library,manage,reload}:{library:string;manage:()=>void;reloa
    {(!hasPins||pref.layout!=="full")&&<div className="workspace grow">
     <div className="line resultbar">
      <button className={"bare"+(area==="result"?" accent":"")} onClick={()=>focus("result")}>{lookup?"联查结果":query.query||query.entries?"查询结果":"全部记录"}　{page&&page.total!==null?num(page.total)+" 行":""}</button>
+     {lookup&&<><small title="Ctrl+C 按工具栏设置复制">点单元格复制值 · Ctrl+C 按设置复制</small>
+      <button className="bare" onClick={()=>{linkedPositions.current.get(current.id)?.clear();scroll.current?.querySelectorAll(".sheet").forEach(el=>el.scrollLeft=0)}}>回到首列</button></>}
+     {!lookup&&!query.entries&&fieldName&&<><small>{query.expandPrimary?"同主字段补入 "+num(page?.supplementCount??0)+" 行":"只比当前命中"}</small>
+      {!!query.query.trim()&&<button className="bare accent" title={"匹配全部非空主字段 · "+fieldName+" · 保留所选来源与列筛选"} onClick={()=>apply({...query,expandPrimary:!query.expandPrimary},true)}>{query.expandPrimary?"仅看直接命中":"按"+(fieldName.includes("编码")?"编码":"主字段")+"补齐明细"}</button>}</>}
      {lookup&&<Tick label="忽略全空列" v={!!pref.lookupHideEmpty} change={v=>patch({lookupHideEmpty:v})}/>}
      {running&&<button className="bare" onClick={d.cancel}><RefreshCw className="spin"/>取消</button>}
      {page&&page.suggestionCount>0&&<button className="bare accent" onClick={()=>show("suggestions")}>查看扩展匹配 {page.suggestionCount} 条</button>}
@@ -423,8 +490,9 @@ function Workbench({library,manage,reload}:{library:string;manage:()=>void;reloa
       <button className="primary" disabled={d.pending} onClick={()=>action(()=>d.scan(true))}><Plus/>添加文件夹</button>
      </div>:<div className="center">
       <FileSearch/><h2>{running||d.waiting?"正在检索…":d.progress?"正在读取表格…":"没有匹配的记录"}</h2>
-      {!running&&!d.waiting&&!d.progress&&<><p>检查所选来源、列内条件和关键词，或尝试扩大搜索范围。</p>
-       <div className="line"><button onClick={()=>show("options")}>调整范围</button><button onClick={()=>apply({query:"",groupBy:query.groupBy},true)}>清空条件</button></div></>}
+      {!running&&!d.waiting&&!d.progress&&<><p>{limited?"当前只搜 "+(scopeName||"已选工作表"):"请检查关键词和列筛选。"}{query.filters?.length?" 仍有 "+query.filters.length+" 个列筛选条件。":""}</p>
+       {limited&&<button className="primary" onClick={widen}><span className="clip">保留{query.entries?"批量清单":query.query||"条件"}，搜索全部工作表</span></button>}
+       <div className="line"><button onClick={()=>show("options")}>调整范围</button><button onClick={()=>apply({query:"",groupBy:query.groupBy},true)}>清空关键词和条件</button></div></>}
      </div>}
     </div>
    </div>}
@@ -452,7 +520,7 @@ function Workbench({library,manage,reload}:{library:string;manage:()=>void;reloa
    <button className="bare" title="切换主题" onClick={()=>patch({theme:pref.theme==="system"?"light":pref.theme==="light"?"dark":"system"})}><SunMoon/>{theme}</button>
    <button className="icon" title="锁定资料库" onClick={()=>action(()=>invoke("admin",{op:"lock",args:{}}))}><LockKeyhole/></button>
   </footer>
-  {popup==="versions"&&<Versions dbId={pref.dbId} revision={d.catalogRevision} close={close} scope={query.sheetScope}/>}
+  {popup==="versions"&&<Versions sync={()=>d.scan()} syncing={!!d.progress||d.pending} dbId={pref.dbId} revision={d.catalogRevision} close={close} scope={query.sheetScope}/>}
   {popup==="help"&&<Modal title="搜索语法与快捷键" close={close}><SyntaxHelp/></Modal>}
   {popup==="primary"&&<PrimaryDialog {...{query,catalog,close}} apply={q=>{apply(q,true);close();focus("result");if(pref.layout==="full")patch({layout:"top"})}}/>}
   {popup==="options"&&<SearchOptions {...common} {...{stats,catalog,scope,apply:scopeApply}}/>}

@@ -28,6 +28,7 @@ const nav=[['资料库',Database],['来源与表头',FolderOpen],['同步与偏�
 function Secret({mode,title,busy,error,submit,close}:{mode:Mode,title:string,busy:string,error:string,submit:(key:string)=>void,close:()=>void}){
  const [key,set]=useState(''),[again,repeat]=useState(''),[secure,choose]=useState(true)
  const fresh=mode==='new'||mode==='rekey'
+ const remaining=Math.max(0,8-Array.from(key).length)
  const valid=fresh?!secure||(key===again&&Array.from(key).length>=8):!!key||mode==='restore'
  return <Modal title={{new:'新建索引库',unlock:'解锁资料库',restore:'恢复到新资料库',private:'临时查阅加密表格',rekey:'更改加密方式'}[mode]} close={close}>
  <form className="password-form" onSubmit={e=>{e.preventDefault();if(valid&&!busy){submit(secure?key:'');set('');repeat('')}}}>
@@ -39,8 +40,9 @@ function Secret({mode,title,busy,error,submit,close}:{mode:Mode,title:string,bus
  </>}
  {mode==='restore'&&<p>选择备份后再指定新位置。普通库请留空，当前库和备份都会完整保留。</p>}
  {mode==='private'&&<p>仅在本次窗口中检索可见工作表，不加入索引、历史或图钉。需要本机 Excel 或 WPS，可读取最多 10 万个单元格。</p>}
- {secure&&<input aria-label="密码" autoFocus autoComplete="off" type="password" value={key} placeholder={fresh?'设置密码，至少 8 位':mode==='private'?'原表打开密码':mode==='restore'?'备份密码（普通库留空）':'资料库密码'} onChange={e=>set(e.target.value)}/>}
- {fresh&&secure&&<><input aria-label="确认密码" autoComplete="off" type="password" value={again} placeholder="再次输入密码" onChange={e=>repeat(e.target.value)}/>{again&&again!==key&&<span className="error">两次输入的密码不一致</span>}</>}
+ {fresh&&secure&&<label htmlFor="new-password">设置密码 · 至少 8 位</label>}
+ {secure&&<input id="new-password" data-initial-focus aria-describedby={fresh?"key-feedback":undefined} aria-label="密码" autoFocus autoComplete="off" type="password" value={key} placeholder={fresh?'设置密码，至少 8 位':mode==='private'?'原表打开密码':mode==='restore'?'备份密码（普通库留空）':'资料库密码'} onChange={e=>set(e.target.value)}/>}
+ {fresh&&secure&&<><label htmlFor="repeat-password">确认密码</label><input id="repeat-password" aria-describedby="key-feedback" aria-label="确认密码" autoComplete="off" type="password" value={again} placeholder="再次输入密码" onChange={e=>repeat(e.target.value)}/><span id="key-feedback" role="status" className={again&&again!==key?"error":"muted"}>{[remaining?"还差 "+remaining+" 位":"",again?(again!==key?"两次密码不一致":remaining?"":"两次密码一致"):"请再次输入密码"].filter(Boolean).join(" · ")}</span></>}
  {error&&<span role="alert" className="error">{error}</span>}
  <button className="primary" disabled={!!busy||!valid}>{busy||(fresh?'选择保存位置':mode==='restore'?'选择备份文件':mode==='private'?'只读打开':'解锁')}<ArrowRight/></button>
  </form></Modal>

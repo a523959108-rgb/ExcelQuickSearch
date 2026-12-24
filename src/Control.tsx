@@ -1,4 +1,5 @@
-import {useState} from "react"
+import {useState,useMemo,useRef} from "react"
+import {parseBatch,encodeBatch,inspectBatchColumns,foldBatch} from "./batchInput"
 import {Copy, Trash2, X, SquarePen, Save, Check, ListFilter, Search, ChevronDown} from "lucide-react"
 import {Modal} from "./Chrome"
 import {words,distinct,engine,copyText,copyTable,getValue,type Source,type Hit,type Scope,type Patch,type UI,type Batch,type Page,type Saved,type View,type Stats,type TableData,type CopySpec,type Alias} from "./data"
@@ -36,7 +37,7 @@ const extLabels=[["subsequence","不连续匹配"],["pinyin","全拼"],["initial
 export function SearchOptions({catalog,stats,pref,patch,close,scope,apply}:Catalog&PrefProps&{scope:Scope;apply:(s:Scope)=>void}){
  const [source,set]=useState(scope), [ext,change]=useState(pref.enhancements)
  return <Modal title="搜索范围与匹配方式" close={close}>
-  {!!source.sheetScope?.length&&<p>左侧已选 {source.sheetScope.length} 张工作表。选择单个文件可替换此范围。<button className="bare" onClick={()=>set({...source,sheetScope:undefined})}>清除多选</button></p>}
+  {!!source.sheetScope?.length&&<p>当前只搜 {source.sheetScope.map(s=>(catalog.find(c=>c.fileId===s.fileId)?.file??"未知来源")+" / "+s.sheet).join("、")}。以下选项可替换此范围。<button className="bare" onClick={()=>set({...source,sheetScope:undefined})}>清除多选</button></p>}
   <ScopeInput {...{catalog,stats,scope:source,apply:set}}/>
   <div className="wrap pad">
    {([["onlineOnly","仅在线数据"],["history","包含历史数据"],["visibleOnly","仅原表可见区域"],["searchFormulas","检索公式文字"]] as const).map(([key,label])=>
@@ -121,45 +122,67 @@ export function History({pref,patch,close,replay,current}:PrefProps&{replay:(q:V
   {pref.recent.map((v,i)=>row(v,i,false))}
  </Modal>
 }
-export function BatchPanel({pref,patch,close,run,initial}:PrefProps&{run:(b:Batch)=>void;initial?:Partial<Batch>}){
- const [raw,type]=useState(initial?.entries?.join("\n")??"")
- const mode=pref.mode, fill=mode==="reconcile"
+export function BatchPanel({pref,patch,close,run,initial,catalog}:PrefProps&{run:(b:Batch)=>void;initial?:Partial<Batch>;catalog:Source[]}){
+ const [raw,type]=useState(()=>encodeBatch(initial?.entries??[]))
+ const [mode,chooseMode]=useState(initial?.mode??pref.mode), fill=mode==="reconcile"
  const [exact,match]=useState(initial?.matchMode?initial.matchMode==="exact":fill)
+ const [strict,strictly]=useState(initial?.columnExact??fill)
  const [tabs,tab]=useState(false),[commas,comma]=useState(false),[semi,semicolon]=useState(false)
  const [field,setField]=useState(initial?.columnFilter??""),[returns,setReturns]=useState(initial?.returnColumns?.join("，")??"")
  const [col,select]=useState(""),[name,setName]=useState("")
- const lines=raw.replace(/\r\n?/g,"\n").replace(/\n$/,"").split("\n")
- const count=lines.reduce((n,line)=>Math.max(n,line.split("\t").length),1)
- const multi=fill&&count>1
- const re=new RegExp("["+(!fill&&tabs?"\\t":"")+(commas?",，":"")+(semi?";；":"")+"]")
- const entries=lines.flatMap(l=>(multi?l.split("\t")[+col-1]??"":l).split(re))
- const useful=entries.map(s=>s.trim().normalize("NFKC").toLowerCase()).filter(Boolean)
- const invalid=!useful.length||useful.length>2000||(multi&&!col)||(fill&&(!field.trim()||!words(returns).length))
- function go(){if(!invalid)run({mode,entries,matchMode:exact?"exact":"contains",columnFilter:field.trim(),returnColumns:words(returns)})}
- return <div className="batch" onKeyDown={e=>{if(e.ctrlKey&&e.key==="Enter")go()}}>
+ const input=useRef<HTMLTextAreaElement>(null),picker=useRef<HTMLSelectElement>(null)
+ const fieldBox=useRef<HTMLInputElement>(null),returnBox=useRef<HTMLInputElement>(null)
+ const {entries,width,error,pick}=useMemo(()=>parseBatch(raw,{fill,column:col,tabs,commas,semi}),[raw,fill,col,tabs,commas,semi])
+ const useful=entries.map(s=>foldBatch(s.trim())).filter(Boolean)
+ const labels=useMemo(()=>fill?words(returns):[],[fill,returns])
+ const {matched,fieldError,returnError}=useMemo(()=>inspectBatchColumns(catalog,pref.aliases,field,strict,labels),[catalog,pref.aliases,field,strict,labels])
+ const equal=foldBatch(field.trim()).startsWith("=")
+ const missingField=fill&&!field.trim()?"请填写匹配列":fieldError
+ const missingReturn=fill&&!labels.length?"请填写回填列":returnError
+ const inputError=error||(!useful.length?"请粘贴关键词":useful.length>2000?"超过 2,000 项，请拆批":"")
+ const invalid=inputError||missingField||missingReturn
+ const tip=invalid||(field.trim()?"匹配字段　"+matched.join("、"):"仅手动保存批量原文")
+ function go(){
+  if(invalid){
+   const target=inputError?error&&pick?picker:input:missingField?fieldBox:returnBox
+   target.current?.focus()
+   return
+  }
+  run({mode,entries,matchMode:exact?"exact":"contains",columnFilter:field.trim(),columnExact:strict||equal,returnColumns:labels})
+ }
+ return <div className="batch" onKeyDown={e=>{if(e.ctrlKey&&e.key==="Enter"&&!e.nativeEvent.isComposing){e.preventDefault();e.stopPropagation();go()}}}>
   <div className="stack grow">
    <div className="line">
-    <select value={mode} onChange={e=>{patch({mode:e.target.value as Batch["mode"]});match(e.target.value==="reconcile")}}>
+    <select aria-label="批量模式" value={mode} onChange={e=>{
+     const next=e.target.value as Batch["mode"]
+     chooseMode(next);patch({mode:next});match(next==="reconcile");strictly(next==="reconcile")
+    }}>
      <option value="lookup">查所有相关行</option><option value="reconcile">按原序回填</option>
     </select>
     <small>{entries.length} 行 · 有效 {useful.length} · 去重 {distinct(useful).length}</small>
     <div className="grow"/><button className="icon" title="收起批量栏" onClick={close}><ChevronDown/></button>
    </div>
-   <textarea autoFocus placeholder="从表格粘贴一列关键词，每行一个。Ctrl + Enter 执行。" value={raw} onChange={e=>{type(e.target.value);select("")}}/>
+   <textarea ref={input} autoFocus placeholder="粘贴关键词或 Excel 多列数据。Ctrl + Enter 执行。" value={raw} onChange={e=>type(e.target.value)}/>
    <div className="line">
-    {multi?<Pick label="请选择关键词列" values={Array.from({length:count},(_,i)=>String(i+1))} value={col} set={select}/>:!fill&&<Tick label="制表符" v={tabs} change={tab}/>}
-    <Tick label="逗号" v={commas} change={comma}/><Tick label="分号" v={semi} change={semicolon}/>
+    {pick?<select ref={picker} title="请选择关键词列" aria-label="请选择关键词列" value={+col<=width?col:""} onChange={e=>select(e.target.value)}>
+     <option value="">请选择关键词列</option>{Array.from({length:width},(_,i)=><option key={i} value={i+1}>第 {i+1} 列</option>)}
+    </select>:!fill&&<Tick label="制表符" v={tabs} change={tab}/>}
+    {!pick&&<><Tick label="逗号" v={commas} change={comma}/><Tick label="分号" v={semi} change={semicolon}/></>}
     <small className="clip" title={entries.slice(0,8).join(" / ")}>预览　{entries.slice(0,4).join(" / ")}</small>
    </div>
   </div>
   <div className="stack grow">
-   <div className="line"><Text value={field} onChange={setField} placeholder={fill?"匹配列（必填）":"限定匹配列（选填）"}/><Tick label="整格匹配" v={exact} change={match}/></div>
-   {fill&&<Text value={returns} onChange={setReturns} placeholder="回填列（必填，多列用逗号分隔）"/>}
-   <div className="line"><Pick label="读取清单" values={pref.batches.map(b=>b.name)} set={s=>{if(s){setName(s);type(pref.batches.find(b=>b.name===s)!.entries.join("\n"));select("")}}}/><Text value={name} onChange={setName} placeholder="本库清单名"/>
-    <button title="保存输入清单" className="icon" disabled={!name.trim()||!!invalid} onClick={()=>patch({batches:[{name,entries},...pref.batches.filter(b=>b.name!==name)]})}><Save/></button>
+   <div className="line">
+    <input ref={fieldBox} className="txt grow" value={field} onChange={e=>setField(e.target.value)} placeholder={fill?"匹配列（必填）":"限定匹配列（选填）"}/>
+    <label title={equal?"去掉开头的 = 可切换列名匹配方式":"不勾选时，列名按包含或别名匹配"}><input type="checkbox" checked={strict||equal} disabled={equal} onChange={e=>strictly(e.target.checked)}/>精确列名</label>
+    <Tick label="整格匹配" v={exact} change={match}/>
+   </div>
+   {fill&&<input ref={returnBox} className="txt" value={returns} onChange={e=>setReturns(e.target.value)} placeholder="回填列（必填，多列用逗号分隔）" title="按完整列名回填，缺列和空值分别标注"/>}
+   <div className="line"><Pick label="读取清单" values={pref.batches.map(b=>b.name)} set={s=>{if(s){setName(s);type(encodeBatch(pref.batches.find(b=>b.name===s)!.entries));select("")}}}/><Text value={name} onChange={setName} placeholder="本库清单名"/>
+    <button title="保存输入清单" className="icon" disabled={!name.trim()||!!inputError} onClick={()=>patch({batches:[{name,entries},...pref.batches.filter(b=>b.name!==name)]})}><Save/></button>
     <button title="删除同名清单" className="icon" disabled={!pref.batches.some(b=>b.name===name)} onClick={()=>patch({batches:pref.batches.filter(b=>b.name!==name)})}><Trash2/></button>
    </div>
-   <div className="line"><small className="grow clip warn">{useful.length>2000?"超过 2,000 项，请拆批":fill&&!exact?"包含匹配可能引入多条记录":"仅手动保存批量原文"}</small><button className="primary" disabled={!!invalid} onClick={go}><Search/>执行查询</button></div>
+   <div className="line"><small role="status" title={tip} className={"grow clip"+(invalid?" warn":"")}>{tip}</small><button className="primary" disabled={!!invalid} onClick={go}><Search/>执行查询</button></div>
   </div>
  </div>
 }
@@ -173,7 +196,10 @@ export function BatchResults({page,query,close,initial,save,copy}:{
  const [error,fail]=useState("")
  const size=100
  const main=page.main??[],labels=query.returnColumns??[]
- const table={headers:["原序号","原词","状态","命中数",...labels],rows:main.map(r=>[String(r.inputRow),r.raw,({blank:"空行",none:"未命中",one:"唯一命中",many:"多条匹配"})[r.status]+(r.duplicate?" · 重复":""),String(r.count),...labels.map((_,i)=>r.output[i]??"")])}
+ const table={headers:page.mainHeaders??[],rows:main.map(r=>[
+  String(r.inputRow),r.raw,({blank:"空行",none:"未命中",one:"唯一命中",many:"多条命中"})[r.status],String(r.count),
+  ...labels.map((_,i)=>r.output[i]??""),r.duplicate?"是":"否",r.matched,r.note
+ ])}
  useEffect(()=>{
   if(!detail)return
   let live=true
@@ -181,13 +207,13 @@ export function BatchResults({page,query,close,initial,save,copy}:{
   return ()=>{live=false}
  },[offset])
  const total=detail?page.detailCount??0:main.length
- return <Modal title={missing?"未命中清单":detail?"逐项命中明细":"按原序回填"} close={close} wide>
+ return <Modal title={missing?"未命中清单":detail?"按序明细":"回填表"} close={close} wide>
   {missing?<><textarea readOnly rows={10} value={page.unmatchedKeywords?.join("\n")}/><button className="primary" onClick={()=>copy({headers:["未命中"],rows:page.unmatchedKeywords!.map(x=>[x])},false)}>复制未命中项</button></>:<>
    <p>仅唯一命中写入回填列。空行、重复项和原始序号均保留。<span className="accent" role="status">{copied||"单击结果值即可复制。"}</span></p>
    {error&&<p className="error">{error}</p>}
    <div className="previewtable"><table><thead><tr>{(detail?["原序号","来源","工作表","记录"]:table.headers).map((x,i)=><th key={i}>{x}</th>)}</tr></thead>
     <tbody>{(detail?rows.map(h=>[String(h.inputRow),h.file,h.sheet,h.values.join("　")]):table.rows.slice(offset,offset+size)).map((r,i)=><tr key={i}>{r.map((v,j)=>{
-     const clickable=(detail?j===3:j>=4)&&!!v.trim()
+     const clickable=(detail?j===3:j>=4&&j<4+labels.length)&&!!v.trim()
      return <td key={j} title={v} className={clickable?"copy-value":""} onClick={clickable?e=>{
       if(e.ctrlKey||e.shiftKey||e.altKey||e.metaKey||e.detail>1)return
       void copyText(v).then(()=>message("已复制单元格")).catch(e=>fail(String(e)))
@@ -195,8 +221,8 @@ export function BatchResults({page,query,close,initial,save,copy}:{
     })}</tr>)}</tbody>
    </table></div>
    <div className="buttons"><small>共 {total} 条</small><button disabled={!offset} onClick={()=>set(offset-size)}>上一页</button><button disabled={offset+size>=total} onClick={()=>set(offset+size)}>下一页</button><div className="grow"/>
-    {!detail&&<><button onClick={()=>copy(table,true)}>复制主表</button><button onClick={()=>copy({headers:labels,rows:table.rows.map(r=>r.slice(4))},false)}>只复制回填列</button></>}
-    <button className="primary" onClick={save}>下载新表</button>
+    {!detail&&<><button onClick={()=>copy(table,true)}>复制主表</button><button onClick={()=>copy({headers:labels,rows:table.rows.map(r=>r.slice(4,4+labels.length))},false)}>只复制回填列</button></>}
+    <button className="primary" onClick={save}>下载{detail?"按序明细":"回填表"}（{total} 行）</button>
    </div></>}
  </Modal>
 }

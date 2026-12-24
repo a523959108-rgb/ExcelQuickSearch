@@ -9,6 +9,8 @@ use opportunity::Opportunity;
 pub(super) struct LinkedCell {
     file_id: i64,
     sheet: String,
+    block: String,
+    blocks: Option<String>,
     columns: Columns,
     value: String,
     exact: bool,
@@ -94,7 +96,7 @@ struct Columns {
 
 impl Columns {
     fn new(source: String, explicit: HashSet<String>) -> Self {
-        let field = Field::parse(&source).filter(|f| !f.paired);
+        let field = Field::parse(&source);
         Self {
             source,
             field,
@@ -102,32 +104,56 @@ impl Columns {
         }
     }
 
+    // A combined source normally identifies its entity by code. A manually
+    // selected pure name column opts in to matching the name instead.
+    fn role(&self, source: &Field) -> Role {
+        if !source.paired {
+            source.first
+        } else if !self.explicit.is_empty()
+            && self
+                .explicit
+                .iter()
+                .all(|name| Field::parse(name).is_some_and(|f| !f.paired && f.first == Role::Name))
+        {
+            Role::Name
+        } else {
+            Role::Code
+        }
+    }
+    fn source_part(&self) -> Part {
+        self.field
+            .as_ref()
+            .filter(|f| f.paired)
+            .map_or(Part::Whole, |f| Part::Pair {
+                code_first: f.first == Role::Code,
+                requested: self.role(f),
+            })
+    }
     fn target(&self, header: &str) -> Option<Part> {
         let name = normalized(header);
         let manual = !self.explicit.is_empty();
         if manual && !self.explicit.contains(&name) {
             return None;
         }
-        if name == self.source {
+        if name == self.source && self.field.is_none() {
             return Some(Part::Whole);
         }
         let fallback = manual.then_some(Part::Whole);
-        let Some(source) = &self.field else {
-            return fallback;
-        };
         let Some(dest) = Field::parse(&name) else {
             return fallback;
         };
-        if !manual && dest.subject != source.subject {
-            return None;
-        }
+        let requested = match &self.field {
+            Some(source) if manual || source.subject == dest.subject => self.role(source),
+            None if manual => Role::Code,
+            _ => return None,
+        };
         if dest.paired {
             Some(Part::Pair {
                 code_first: dest.first == Role::Code,
-                requested: source.first,
+                requested,
             })
         } else {
-            (manual || source.first == dest.first).then_some(Part::Whole)
+            (manual || requested == dest.first).then_some(Part::Whole)
         }
     }
 }
@@ -137,8 +163,8 @@ pub(crate) fn linked_targets(column: &str, names: &[String]) -> Vec<String> {
         return Vec::new();
     }
     let columns = Columns::new(normalized(column), HashSet::new());
-    // Batch comparison defaults to the first matching header. Prefer a pure
-    // code/name over a cell which requires splitting; retain all linked targets.
+    // Prefer a pure code/name when suggesting matches. The caller must
+    // still confirm the selection when multiple columns are eligible.
     let mut whole = Vec::new();
     let mut pairs = Vec::new();
     for name in names {
@@ -162,24 +188,45 @@ fn paired_part(value: &str, code_first: bool, requested: Role) -> Option<&str> {
             value.rsplit_once(delim)
         }
     };
-    let (left, right) = split(|c| {
-        matches!(
-            c,
-            '/' | '|' | '\\' | '\t' | '\r' | '\n' | ';' | ',' | '、' | '—'
-        )
-    })
-    .or_else(|| {
-        [('(', ')'), ('[', ']'), ('【', '】')]
-            .into_iter()
-            .find_map(|(open, close)| {
+    // Match the boundary nearest the code. Delimiters inside the name
+    // ("OP-002 - 东区 / 试点", "OP-005 - 北区，乙") are not boundaries.
+    let sep = |c: char| c.is_whitespace() || matches!(c, '/' | '|' | '\\' | ';' | ',' | '、' | '—');
+    let (left, right) = [('(', ')'), ('[', ']'), ('【', '】')]
+        .into_iter()
+        .find_map(|(open, close)| {
+            if code_first {
+                value
+                    .strip_prefix(open)
+                    .and_then(|v| v.split_once(close))
+                    .or_else(|| {
+                        value
+                            .strip_suffix(close)?
+                            .split_once(open)
+                            .filter(|(code, _)| !code.trim().contains(sep))
+                    })
+            } else {
                 value
                     .strip_suffix(close)
                     .and_then(|v| v.rsplit_once(open))
-                    .or_else(|| value.strip_prefix(open).and_then(|v| v.split_once(close)))
+                    .or_else(|| {
+                        value
+                            .strip_prefix(open)?
+                            .rsplit_once(close)
+                            .filter(|(_, code)| !code.trim().contains(sep))
+                    })
+            }
+        })
+        .or_else(|| {
+            split(sep).map(|(l, r)| {
+                if code_first {
+                    let r = r.trim_start_matches(sep);
+                    (l, r.strip_prefix("- ").unwrap_or(r))
+                } else {
+                    let l = l.trim_end_matches(sep);
+                    (l.strip_suffix(" -").unwrap_or(l), r)
+                }
             })
-    })
-    .or_else(|| value.split_once(" - "))
-    .or_else(|| split(char::is_whitespace))?;
+        })?;
     Some(
         if code_first == (requested == Role::Code) {
             left
@@ -190,20 +237,61 @@ fn paired_part(value: &str, code_first: bool, requested: Role) -> Option<&str> {
     )
 }
 
+impl Part {
+    fn extract(self, value: &str) -> &str {
+        match self {
+            Self::Whole => value,
+            Self::Pair {
+                code_first,
+                requested,
+            } => paired_part(value, code_first, requested).unwrap_or(value),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Whole => "原值",
+            Self::Pair {
+                requested: Role::Code,
+                ..
+            } => "提取编码",
+            Self::Pair {
+                requested: Role::Name,
+                ..
+            } => "提取名称",
+        }
+    }
+}
+
+pub(crate) fn linked_preview(a: &Value) -> Value {
+    let column = text(&a["column"]);
+    let names = strings(&a["names"]);
+    let manual: HashSet<_> = strings(&a["targets"])
+        .iter()
+        .map(|n| normalized(n))
+        .collect();
+    let columns = Columns::new(normalized(column), manual);
+    let source = columns.source_part();
+    let value = normalized(text(&a["value"]));
+    let rules: Vec<_> = names
+        .iter()
+        .filter_map(|n| {
+            columns
+                .target(n)
+                .map(|p| json!({"name":n,"rule":p.label()}))
+        })
+        .collect();
+    json!({"key":source.extract(&value),"rule":source.label(),"targets":rules})
+}
+
 pub(super) fn alignment_key(column: &str, header: &str) -> impl Fn(&str) -> String {
-    let part = Columns::new(normalized(column), HashSet::from([normalized(header)])).target(header);
+    let part = Columns::new(normalized(header), HashSet::from([normalized(column)])).source_part();
     move |raw| {
         let value = normalized(raw);
-        if let Some(Part::Pair {
-            code_first,
-            requested,
-        }) = part
-        {
-            if let Some(key) = paired_part(&value, code_first, requested) {
-                return key.to_owned();
-            }
+        match part {
+            Part::Whole => value,
+            _ => part.extract(&value).to_owned(),
         }
-        value
     }
 }
 
@@ -240,10 +328,22 @@ impl LinkedCell {
         if fields.contains("") {
             return Err("联查目标列名不能为空".into());
         }
+        let columns = Columns::new(column, fields);
+        let value = columns.source_part().extract(&value).to_owned();
+        if value.is_empty() {
+            return Err("没有可联查的编码或名称，请检查混合列取值".into());
+        }
+        let blocks = match &input["blocks"] {
+            Value::Null => None,
+            Value::Array(_) => Some(input["blocks"].to_string()),
+            _ => return Err("联查表块范围无效".into()),
+        };
         Ok(Some(Self {
             file_id,
+            block: text(&source["block"]).to_owned(),
+            blocks,
             sheet: sheet.to_owned(),
-            columns: Columns::new(column, fields),
+            columns,
             value,
             exact,
             last_schema: String::new(),
@@ -262,23 +362,24 @@ impl LinkedCell {
         // global search. Never silently broaden it to all workbooks.
         if (!scope.is_null() && list(scope).is_empty())
             || !c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM active_rows WHERE file_id=?1 AND sheet_name=?2)",
-                params![self.file_id, self.sheet],
+                "SELECT EXISTS(SELECT 1 FROM active_rows WHERE file_id=?1 AND sheet_name=?2 AND (?3='' OR block_key=?3))",
+                params![self.file_id, self.sheet,self.block],
                 |r| r.get::<_, bool>(0),
             )?
         {
             clauses.push("0".into());
         } else {
-            clauses.push("NOT (a.file_id=CAST(? AS INTEGER) AND a.sheet_name=?)".into());
-            params.extend([self.file_id.to_string(), self.sheet.clone()]);
+            clauses.push("NOT (a.file_id=CAST(? AS INTEGER) AND a.sheet_name=? AND (?='' OR a.block_key=?))".into());
+            params.extend([self.file_id.to_string(), self.sheet.clone(),self.block.clone(),self.block.clone()]);
+            if let Some(blocks)=&self.blocks {
+                clauses.push("(a.file_id,a.sheet_name,a.block_key) IN (SELECT json_extract(value,'$.fileId'), json_extract(value,'$.sheet'), json_extract(value,'$.block') FROM json_each(?))".into());
+                params.push(blocks.clone());
+            }
         }
         Ok(())
     }
 
     fn may_split(&self, c: &Connection, scope: &Value) -> Fallible<bool> {
-        if self.columns.field.is_none() {
-            return Ok(false);
-        }
         if !self.columns.explicit.is_empty() {
             return Ok(self
                 .columns
@@ -286,18 +387,21 @@ impl LinkedCell {
                 .iter()
                 .any(|name| matches!(self.columns.target(name), Some(Part::Pair { .. }))));
         }
+        if self.columns.field.is_none() {
+            return Ok(false);
+        }
         // Only inspect current target schemas. An unrelated workbook or a
         // staged version with a compound header must not disable exact FTS.
         let mut stmt = c.prepare(
             "SELECT s.headers_json FROM files f JOIN sheets s ON s.version_id=f.active_version_id
-             WHERE NOT (f.id=?1 AND s.sheet_name=?2)
+             WHERE NOT (f.id=?1 AND s.sheet_name=?2 AND (?4='' OR s.block_key=?4))
                AND (?3 IS NULL OR (f.id,s.sheet_name) IN (
                  SELECT json_extract(value,'$.fileId'),json_extract(value,'$.sheet') FROM json_each(?3)
                ))
              GROUP BY s.schema_hash",
         )?;
         let selected = (!scope.is_null()).then(|| scope.to_string());
-        let mut rows = stmt.query(params![self.file_id, self.sheet, selected])?;
+        let mut rows = stmt.query(params![self.file_id, self.sheet, selected, self.block])?;
         while let Some(row) = rows.next()? {
             let headers: Vec<String> = serde_json::from_str(&row.get::<_, String>(0)?)?;
             if headers
@@ -342,17 +446,11 @@ impl LinkedCell {
                 continue;
             }
             let actual = normalized(value);
-            let matched = if !self.exact {
-                actual.contains(&self.value)
-            } else if let Part::Pair {
-                code_first,
-                requested,
-            } = part
-            {
-                actual == self.value
-                    || paired_part(&actual, code_first, requested) == Some(self.value.as_str())
+            let key = part.extract(&actual);
+            let matched = if self.exact {
+                key == self.value
             } else {
-                actual == self.value
+                key.contains(&self.value)
             };
             if matched {
                 h.matched_columns.push(h.headers[i].clone());
@@ -422,6 +520,15 @@ mod tests {
             .filter(|v| v["file"] == "甲.xlsx" && v["sheet"] == "客户")
             .collect();
         assert_eq!(source.len(), 2);
+        for (left, right) in [(source[0], source[1]), (source[1], source[0])] {
+            let mut scoped = json!({"linkedCell":{"source":left,"column":"订单ID","value":lookup,
+                "matchMode":"exact","blocks":[right]}});
+            let page = command(&db, "search", scoped.clone())?;
+            assert_eq!(page["total"], 1);
+            assert_eq!(page["items"][0]["block"], right["block"]);
+            scoped["linkedCell"]["blocks"] = json!([]);
+            assert_eq!(command(&db, "search", scoped)?["total"], 0);
+        }
         let id = &source[0]["fileId"];
         let mut args = json!({"query":"","groupBy":"sheet","linkedCell":{
             "source":{"fileId":id,"sheet":"客户"},"column":" 订单id ","value":lookup,"matchMode":"exact"
@@ -617,6 +724,56 @@ mod tests {
     }
 
     #[test]
+    fn opportunity_compound_keys_respect_name_punctuation_and_reverse_lookup() -> Res<()> {
+        let dir = tempfile::tempdir().map_err(err)?;
+        let db = dir.path().join("app.db");
+        fs::write(dir.path().join("A.csv"),"CRM 机会点编码,客户\nOP-001,甲\nOP-002,乙\nOP-003,丙\nOP-004,丁\nOP-005,戊\n,己\nOP-999,庚\n").map_err(err)?;
+        fs::write(dir.path().join("B.csv"),"机会点编/名称,合同\nOP-001 / 华北系统,HT-11\nOP-001/分期,HT-12\nOP-002 - 东区 / 试点,HT-21\nOP-003/OP-002、华南,HT-31\nOP-004,HT-41\nOP-005 - 北区，乙,HT-51\n,HT-61\n").map_err(err)?;
+        init(&db)?;
+        sync(&db, Some(dir.path()), |_, _, _| {})?;
+        let cat = command(&db, "catalog", json!({}))?;
+        let side = |file: &str| {
+            list(&cat)
+                .iter()
+                .find(|s| text(&s["file"]) == file)
+                .unwrap()
+                .clone()
+        };
+        let (a, b) = (side("A.csv"), side("B.csv"));
+        let preview = command(
+            &db,
+            "linked_preview",
+            json!({"column":b["headers"][0],"value":"OP-002 - 东区 / 试点","names":a["headers"]}),
+        )?;
+        assert_eq!(preview["key"], "op-002");
+        assert_eq!(preview["targets"][0]["name"], "CRM 机会点编码");
+        for mode in ["contains", "exact"] {
+            for (src, value, target_row) in [
+                (&a, "OP-002", 4),
+                (&a, "OP-005", 7),
+                (&b, "OP-001 / 华北系统", 2),
+                (&b, "OP-003/OP-002、华南", 4),
+            ] {
+                let page = command(
+                    &db,
+                    "search",
+                    json!({"linkedCell":{"source":src,"column":src["headers"][0],"value":value,"matchMode":mode}}),
+                )?;
+                assert_eq!(page["total"], 1);
+                assert_eq!(page["items"][0]["row"], target_row);
+            }
+        }
+        let mut args = json!({"source":a,"target":b});
+        args["source"]["column"] = a["headers"][0].clone();
+        args["target"]["column"] = b["headers"][0].clone();
+        let page = command(&db, "align", args)?;
+        for (key, n) in [("one", 4), ("many", 1), ("none", 1), ("blank", 1)] {
+            assert_eq!(page[key], n);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn compound_values_keep_codes_and_names_separate() {
         let matches = |column: &str, value: &str, header: &str, actual: &str, visible: bool| {
             let request = json!({"linkedCell":{"source":{"fileId":1,"sheet":"A"},
@@ -638,6 +795,8 @@ mod tests {
             ("机会点名称/机会点编码", "北区 项目 / OP-001"),
             ("机会点编/名称", "OP-001\r\n北区 项目"),
             ("机会点编号/名称", "【OP-001】北区 项目"),
+            ("机会点编号/名称", "OP-001（北区 项目）"),
+            ("机会点名称/编号", "【北区 项目】OP-001"),
             ("机会点编码/名称", "OP-001 北区 项目"),
         ] {
             assert!(matches("机会点编码", "op-001", header, actual, false));

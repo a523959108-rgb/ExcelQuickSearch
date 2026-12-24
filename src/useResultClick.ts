@@ -21,7 +21,7 @@ export function useResultClick(queryId:string|undefined,notify:(s:string)=>void,
   }
   const timer=window.setTimeout(()=>{
    cancel()
-   void copyText(value).then(()=>notify("已复制单元格")).catch(e=>problem(String(e)))
+   void copyText(value).then(()=>notify("已复制 1 格 · 不含表头")).catch(e=>problem(String(e)))
   },260)
   pending.current=cancel
   window.addEventListener("pointerdown",cancel,true)

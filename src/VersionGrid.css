@@ -74,3 +74,5 @@
 .vg-timeline .vg-values {white-space:pre-wrap}
 .vg-timeline .vg-values span {color:var(--muted)}
 .vg-timeline .vg-values strong {color:var(--green)}
+.vg-timeline .vg-title strong{max-height:none;overflow-wrap:anywhere}
+.vg-timeline .vg-title p{font-size:12px;color:var(--muted);margin:3px 0;white-space:normal}

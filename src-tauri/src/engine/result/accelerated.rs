@@ -59,6 +59,10 @@ struct View {
     // Inclusive running totals over original source rows. Never expand a join.
     ends: Vec<u64>,
     counts: [usize; 4],
+    unique: bool,
+    details: u64,
+    distinct: u64,
+    uses: Vec<u32>,
     empty: Option<Vec<usize>>,
 }
 
@@ -209,7 +213,7 @@ fn build(
     let (n, m) = (count(left)?, count(right)?);
     // Account conservatively for both the temporary key dictionary and the
     // later pagination/range buffers. Fall back before allocating large vectors.
-    let mut cost = n.saturating_mul(40).saturating_add(m.saturating_mul(32));
+    let mut cost = n.saturating_mul(40).saturating_add(m.saturating_mul(36));
     if cost > budget {
         return Ok(None);
     }
@@ -375,10 +379,12 @@ impl Index {
         }
     }
 
-    fn view(&self, status: &str, task: u64) -> Fallible<View> {
+    fn view(&self, status: &str, task: u64, unique: bool) -> Fallible<View> {
         let mut ends = Vec::with_capacity(self.left.len());
         let mut counts = [0; 4];
         let mut total = 0u64;
+        let (mut details, mut distinct) = (0u64, 0u64);
+        let mut uses = vec![0u32; self.spans.len()];
         for i in 0..self.left.len() {
             if i % 4096 == 0 {
                 check(task)?;
@@ -386,7 +392,20 @@ impl Index {
             let class = self.class(i);
             counts[class] += 1;
             if status == "all" || status == STATUSES[class] {
-                total += u64::from(self.range(i)[1].max(1));
+                let n = u64::from(self.range(i)[1]);
+                let k = self.keys[i] as usize;
+                details += n;
+                if k >= 2 {
+                    uses[k] += 1;
+                    if uses[k] == 1 {
+                        distinct += n;
+                    }
+                }
+                if unique {
+                    total = distinct;
+                } else {
+                    total += n.max(1);
+                }
             }
             ends.push(total);
         }
@@ -394,6 +413,10 @@ impl Index {
             status: status.into(),
             ends,
             counts,
+            unique,
+            details,
+            distinct,
+            uses,
             empty: None,
         })
     }
@@ -438,9 +461,10 @@ impl Index {
         let (filter, offset, limit) = alignment::paging(a)?;
         let status = if filter.is_empty() { "all" } else { filter };
         self.apply(a);
+        let unique = yes(&a["uniqueTargets"]);
         let mut view = match self.view.take() {
-            Some(v) if v.status == status => v,
-            _ => self.view(status, task)?,
+            Some(v) if v.status == status && v.unique == unique => v,
+            _ => self.view(status, task, unique)?,
         };
         let mut empty = vec![];
         if yes(&a["hideEmpty"]) {
@@ -456,6 +480,7 @@ impl Index {
         let mut fetch = |side: &Side, id: i64| -> Fallible<(u32, String)> {
             Ok(get.query_row(params![side.id, id], |r| Ok((r.get(0)?, r.get(1)?)))?)
         };
+        let source_key = linked::alignment_key(&right.headers[right.col], &left.headers[left.col]);
         let mut items = Vec::with_capacity(limit);
         let mut bytes = 0usize;
         for pos in offset as u64..total.min(offset.saturating_add(limit) as u64) {
@@ -478,16 +503,17 @@ impl Index {
             }
             items.push(
                 json!({"left":src,"right":dst,"sourceRow":source_row,"targetRow":target_row,
-                "status":STATUSES[self.class(i)],"count":n,"ordinal":seq+1}),
+                "sourceCount":view.uses[self.keys[i] as usize],"key":source_key(&src[left.col]),"status":STATUSES[self.class(i)],"count":n,"ordinal":seq+1}),
             );
         }
+        let (details, distinct) = (view.details, view.distinct);
         self.view = Some(view);
         let backend = if self.verified.is_some() {
             "gpu"
         } else {
             "cpu"
         };
-        let mut result = json!({"total":total,"one":one,"many":many,"none":none,"blank":blank,
+        let mut result = json!({"total":total,"details":details,"distinct":distinct,"one":one,"many":many,"none":none,"blank":blank,
             "revision":rev,"stale":left.stale||right.stale,"empty":empty,"backend":backend,"threads":self.threads});
         result["items"] = items.into();
         if let Some(reason) = self.reason {
@@ -636,6 +662,12 @@ mod tests {
             }
         }
         a["status"] = "all".into();
+        a["uniqueTargets"] = true.into();
+        a["offset"] = 0.into();
+        let unique = assert_equivalent(&db, &a, "gpu")?;
+        assert_eq!(unique["total"], 3);
+        assert_eq!(unique["items"][0]["key"], "op-1");
+        a["uniqueTargets"] = false.into();
         a["offset"] = 1.into();
         for bad in [
             json!(123),
@@ -689,6 +721,58 @@ mod tests {
         assert!(command(&db, "align_page", a.clone()).is_err());
         a["revision"] = command(&db, "get", json!({}))?["revision"].clone();
         assert_eq!(command(&db, "align_page", a).unwrap_err(), EXPIRED);
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_key_totals_use_original_target_rows_across_pages() -> Fallible<()> {
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("test.db");
+        fs::write(
+            dir.path().join("A.csv"),
+            "机会点编码,客户\nOP-1,甲\nOP-1,乙\nOP-2,丙\nOP-2,丁\nOP-3,戊\nOP-4,己\n,庚\n",
+        )?;
+        fs::write(dir.path().join("B.csv"),"机会点编/名称,金额\nOP-1 / 甲,100\nOP-2 - 乙 / 试点,200\nOP-2 - 北区，乙,300\nOP-3,400\n")?;
+        init(&db)?;
+        sync(&db, Some(dir.path()), |_, _, _| {})?;
+        let cat = command(&db, "catalog", json!({}))?;
+        let info = command(&db, "get", json!({}))?;
+        let side = |file: &str| {
+            list(&cat)
+                .iter()
+                .find(|s| text(&s["file"]) == file)
+                .unwrap()
+                .clone()
+        };
+        let mut a = json!({"dbId":info["dbId"],"revision":info["revision"],"source":side("A.csv"),"target":side("B.csv"),"limit":2});
+        a["source"]["column"] = "机会点编码".into();
+        a["target"]["column"] = "机会点编/名称".into();
+        // A local plan avoids racing other tests using the desktop plan slot.
+        let c = open(&db)?;
+        let (left, right) = alignment::sides(&c, &a)?;
+        let mut index = build(&c, &a, &left, &right, BUDGET)?.unwrap();
+        for (unique, total, amount) in [(false, 9, 1600), (true, 4, 1000)] {
+            a["uniqueTargets"] = unique.into();
+            let mut sum = 0;
+            for offset in (0..total).step_by(2) {
+                a["offset"] = offset.into();
+                let page = command(&db, "align", a.clone())?;
+                let fast = index.page(&c, &a, &left, &right, number(&info["revision"])?)?;
+                for k in ["items", "details", "distinct", "total"] {
+                    assert_eq!(page[k], fast[k]);
+                }
+                assert_eq!(page["total"], total);
+                assert_eq!(page["details"], 7);
+                assert_eq!(page["distinct"], 4);
+                if offset == 0 {
+                    assert_eq!(page["items"][0]["sourceCount"], 2);
+                }
+                for item in list(&page["items"]) {
+                    sum += text(&item["right"][1]).parse::<i32>().unwrap_or_default();
+                }
+            }
+            assert_eq!(sum, amount);
+        }
         Ok(())
     }
 

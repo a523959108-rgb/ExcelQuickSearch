@@ -12,10 +12,12 @@ import {ArrowLeft,ArrowRight,MoveHorizontal,RotateCcw,Expand,Copy,ClipboardCopy,
 import {copyText,copyTable} from "./data"
 import {useTableMenu,type Action} from "./TableMenu"
 import {useResultClick} from "./useResultClick"
+import {useSheetEdges} from "./useSheetEdges"
 import "./Results.css"
 export {ColumnsDialog}
 
 export interface Board{
+ linkedScroll?:Map<string,number>
  fold?:{closed:boolean};groupPage?:(group:string,offset:number,size:number)=>Promise<Hit[]>
  anchors?:Record<string,Anchor>
  area:Area;pref:UI;patch:Patch;items:Hit[];choice:Choice;pick:(sel:Choice)=>void
@@ -244,12 +246,61 @@ function ResultGroup(p:WithAnchors&{pager?:Pager}){
  const virtualRows=virtual.getVirtualItems()
  const top=virtualRows[0]?.start??0,bottom=virtual.getTotalSize()-(virtualRows.at(-1)?.end??0)
  const position=p.pager?.position
+ const linkKey=JSON.stringify([g,key,first.fileId,first.sheet,first.block,compact])
+ const memory=p.linkedScroll
  useLayoutEffect(()=>{
   const el=scroller.current
-  if(!position||!el)return
+  if(!memory||!el)return
+  el.scrollTo(memory.get(linkKey)??0,position?.y??0)
+  const remember=()=>memory.set(linkKey,el.scrollLeft)
+  el.addEventListener("scroll",remember)
+  return ()=>{remember();el.removeEventListener("scroll",remember)}
+ },[memory,linkKey,token,collapse,position])
+ useSheetEdges(scroller,collapse||!!compact||!!p.cards,top,bottom,leftGap,rightGap,columns,width)
+ function navigate(e:React.KeyboardEvent<HTMLDivElement>){
+  if(e.altKey||e.ctrlKey||e.metaKey||e.nativeEvent.isComposing)return
+  const cell=(e.target as HTMLElement).closest<HTMLElement>("td.cell,td.lead")
+  const el=scroller.current
+  if(!el||!cell||!(e.target as HTMLElement).matches("input[type=checkbox],td.cell"))return
+  let row=Number(cell.closest("tr")?.dataset.index)
+  let col=columns.indexOf(cell.dataset.field??"")
+  switch(e.key){
+   case "ArrowDown":row++;break
+   case "ArrowUp":row--;break
+   case "ArrowRight":if(!compact)col++;break
+   case "ArrowLeft":col--;break
+   case " ":
+    if(col>=0){e.preventDefault();exec(()=>selectRow(items[row],!selected.has(items[row].id),e.shiftKey))}
+    return
+   case "Enter":
+    if(col>=0){e.preventDefault();preview({name:columns[col],value:getValue(items[row],columns[col])})}
+    return
+   default:return
+  }
+  if(row<0||row>=items.length||col< -1||col>=columns.length)return
+  e.preventDefault()
+  const target=()=>el.querySelector<HTMLElement>('tr[data-index="'+row+'"] '+(col<0?".lead input":'td[data-field="'+CSS.escape(columns[col])+'"]'))
+  const activate=()=>{
+   const next=target()
+   if(!next)return false
+   next.focus({preventScroll:true})
+   const box=next.getBoundingClientRect(), lead=el.querySelector("th.lead")!.getBoundingClientRect(), trail=el.querySelector("th.trail")!.getBoundingClientRect()
+   if(col>=0)el.scrollLeft+=box.left<lead.right||box.width>trail.left-lead.right?box.left-lead.right:Math.max(0,box.right-trail.left)
+   el.scrollTop+=box.top<lead.bottom?box.top-lead.bottom:Math.max(0,box.bottom-el.getBoundingClientRect().top-el.clientHeight)
+   return true
+  }
+  if(!activate()){
+   virtual.scrollToIndex(row,{align:"auto"})
+   if(wide&&col>=0)horizontal.scrollToIndex(col,{align:"center"})
+   requestAnimationFrame(()=>{if(el.isConnected&&el.contains(document.activeElement))activate()})
+  }
+ }
+ useLayoutEffect(()=>{
+  const el=scroller.current
+  if(memory||!position||!el)return
   el.scrollTo(position.x,position.y)
   return ()=>{position.x=el.scrollLeft;position.y=el.scrollTop}
- },[position])
+ },[position,memory])
  const close=()=>show(undefined)
  const setWidths=(w:Record<string,number>)=>patch({columns:{...pref.columns,[key]:{...config,width:w}}})
  const exec=(op:()=>Promise<void>)=>{void op().catch(e=>p.problem(String(e)))}
@@ -328,6 +379,7 @@ function ResultGroup(p:WithAnchors&{pager?:Pager}){
    {p.remove?<button title="移除快照" className="icon" onClick={()=>p.remove!(hit)}><Trash2/></button>:
    <button title={hit.pinned?"已固定":"固定此行"} className={"icon"+(hit.pinned?" accent":"")} onClick={()=>p.pin(hit)}><Pin fill={hit.pinned?"currentColor":"none"}/></button>}
    <SourceHint item={hit}>{address(hit)}</SourceHint>
+   {hit.meta?.supplemented&&<strong className="accent" title="按相同主字段补入，未直接命中关键词">补入</strong>}
    {hit.stale&&<span className="warn" title={hit.state}>旧</span>}
    {(hit.meta?.hidden||hit.meta?.hiddenCols?.length>0)&&<span className="warn" title="原表包含隐藏数据">隐</span>}
   </div>
@@ -426,7 +478,7 @@ function ResultGroup(p:WithAnchors&{pager?:Pager}){
     <small><SourceHint item={hit}>{source(hit)}</SourceHint></small>
     {columns.filter(n=>getValue(hit,n)).map(n=><p key={n}>{n}　{getValue(hit,n)}</p>)}
     {hit.note&&<p className="warn">{hit.note}</p>}
-  </section>)}</div>:<div ref={scroller} className="sheet" onContextMenu={context}
+  </section>)}</div>:<div ref={scroller} className="sheet" onKeyDown={navigate} onContextMenu={context}
     onMouseDownCapture={()=>{single.moved.current=false}} onClick={clickValue}>
    <table className={!compact&&width&&Object.keys(width).length?"rc-sized":undefined}>
     <thead><tr>
@@ -441,8 +493,8 @@ function ResultGroup(p:WithAnchors&{pager?:Pager}){
        <div className="line">
         <button className="handle icon" {...grip(name)}><GripVertical/></button>
         {query?.primaryFields?.includes(name)&&<KeyRound className="accent" aria-label="主字段"/>}
-        {columns[0]===name?<span className="clip grow" title={name}>{name}</span>:
-         <button className="rc-first grow" title={"移至首列 "+name} onClick={()=>reorder(name)}>
+        {columns[0]===name?<span {...grip(name,()=>{})} aria-label={name} className="rc-label clip grow" title={name+" · 拖动调整列序"}>{name}</span>:
+         <button {...grip(name,()=>reorder(name))} aria-label={"移至首列 "+name} className="rc-first grow" title={"移至首列 "+name}>
           <span className="clip">{name}</span><ArrowLeftToLine/>
          </button>}
         {query&&<><button className={"icon"+(sorted?" accent":"")} title={"排序 "+name} onClick={()=>p.change?.({...query,sort:{column:name,type:query.sort?.type??"auto",desc:sorted?!query.sort?.desc:false}})}>
@@ -455,7 +507,14 @@ function ResultGroup(p:WithAnchors&{pager?:Pager}){
       </th>
      })}
      {rightGap>0&&<th aria-hidden className="rc-gap" style={{minWidth:rightGap}}/>}
-     <th className="trail">详情</th>
+     <th className="trail"><button type="button" className="rc-next" title="向右查看被遮挡的列" aria-label="向右查看被遮挡的列" onClick={e=>{
+      const el=scroller.current
+      if(!el)return
+      const edge=e.currentTarget.parentElement!.getBoundingClientRect().left
+      const start=el.querySelector("th.lead")!.getBoundingClientRect().right
+      const next=Array.from(el.querySelectorAll("th[data-field]"),th=>th.getBoundingClientRect()).find(box=>box.right>edge+1)
+      el.scrollLeft+=Math.min(Math.max(60,edge-start),Math.ceil(next?next.right-edge:el.clientWidth))
+     }}>›</button>详情</th>
     </tr></thead>
     <tbody>
      {top>0&&<tr style={{height:top}}/>}
@@ -479,7 +538,7 @@ function ResultGroup(p:WithAnchors&{pager?:Pager}){
         const hidden=hit.meta?.hiddenCols?.includes(i),inherited=hit.meta?.inherited?.includes(i),masked=p.area==="collection"&&hit.projection?.length&&!hit.projection.includes(name)
         const tag=hidden?"原表隐藏列　":inherited?"合并单元格继承值　":masked?"未收集此列　":""
         const w=cellWidth(name)
-        return <td key={name} data-field={name} className={"cell"+(different?" conflict":"")+(marked?" marked":"")+(tag?" annotated":"")+(hit.matchedColumns?.includes(name)?" matched":"")} title={(different?"主表值　"+(hit.meta.primaryValues?.[name]||"（空）")+"\n当前值　":"")+tag+val} style={{width:w,minWidth:w,maxWidth:w}}
+        return <td key={name} tabIndex={-1} data-field={name} className={"cell"+(different?" conflict":"")+(marked?" marked":"")+(tag?" annotated":"")+(hit.matchedColumns?.includes(name)?" matched":"")} title={(different?"主表值　"+(hit.meta.primaryValues?.[name]||"（空）")+"\n当前值　":"")+tag+val} style={{width:w,minWidth:w,maxWidth:w}}
          onMouseDown={e=>{
           if(e.button!==0)return
           e.preventDefault();(document.activeElement as HTMLElement)?.blur()
@@ -487,7 +546,7 @@ function ResultGroup(p:WithAnchors&{pager?:Pager}){
           anchors[g]=from;drag.current={from,to,append:e.ctrlKey||e.metaKey};draw(drag.current)
          }}
          onMouseEnter={()=>{if(drag.current){single.moved.current=true;drag.current={...drag.current,to:{id:hit.id,column:name}};draw(drag.current)}}}
-        >{highlight(val)}</td>
+        ><span className="rc-value">{highlight(val)}</span></td>
        })}
        {rightGap>0&&<td aria-hidden className="rc-gap"/>}
        <td className="trail" onDoubleClick={e=>e.stopPropagation()}>

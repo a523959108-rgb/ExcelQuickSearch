@@ -60,6 +60,7 @@ export type Group = {
 export type Enhancement = 'pinyin' | 'initials' | 'abbr' | 'subsequence' | 'typo'
 export type MatchReason = {columnId: Id, kind: Enhancement | 'direct' | 'formula', term: string, description: string}
 export type Row = {
+  pinId?: number | null, supplemented?: boolean,
   primaryMatch?: 'main' | 'same' | 'different' | 'unpaired' | 'empty' | 'keyOnly',
   differentColumns?: string[], primaryValues?: Record<string,string>, primaryLocation?: string,
   id: Id, source: Origin, sourceRef?: Source, values: string[], matchedColumns: Id[],
@@ -72,6 +73,7 @@ export type PageReq = { cursor?: string, limit?: number }
 export type Page<T> = { items: T[], nextCursor?: string, total: number | null }
 export type SheetRef = { fileId: Id, sheet: string }
 export type Scope = {
+  filtersLocked?: boolean, expandPrimary?: boolean,
   sheetScope?: SheetRef[], primaryFields?: string[], primarySource?: SheetRef, dedup?: 'row',
   workspaceIds?: Id[], fileIds?: Id[], fileFilter?: string, sheetFilter?: string,
   blocks?: Source[], readSessionIds?: Id[],
@@ -87,7 +89,14 @@ export type VersionSource = VersionBlock & {
   keyColumns: string[], createdMs: number | null, modifiedMs: number
 }
 type ChangeCounts = {changedCells: number, added: number, removed: number}
+export type VersionComparison = VersionOptions & {
+  sources: (VersionBlock & {mappedKeys?: string[]})[], keys: string[],
+  offset?: number, limit?: number, filter?: string, changesOnly?: boolean
+}
+export type VersionDiffExport = {format:'xlsx', fileName:string, versionDiff:VersionComparison & Revision}
+export type VersionCoverage = {total:number, duplicate:number, missing:number, pending:number}
 export type VersionPage = {
+  coverage:VersionCoverage[], structure:{version:number, field:string, added:boolean}[],
   revision: number, headers: string[], total: number,
   stats: ChangeCounts & {changes: number, ambiguous: number, byVersion: ChangeCounts[]},
   rows: {key: string, status: 'same'|'changed'|'added'|'removed'|'ambiguous',
@@ -97,7 +106,7 @@ export type SourceFilter = {column: string, values: string[]}
 export type SearchReq = Scope & {
   screenId?: number,
   sourceFilters?: SourceFilter[],
-  linkedCell?: {source: SheetRef, column: string, value: string, matchMode: MatchMode, targets?: string[]},
+  linkedCell?: {source: SheetRef & {block?:string}, blocks?:VersionBlock[], column: string, value: string, matchMode: MatchMode, targets?: string[]},
   query: string, groupBy: GroupBy, matchMode?: MatchMode, aliasSet?: string,
   enhancements?: Enhancement[],
   searchFormulas?: boolean
@@ -105,22 +114,23 @@ export type SearchReq = Scope & {
 export type BatchReq = Scope & {
   screenId?: number,
   entries: string[], groupBy: GroupBy,
-  columnFilter?: string, aliasSet?: string, returnColumns?: string[]
+  columnFilter?: string, columnExact?: boolean, aliasSet?: string, returnColumns?: string[]
 } & (
   | { mode: 'lookup', matchMode: MatchMode }
-  | { mode: 'reconcile', matchMode: 'exact' }
+  | { mode: 'reconcile', matchMode: MatchMode }
 )
 export type Result = QueryRef & {
-  sheetCounts?: (SheetRef & {count: number})[], duplicates?: number,
+  sheetCounts?: (SheetRef & {count: number})[], duplicates?: number, supplementCount?: number,
   totalMatchedRows: number | null, groups: Page<Group>, firstPage?: { groupKey: string, rows: Page<Row> },
   tookMs: number, warnings: string[], memoryOnly: boolean, suggestions?: {ref: QueryRef, count: number | null}
 }
 export type BatchResult = Result & {
+  mainHeaders: string[], main: ReconcileRow[], detailCount: number,
   inputRows: number, uniqueCount: number, matchedKeywords: string[], unmatchedKeywords: string[]
 }
 export type ReconcileRow = {
   inputRow: number, raw: string, status: 'blank' | 'none' | 'one' | 'many',
-  duplicate: boolean, count: number, output: string[]
+  duplicate: boolean, count: number, output: string[], matched: string, note: string
 }
 export type ViewRule = {
   groupKey: string, filters: {columnId: Id, mode: MatchMode, value: string}[],
@@ -177,7 +187,14 @@ export type JumpTarget = {ref: QueryRef, rowId: Id} | {snapshotId: Id, dbId: Id}
 
 // 设置、建库和本地维护。secretRef 在受控解锁流程获取，不记录口令。
 export type QuickCondition = {name:string, query:string}
+export type LookupPreset = {
+  name:string, lookup:{source:VersionBlock, blocks?:VersionBlock[], preferredFields:string[], filter:string,
+    sourceFilters?:{column:string,values:{key:string,label:string}[]}[],matchMode:MatchMode,mappings:Record<string,string[]>},
+  parts:{ref:VersionBlock,path:string,headers:string[],order?:string[]}[], onlineOnly?:boolean,visibleOnly?:boolean,
+  hideEmpty?:boolean,master?:{hidden:string[],frozen:string[]}
+}
 export type DeskPreferences = {
+  lookupPresets?:LookupPreset[],
   alignmentMode?:"plain"|"cpu"|"gpu", quickConditions?:QuickCondition[] | null, lookupHideEmpty?:boolean,
   masterColumns?:Record<string,{hidden:string[], frozen:string[]}>,
   columns?:Record<string,{order?:string[], width?:Record<string,number>}>
@@ -186,12 +203,12 @@ export type AlignmentStatus = 'one' | 'many' | 'none' | 'blank'
 export type AlignmentReq = {
   dbId:string, revision:number, source:VersionBlock & {column:string}, target:VersionBlock & {column:string},
   query:string, sourceFilters?:SourceFilter[], visibleOnly?:boolean, onlineOnly?:boolean,
-  offset:number, limit:number, hideEmpty:boolean, status:'all' | AlignmentStatus
+  offset:number, limit:number, hideEmpty:boolean, uniqueTargets?:boolean, status:'all' | AlignmentStatus
 }
 export type AlignmentPage = Record<AlignmentStatus,number> & {
   items:{left:string[], right:string[], sourceRow:number, targetRow:number|null,
-    status:AlignmentStatus, ordinal:number, count:number}[],
-  total:number, empty:string[], revision:number, stale:boolean
+    status:AlignmentStatus, ordinal:number, count:number, sourceCount:number, key:string}[],
+  total:number, details:number, distinct:number, empty:string[], revision:number, stale:boolean
 }
 export type StorageInfo = {
   size:number, main:number, free:number, compactIndex:boolean, warning:string, encrypted:boolean, portable:boolean,
@@ -273,13 +290,13 @@ export interface Commands extends DesktopEngineCommands, DesktopAdminCommands {
   revoke_protected_source: Cmd<{sessionId: Id}, void>
 
   search_rows: Cmd<SearchReq, Result>
+  linked_preview: Cmd<{column:string, names:string[], targets?:string[], value:string}, {key:string, rule:string, targets:{name:string,rule:string}[]}>
   linked_targets: Cmd<{column: string, names: string[]}, string[]>
   lookup_values: Cmd<VersionBlock & {column: string, query: string, searchValue: string,
     sourceFilters?: SourceFilter[], revision?: number, onlineOnly?: boolean, visibleOnly?: boolean},
     {items: {key: string, label: string, count: number}[], hasMore: boolean}>
   version_catalog: Cmd<VersionOptions, VersionSource[]>
-  versions: Cmd<VersionOptions & {sources: VersionBlock[], keys: string[], offset: number,
-    limit: number, filter?: string, changesOnly?: boolean}, VersionPage>
+  versions: Cmd<VersionComparison & {previewKeys?:boolean}, VersionPage | Pick<VersionPage,'revision'|'coverage'>>
   set_batch_mode: Cmd<{mode: BatchMode}, {lastBatchMode: BatchMode}>
   batch_search: Cmd<BatchReq, BatchResult>
   refine_query: Cmd<{ref: QueryRef, rules: ViewRule[]}, Result>

@@ -3,7 +3,9 @@
 use super::*;
 use std::sync::Mutex;
 mod private;
+mod report;
 pub use private::{clear_private, unlock_private};
+pub(crate) use report::export;
 
 static COMPARISON: Mutex<()> = Mutex::new(());
 const MAX_ROWS: usize = 500_000;
@@ -65,7 +67,13 @@ enum Origin {
     Published(i64),
     Unlocked(private::Rows),
 }
+struct PublishedFile {
+    path: String,
+    signature: (i64, i64),
+}
+
 struct Source {
+    file: Option<PublishedFile>,
     origin: Origin,
     width: usize,
     // Index in the actual source row for each field in the union.
@@ -73,7 +81,13 @@ struct Source {
     keys: Vec<Option<usize>>,
     // Only these cells can have changed since the preceding version.
     shared: Vec<(usize, usize, usize)>,
-    schema_changed: bool,
+}
+
+fn verify(file: &PublishedFile) -> Fallible<()> {
+    if signature(Path::new(&file.path)).ok() != Some(file.signature) {
+        return Err(format!("来源有变化，先同步再对比。请检查 {}", file.path).into());
+    }
+    Ok(())
 }
 
 fn sources(c: &Connection, a: &Value) -> Fallible<(Vec<Source>, Vec<String>)> {
@@ -90,7 +104,7 @@ fn sources(c: &Connection, a: &Value) -> Fallible<(Vec<Source>, Vec<String>)> {
         return Err("请检查对比主字段，列名不能为空或重复".into());
     }
     let mut q = c.prepare(&format!(
-        "SELECT s.id,s.headers_json {PUBLISHED}
+        "SELECT s.id,s.headers_json,f.file_path,v.mtime_ns,v.size_bytes {PUBLISHED}
         AND f.id=?1 AND s.sheet_name=?2 AND s.block_key=?3
         AND (?4 OR NOT coalesce(json_extract(s.meta_json,'$.hiddenSheet'),0))"
     ))?;
@@ -103,11 +117,11 @@ fn sources(c: &Connection, a: &Value) -> Fallible<(Vec<Source>, Vec<String>)> {
         if !distinct.insert(file_id) {
             return Err("同一工作簿只能作为一个版本，请选择不同的文件".into());
         }
-        let (origin, headers) = if yes(&spec["memoryOnly"]) {
+        let (origin, headers, file) = if yes(&spec["memoryOnly"]) {
             let (rows, headers) = private::source(c, a, spec)?;
-            (Origin::Unlocked(rows), headers)
+            (Origin::Unlocked(rows), headers, None)
         } else {
-            let (id, raw): (i64, String) = q
+            let (id, raw, file): (i64, String, PublishedFile) = q
                 .query_row(
                     params![
                         file_id,
@@ -115,35 +129,66 @@ fn sources(c: &Connection, a: &Value) -> Fallible<(Vec<Source>, Vec<String>)> {
                         text(&spec["block"]),
                         yes(&a["includeHidden"])
                     ],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            PublishedFile {
+                                path: r.get(2)?,
+                                signature: (r.get(3)?, r.get(4)?),
+                            },
+                        ))
+                    },
                 )
                 .optional()?
                 .ok_or("所选版本或表块已不可用，请刷新后重新选择")?;
-            (Origin::Published(id), serde_json::from_str(&raw)?)
+            verify(&file)?;
+            (
+                Origin::Published(id),
+                serde_json::from_str(&raw)?,
+                Some(file),
+            )
         };
+        // Align differently named fields to the chosen canonical key names.
+        // A mapping must be one-to-one; never overwrite an unrelated column.
+        let actual = if spec["mappedKeys"].is_null() {
+            keys.clone()
+        } else {
+            serde_json::from_value::<Vec<String>>(spec["mappedKeys"].clone())?
+        };
+        if actual.len() != keys.len()
+            || actual.iter().collect::<HashSet<_>>().len() != keys.len()
+            || actual.iter().any(|name| !headers.contains(name))
+        {
+            return Err("请为每个版本指定存在且不重复的对应列".into());
+        }
         let mut positions = HashMap::new();
         for (pos, name) in headers.into_iter().enumerate() {
+            let name = actual
+                .iter()
+                .position(|k| k == &name)
+                .map_or(name, |i| keys[i].clone());
             if known.insert(name.clone()) {
                 union.push(name.clone());
             }
-            positions.insert(name, pos);
+            if positions.insert(name, pos).is_some() {
+                return Err("对应列与现有同名列冲突，请重新选择".into());
+            }
         }
-        blocks.push((origin, positions));
+        blocks.push((origin, positions, file));
     }
     if keys.iter().any(|k| !known.contains(k)) {
         return Err("主字段已失效，请重新选择".into());
     }
     let mut sources: Vec<Source> = vec![];
-    for (origin, positions) in blocks {
+    for (origin, positions, file) in blocks {
         let columns: Vec<_> = union.iter().map(|k| positions.get(k).copied()).collect();
         let mut shared = vec![];
-        let mut schema_changed = false;
+
         if let Some(prev) = sources.last() {
             for (col, (&old, &new)) in prev.columns.iter().zip(&columns).enumerate() {
                 if let (Some(i), Some(j)) = (old, new) {
                     shared.push((col, i, j));
-                } else if old != new {
-                    schema_changed = true;
                 }
             }
         }
@@ -153,7 +198,7 @@ fn sources(c: &Connection, a: &Value) -> Fallible<(Vec<Source>, Vec<String>)> {
             columns,
             keys: keys.iter().map(|k| positions.get(k).copied()).collect(),
             shared,
-            schema_changed,
+            file,
         });
     }
     Ok((sources, union))
@@ -278,6 +323,54 @@ fn groups(
 }
 
 #[derive(Default, Serialize)]
+struct Coverage {
+    total: usize,
+    duplicate: usize,
+    missing: usize,
+    pending: usize,
+}
+fn coverage(groups: &[Group], n: usize) -> Vec<Coverage> {
+    let mut counts: Vec<_> = (0..n).map(|_| Coverage::default()).collect();
+    for group in groups {
+        for run in group.rows.chunk_by(|a, b| a.version == b.version) {
+            let stat = &mut counts[run[0].version];
+            stat.total += run.len();
+            if group.ambiguous {
+                stat.pending += run.len();
+                if group.rows.len() == 1 {
+                    stat.missing += 1;
+                } else if run.len() > 1 {
+                    stat.duplicate += run.len();
+                }
+            }
+        }
+    }
+    counts
+}
+
+#[derive(Serialize)]
+struct Structure<'a> {
+    version: usize,
+    field: &'a str,
+    added: bool,
+}
+fn structure<'a>(sources: &[Source], headers: &'a [String]) -> Vec<Structure<'a>> {
+    let mut out = Vec::new();
+    for (index, pair) in sources.windows(2).enumerate() {
+        for (column, (old, new)) in pair[0].columns.iter().zip(&pair[1].columns).enumerate() {
+            if old.is_some() != new.is_some() {
+                out.push(Structure {
+                    version: index + 1,
+                    field: &headers[column],
+                    added: new.is_some(),
+                });
+            }
+        }
+    }
+    out
+}
+
+#[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Delta {
     changed_cells: usize,
@@ -297,6 +390,8 @@ struct Stats {
 }
 
 struct Page<'a> {
+    report: Option<&'a mut report::Report>,
+    headers: &'a [String],
     sources: &'a [Source],
     filter: String,
     changes_only: bool,
@@ -338,6 +433,11 @@ impl Page<'_> {
         let mut counts = HashMap::<usize, usize>::new();
         let mut changed = false;
         let status = if ambiguous {
+            if let Some(book) = self.report.as_mut() {
+                let row = values[first.version].as_ref().unwrap();
+                let missing = key_parts(source, row).contains(&"");
+                book.pending(&key, first, row, missing)?;
+            }
             self.stats.ambiguous += 1;
             "ambiguous"
         } else {
@@ -345,21 +445,38 @@ impl Page<'_> {
                 let delta = &mut self.stats.by_version[i + 1];
                 match (&pair[0], &pair[1]) {
                     (None, None) => {}
-                    (None, Some(_)) => {
+                    (None, Some(row)) => {
+                        if let Some(book) = self.report.as_mut() {
+                            book.row(&key, i, true, numbers[i + 1].unwrap(), row)?;
+                        }
                         delta.added += 1;
                         self.stats.added += 1;
                         changed = true;
                     }
-                    (Some(_), None) => {
+                    (Some(row), None) => {
+                        if let Some(book) = self.report.as_mut() {
+                            book.row(&key, i, false, numbers[i].unwrap(), row)?;
+                        }
                         delta.removed += 1;
                         self.stats.removed += 1;
                         changed = true;
                     }
                     (Some(old), Some(new)) => {
                         let source = &self.sources[i + 1];
-                        changed |= source.schema_changed;
+
                         for &(col, l, r) in &source.shared {
                             if old[l] != new[r] {
+                                if let Some(book) = self.report.as_mut() {
+                                    book.change(
+                                        &key,
+                                        i,
+                                        &self.headers[col],
+                                        &old[l],
+                                        &new[r],
+                                        numbers[i].unwrap(),
+                                        numbers[i + 1].unwrap(),
+                                    )?;
+                                }
                                 *counts.entry(col).or_default() += 1;
                                 self.stats.changes += 1;
                                 delta.changed_cells += 1;
@@ -379,7 +496,8 @@ impl Page<'_> {
                 "same"
             }
         };
-        if (self.changes_only && status == "same")
+        if self.report.is_some()
+            || (self.changes_only && status == "same")
             || (!self.filter.is_empty()
                 && !query::fold(&key).contains(&self.filter)
                 && !values
@@ -421,6 +539,14 @@ pub(super) fn dispatch(c: &Connection, op: &str, a: &Value) -> Fallible<Value> {
         revision(c, a)?;
         return catalog(c, task, a);
     }
+    compare(c, a, task, None)
+}
+fn compare(
+    c: &Connection,
+    a: &Value,
+    task: u64,
+    mut report: Option<&mut report::Report>,
+) -> Fallible<Value> {
     // A page needs the entire comparison to compute row matches and totals.
     // Serialize these loads before the first read in this deferred transaction,
     // so queued requests neither multiply the memory budget nor pin old snapshots.
@@ -428,7 +554,31 @@ pub(super) fn dispatch(c: &Connection, op: &str, a: &Value) -> Fallible<Value> {
     check(task)?;
     let (_, revision) = revision(c, a)?;
     let (sources, headers) = sources(c, a)?;
+    let changes = structure(&sources, &headers);
+    let mut pool = TextPool::default();
+    let groups = groups(c, &sources, task, &mut pool)?;
+    let coverage = coverage(&groups, sources.len());
+    let ensure_current = || -> Fallible<()> {
+        if sources
+            .iter()
+            .any(|s| matches!(s.origin, Origin::Unlocked(_)))
+        {
+            private::ensure_active(c, a)?;
+        }
+        for file in sources.iter().filter_map(|s| s.file.as_ref()) {
+            verify(file)?;
+        }
+        Ok(())
+    };
+    if let Some(book) = report.as_mut() {
+        book.setup(a, &sources, &headers, &changes)?;
+    } else if yes(&a["previewKeys"]) {
+        ensure_current()?;
+        return Ok(json!({"revision":revision,"coverage":coverage}));
+    }
     let mut page = Page {
+        report,
+        headers: &headers,
         sources: &sources,
         filter: query::fold(text(&a["filter"]).trim()),
         changes_only: yes(&a["changesOnly"]),
@@ -441,8 +591,7 @@ pub(super) fn dispatch(c: &Connection, op: &str, a: &Value) -> Fallible<Value> {
         rows: vec![],
         total: 0,
     };
-    let mut pool = TextPool::default();
-    for group in groups(c, &sources, task, &mut pool)? {
+    for group in groups {
         check(task)?;
         if group.ambiguous {
             for row in group.rows {
@@ -453,14 +602,8 @@ pub(super) fn dispatch(c: &Connection, op: &str, a: &Value) -> Fallible<Value> {
             page.ingest(&group.rows, false, &pool)?;
         }
     }
-    if sources
-        .iter()
-        .any(|s| matches!(s.origin, Origin::Unlocked(_)))
-    {
-        private::ensure_active(c, a)?;
-    }
-    let mut reply =
-        json!({"revision":revision,"headers":headers,"total":page.total,"stats":page.stats});
+    ensure_current()?;
+    let mut reply = json!({"revision":revision,"headers":headers,"total":page.total,"stats":page.stats,"coverage":coverage,"structure":changes});
     reply["rows"] = Value::Array(page.rows);
     Ok(reply)
 }
@@ -733,6 +876,127 @@ mod tests {
         fs::write(&file, b"changed").map_err(err)?;
         assert!(command(&db, "versions", compare).is_err());
         clear_private(None);
+        Ok(())
+    }
+    #[test]
+    fn unsynced_edits_block_comparing_and_export_even_with_a_valid_index_revision() -> Res<()> {
+        let (dir, db, sources) = fixture(&[
+            "合同编号,客户,金额\nHT-1,甲,100\nHT-2,乙,200\n",
+            "合同编号,客户,金额\nHT-1,甲,100\nHT-2,乙,200\n",
+        ])?;
+        let status = command(&db, "get", json!({}))?;
+        let args = json!({"dbId":status["dbId"],"revision":status["revision"],"sources":sources,"keys":["合同编号"]});
+        let run = || command(&db, "versions", args.clone());
+        assert_eq!(run()?["stats"]["changes"], 0);
+        fs::write(
+            dir.path().join("source/1.csv"),
+            "合同编号,客户,金额\nHT-2,乙,200\nHT-1,甲,99999\n",
+        )
+        .map_err(err)?;
+        assert!(run().unwrap_err().contains("来源有变化"));
+        let output = dir.path().join("stale.xlsx");
+        assert!(crate::output::export_book(
+            &db,
+            &output,
+            json!({"format":"xlsx","versionDiff":args})
+        )
+        .is_err());
+        assert!(!output.exists());
+        sync(&db, None, |_, _, _| {})?;
+        let page = command(
+            &db,
+            "versions",
+            json!({"sources":sources,"keys":["合同编号"]}),
+        )?;
+        assert_eq!(page["stats"]["changes"], 1);
+        assert_eq!(page["rows"][0]["rowNumbers"], json!([2, 3]));
+        Ok(())
+    }
+
+    #[test]
+    fn key_mapping_survives_row_and_column_reordering_and_separates_structural_changes() -> Res<()>
+    {
+        let (_dir, db, mut sources) = fixture(&[
+            "CRM 机会点编码,客户,金额\nA,甲,100\nB,乙,200\n",
+            "金额,机会点编码,客户,经办组\n200,B,乙,北\n100,A,甲,南\n",
+        ])?;
+        let run = |blocks: &Value| {
+            command(
+                &db,
+                "versions",
+                json!({"sources":blocks,"keys":["CRM 机会点编码"]}),
+            )
+        };
+        assert!(run(&sources).is_err());
+        sources[1]["mappedKeys"] = json!(["机会点编码"]);
+        let page = run(&sources)?;
+        assert_eq!(page["stats"]["changes"], 0);
+        assert_eq!(page["stats"]["ambiguous"], 0);
+        assert_eq!(
+            page["structure"],
+            json!([{"field":"经办组","version":1,"added":true}])
+        );
+        assert!(list(&page["rows"]).iter().all(|r| r["status"] == "same"));
+        assert_eq!(page["rows"][0]["rowNumbers"], json!([2, 3]));
+        sources[0]["mappedKeys"] = json!(["客户"]);
+        assert!(run(&sources).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn preview_and_export_include_unpaired_rows_and_every_transition_across_pages() -> Res<()> {
+        use calamine::Reader;
+        let (dir, db, sources) = fixture(&[
+            "合同编号,期次,金额\nA,1,100\nB,1,200\nC,1,300\nC,2,400\n",
+            "合同编号,期次,金额,备注\nA,1,120,一\nD,1,500,二\nC,1,300,三\nC,2,400,四\n",
+            "合同编号,期次,金额,备注\nA,1,100,一\nD,1,500,二\nC,1,300,三\nC,2,410,四\n",
+        ])?;
+        let status = command(&db, "get", json!({}))?;
+        let mut args = json!({"dbId":status["dbId"],"revision":status["revision"],"sources":sources,"keys":["合同编号"],"previewKeys":true});
+        let preview = command(&db, "versions", args.clone())?;
+        assert!(preview["rows"].is_null());
+        assert_eq!(list(&preview["coverage"]).len(), 3);
+        assert!(list(&preview["coverage"])
+            .iter()
+            .all(|c| c == &json!({"total":4,"missing":0,"duplicate":2,"pending":2})));
+        args["previewKeys"] = false.into();
+        args["limit"] = 1.into();
+        args["offset"] = 30.into();
+        args["filter"] = "不命中".into();
+        let output = dir.path().join("diff.xlsx");
+        let request = json!({"format":"xlsx","versionDiff":args});
+        assert_eq!(
+            crate::output::export_book(&db, &output, request.clone())?,
+            11
+        );
+        assert!(crate::output::export_book(&db, &output, request).is_err());
+        let mut book = calamine::open_workbook_auto(&output).map_err(err)?;
+        assert_eq!(
+            book.sheet_names(),
+            ["版本来源", "字段修改", "整行增删", "结构变化", "待核对"]
+        );
+        for (sheet, count) in [
+            ("版本来源", 3),
+            ("字段修改", 2),
+            ("整行增删", 2),
+            ("结构变化", 1),
+            ("待核对", 6),
+        ] {
+            assert_eq!(
+                book.worksheet_range(sheet).map_err(err)?.height(),
+                count + 1
+            );
+        }
+        let changed = book.worksheet_range("字段修改").map_err(err)?;
+        assert_eq!(changed[(1, 5)].to_string(), "100");
+        assert_eq!(changed[(2, 5)].to_string(), "120");
+        args["keys"] = json!(["合同编号", "期次"]);
+        args["previewKeys"] = true.into();
+        assert!(list(&command(&db, "versions", args.clone())?["coverage"])
+            .iter()
+            .all(|c| c["pending"] == 0));
+        args["previewKeys"] = false.into();
+        assert_eq!(command(&db, "versions", args)?["stats"]["changes"], 3);
         Ok(())
     }
 }

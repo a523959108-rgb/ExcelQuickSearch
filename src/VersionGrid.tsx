@@ -13,7 +13,10 @@ type VersionRow={
   rowNumbers:(number|null)[]
   cells:{count:number;values:(string|null)[]}[]
 }
+export type Coverage={total:number;duplicate:number;missing:number;pending:number}
 export type VersionPage={
+  coverage:Coverage[]
+  structure:{version:number;field:string;added:boolean}[]
   revision:number;headers:string[];total:number
   stats:VersionStats & {changes:number;ambiguous:number;byVersion:VersionStats[]}
   rows:VersionRow[]
@@ -38,10 +41,12 @@ function RowState({row,sources}:{row:VersionRow;sources:VersionSource[]}){
   </th>
 }
 
-function structure(sources:VersionSource[],i:number){
-  if(!i)return false
-  const a=sources[i-1].headers,b=new Set(sources[i].headers)
-  return a.length!==b.size||a.some(c=>!b.has(c))
+function context(page:VersionPage,row:VersionRow){
+  return [/客户|公司|单位/,/项目|机会点|商机/].flatMap(re=>{
+    const candidates=page.headers.flatMap((h,i)=>re.test(h)&&row.cells[i].values.some(Boolean)?[i]:[])
+    const i=candidates.find(i=>/名/.test(page.headers[i]))??candidates[0]
+    return i===undefined?[]:[page.headers[i]+" · "+cellLabel(row.cells[i])]
+  })
 }
 
 function Timeline({page,sources,orderBy,target,id,keep,leave,close}:Omit<Props,"keys">&{
@@ -54,7 +59,7 @@ function Timeline({page,sources,orderBy,target,id,keep,leave,close}:Omit<Props,"
   const sortTime=(s:VersionSource)=>orderBy==="created"?time(s.createdMs)||time(s.modifiedMs):time(s.modifiedMs)
   const steps=sources.map((s,i)=>({s,i,stats:page.stats.byVersion[i]}))
     .filter(({i,stats})=>i>0&&(values?changed(values[i-1],values[i]):stats&&
-      (stats.changedCells||stats.added||stats.removed||structure(sources,i))))
+      (stats.changedCells||stats.added||stats.removed||page.structure.some(v=>v.version===i))))
   if(orderBy!=="manual")steps.sort((a,b)=>(sortTime(a.s)||Infinity)-(sortTime(b.s)||Infinity)||a.i-b.i)
   const latest=steps.at(-1)
   const order=orderBy==="manual"?"手动顺序":orderBy==="modified"?"最后修改时间":"创建时间"
@@ -107,6 +112,7 @@ function Timeline({page,sources,orderBy,target,id,keep,leave,close}:Omit<Props,"
   return createPortal(<div id={id} ref={card} role="region" aria-label="修改时间轴" className="vg-timeline" tabIndex={-1}
     onMouseEnter={keep} onMouseLeave={leave} onFocus={keep} onBlur={leave}>
     <div className="vg-title"><strong>{title}</strong>
+      {cell&&<>{context(page,cell.row).map(t=><p key={t}>{t}</p>)}<p>修改 {cell.row.cells[cell.column].count} 次 · 源自 {sources.at(-1)?.sheet}</p></>}
       {latest&&<div>最近变化 · V{latest.i+1}　{orderBy==="manual"?"":date(sortTime(latest.s))}</div>}
       <small>按{order}排列 · 本机文件属性（本地时区）<br/>下载时间可能影响日期，实际在线编辑时刻未知</small>
     </div>
@@ -116,7 +122,7 @@ function Timeline({page,sources,orderBy,target,id,keep,leave,close}:Omit<Props,"
         <span>{valueText(values[i-1])}</span> → <strong>{valueText(values[i])}</strong>
         {values[i]===values[0]&&<small> 已还原</small>}
       </div>:<div>修改 {num(stats.changedCells)} 格 · 新增 {num(stats.added)} 行 · 删除 {num(stats.removed)} 行
-        {structure(sources,i)&&" · 列有增删"}</div>}
+        {page.structure.filter(v=>v.version===i).map(v=><div key={v.field}>{v.added?"新增字段":"删除字段"} · {v.field}</div>)}</div>}
       <div className="vg-dates">
         <span>本地创建　{date(s.createdMs)}{orderBy==="created"&&!time(s.createdMs)&&!!time(s.modifiedMs)&&"（按修改时间排序）"}</span>
         <span>最后修改　{date(s.modifiedMs)}</span>
@@ -154,15 +160,15 @@ function useTimeline({page,sources,orderBy="created"}:Omit<Props,"keys">){
   return {trigger,card,close}
 }
 
-function hasChanges(page:VersionPage,sources:VersionSource[]){
-  return page.stats.changedCells+page.stats.added+page.stats.removed>0||sources.some((_,i)=>structure(sources,i))
+function hasChanges(page:VersionPage){
+  return page.stats.changedCells+page.stats.added+page.stats.removed>0||page.structure.length>0
 }
 
 export function VersionTimelineButton({page,sources,orderBy,children,onClick}:Omit<Props,"keys">&{
   children?:ReactNode;onClick?:MouseEventHandler<HTMLButtonElement>
 }){
   const {trigger,card,close}=useTimeline({page,sources,orderBy})
-  const enabled=hasChanges(page,sources)
+  const enabled=hasChanges(page)
   const sheet=sources.at(-1)?.sheet
   const events=enabled?trigger():undefined
   return <>
@@ -232,12 +238,12 @@ export function VersionGrid({page,sources,keys,orderBy="created"}:Props){
   return <div className="version-grid">
     <div className="vg-bar line">
       <VersionTimelineButton page={page} sources={sources} orderBy={orderBy}/>
-      <small className="grow clip">{hasChanges(page,sources)?"悬停查看修改时间轴":"无可确认的修改"}</small>
+      <small className="grow clip">{hasChanges(page)?"时间轴 · 悬停或 Tab 聚焦，Enter 阅读，Esc 关闭":"无可确认的修改"}</small>
       {Object.keys(widths).length>0&&<button type="button" className="bare vg-reset" onClick={resetWidths}><RotateCcw/>恢复默认列宽</button>}
       <div className="line vg-legend">{shades.map((text,i)=><span key={text} data-heat={i+1}>{text}</span>)}</div>
     </div>
     <div ref={scroller} className="vg-scroll">
-      {!page.rows.length?<p className="center">当前条件下没有记录</p>:<table aria-label="版本差异" style={{width:total}}>
+      {!page.rows.length?<p className="center">{!page.rows.length&&page.structure.length&&!(page.stats.changedCells||page.stats.added||page.stats.removed||page.stats.ambiguous)?"仅结构有变化。悬停或聚焦工作表名查看增删字段。":"当前条件下没有记录"}</p>:<table aria-label="版本差异" style={{width:total}}>
         <colgroup><col style={{width:statusWidth}}/>{columns.map(c=><col key={c.index} style={{width:width(c.name)}}/>)}</colgroup>
         <thead><tr><th>状态</th>{columns.map(c=>
           <th scope="col" key={c.index} title={c.name} className={c.key?"accent":""}>{c.name}

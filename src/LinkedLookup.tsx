@@ -1,35 +1,28 @@
-import {useEffect,useMemo,useState,type PointerEvent} from "react"
+import {useEffect,useMemo,useRef,useState,type PointerEvent} from "react"
 import {ArrowRight,Columns3,FileSpreadsheet,GripVertical,MousePointerClick,PanelLeft,SquareSplitHorizontal,X} from "lucide-react"
 import {Modal} from "./Chrome"
-import {SheetTree} from "./SheetTree"
+import {backup,backupName,blockId,blockRef,label,sheetId,sheets,targetCatalog,PresetDialog,TargetDialog} from "./LookupScopes"
 import {Alignment} from "./Alignment"
 import {FieldAdvice} from "./FieldAdvice"
 import {LookupSource} from "./LookupSource"
 import {scopedCatalog} from "./PrimaryDialog"
-import {distinct,engine,getValue,num,type Source,type View,type Query,type UI,type SheetRef,type Lookup,type BlockRef,type Patch,type Hit,type Page} from "./data"
+import {distinct,engine,getValue,num,type Source,type View,type Query,type UI,type Lookup,type BlockRef,type Patch,type Hit,type Page} from "./data"
 import "./LinkedLookup.css"
 
 // Keep explicit checkboxes in sync with Rust query::fold (width and case).
 const headerKey=(s:string)=>Array.from(s.trim().replace(/　/g," ").replace(/[！-～]/g,c=>String.fromCharCode(c.charCodeAt(0)-0xfee0)),c=>c.toLowerCase()).join("")
-const sheetId=({fileId,sheet}:SheetRef)=>JSON.stringify([fileId,sheet])
-const blockId=({fileId,sheet,block}:BlockRef)=>JSON.stringify([fileId,sheet,block])
-const blockRef=({fileId,sheet,block}:BlockRef)=>({fileId,sheet,block})
-const isOther=(s:SheetRef,main:SheetRef)=>s.fileId!==main.fileId||s.sheet!==main.sheet
-function sheets(sources:Source[]){
- const byId=new Map<string,SheetRef>()
- for(const s of sources)byId.set(sheetId(s),{fileId:s.fileId,sheet:s.sheet})
- return [...byId.values()]
-}
+type Preview={key:string;rule:string;targets:{name:string;rule:string}[]}
 export function lookupView(query:Query,catalog:Source[],pref:UI):View{
  const scoped=scopedCatalog(catalog,query)
  const candidates=scoped.length?scoped:catalog
- const main=candidates.find(s=>query.primarySource&&!isOther(s,query.primarySource)&&query.primaryFields?.every(f=>s.headers.includes(f)))
+ const main=candidates.find(s=>query.primarySource&&sheetId(s)===sheetId(query.primarySource)&&query.primaryFields?.every(f=>s.headers.includes(f)))
   ??candidates.find(s=>pref.lookupSource&&blockId(s)===blockId(pref.lookupSource))??candidates[0]
- const available=sheets(candidates)
- const scope=available.length>1&&available.length<sheets(catalog).length?available.filter(s=>isOther(s,main)):undefined
+ const scopedTargets=candidates.length>1&&(query.sheetScope?.length||query.workspaceId||query.fileId||query.sheet||query.block)
+ const blocks=scopedTargets?candidates.filter(s=>blockId(s)!==blockId(main)).map(blockRef):undefined
+ const scope=blocks?sheets(blocks):undefined
  return {title:"左右联查",query:{query:"",groupBy:query.groupBy,sheetScope:scope,
   onlineOnly:query.onlineOnly,visibleOnly:query.visibleOnly},compact:false,
-  lookup:{source:blockRef(main),preferredFields:query.primaryFields??main.keyColumns??[],filter:"",matchMode:"exact",mappings:{}}}
+  lookup:{source:blockRef(main),blocks,preferredFields:query.primaryFields??main.keyColumns??[],filter:"",matchMode:"exact",mappings:{}}}
 }
 type Props={
  lookup:Lookup;query:Query;catalog:Source[];page?:Page;pref:UI;patch:Patch;revision?:number
@@ -50,14 +43,13 @@ export function LookupHeading({lookup,query,exit}:{lookup:Lookup;query:Query;exi
  </>
 }
 
-export function LookupTools({lookup,query,catalog,page,change,pref,patch,revision}:Props){
+export function LookupTools({lookup,query,catalog,page,change,pref,patch,revision,notify}:Props){
  const source=catalog.find(s=>blockId(s)===blockId(lookup.source))
- const [dialog,show]=useState<"targets"|"fields"|"align">()
- const [draft,setDraft]=useState<Query>(query)
+ const [dialog,show]=useState<"targets"|"fields"|"align"|"preset">()
  const [filter,search]=useState("")
  const [chosen,pick]=useState<string[]>([])
- const others=useMemo(()=>catalog.filter(s=>isOther(s,lookup.source)),[catalog,lookup.source])
- const targets=useMemo(()=>scopedCatalog(others,query),[others,query])
+ const others=useMemo(()=>catalog.filter(s=>blockId(s)!==blockId(lookup.source)),[catalog,lookup.source])
+ const targets=useMemo(()=>targetCatalog(others,lookup,query),[others,lookup,query])
  const n=useMemo(()=>sheets(targets).length,[targets])
  const cell=query.linkedCell
  const column=cell?.column??""
@@ -91,15 +83,16 @@ export function LookupTools({lookup,query,catalog,page,change,pref,patch,revisio
   !manual&&preview?.failed?"无法预览对应列，可手动选择":"当前范围未找到对应列，请手动选择"
  const restrict=headerKey(filter)
  const close=()=>show(undefined)
- function apply(next:Lookup,scope:SheetRef[]|undefined|null=query.sheetScope){
+ function apply(next:Lookup){
   const targets=Object.hasOwn(next.mappings,column)?next.mappings[column]:undefined
-  change({...query,sheetScope:scope??undefined,filters:undefined,sort:undefined,
-   linkedCell:cell?{...cell,matchMode:next.matchMode,targets}:undefined},next)
+  change({...query,sheetScope:next.blocks?sheets(next.blocks):undefined,filters:undefined,sort:undefined,
+   linkedCell:cell?{...cell,blocks:next.blocks,matchMode:next.matchMode,targets}:undefined},next)
   close()
  }
  return <>
-  <button title="选择右侧查询的工作表" className={query.sheetScope?"active":""} onClick={()=>{setDraft(query);show("targets")}}>
+  <button title="选择右侧查询的工作表" className={query.sheetScope?"active":""} onClick={()=>show("targets")}>
    <FileSpreadsheet/>目标表 · {num(n)} 张</button>
+  <button title="保存或复用主表、目标表块、筛选与显示列" onClick={()=>show("preset")}>联查方案</button>
   <button title={description||"点击左侧单元格后可指定对应的目标列"} disabled={!cell}
    onClick={()=>{pick(actual);search("");show("fields")}}><Columns3/>
    <span className="clip">{!actual.length?"选择目标列":(manual?"指定":"自动匹配")+" · "+actual.length+" 列"}</span></button>
@@ -109,19 +102,14 @@ export function LookupTools({lookup,query,catalog,page,change,pref,patch,revisio
   <small className="clip grow linked-preview" title={description}>{description}</small>
   <button disabled={!source||!targets.length||revision===undefined} title="按主表筛选范围逐行对齐目标表" onClick={()=>show("align")}><SquareSplitHorizontal/>批量比对</button>
   {dialog==="align"&&source&&targets.length>0&&revision!==undefined&&<Alignment key={revision} {...{source,targets,lookup,query,pref,patch,revision,close}}/>}
-  {dialog==="targets"&&<Modal title="选择联查目标表" close={close}>
-   <p>已排除主表「{lookup.source.sheet}」。未勾选时查询其他全部工作表。</p>
-   <div className="linked-tree"><SheetTree catalog={others} page={draft.sheetScope===query.sheetScope?page:undefined} query={draft} apply={setDraft} close={close}/></div>
-   <div className="buttons"><button onClick={()=>setDraft({...draft,sheetScope:undefined})}>全部其他表</button>
-    <div className="grow"/><button onClick={close}>取消</button>
-    <button className="primary" onClick={()=>apply(lookup,draft.sheetScope??null)}>应用范围</button></div>
-  </Modal>}
+  {dialog==="targets"&&<TargetDialog {...{others,query,lookup,page,close}} apply={blocks=>apply({...lookup,blocks})}/>}
+  {dialog==="preset"&&<PresetDialog {...{source,lookup,targets,query,catalog,pref,patch,change,notify,close}}/>}
   {dialog==="fields"&&<Modal title={"选择「"+column+"」对应的目标列"} close={close}>
    <p>自动匹配同名列和同一对象的编码、名称对应列。手动指定后只查勾选的列，本次联查会按主表字段记住选择。</p>
    {grouped.size!==names.length&&<p>仅大小写、全半角不同的列名会一起勾选。</p>}
    <div className="line">
     <input className="txt grow" autoFocus aria-label="查找目标列" placeholder="查找目标列" value={filter} onChange={e=>search(e.target.value)}/>
-    <FieldAdvice column={column} names={names} onPick={n=>pick(distinct([...chosen,...equivalent(n)]))}/>
+    <FieldAdvice column={column} cell={cell} names={names} onPick={n=>pick(distinct([...chosen,...equivalent(n)]))}/>
    </div>
    <div className="linked-fields">{distinct([...auto,...names]).filter(name=>headerKey(name).includes(restrict)).map(name=>
     <label key={name} title={name}><input type="checkbox" checked={chosen.includes(name)} onChange={e=>pick(e.target.checked?[...chosen,...equivalent(name)]:chosen.filter(x=>headerKey(x)!==headerKey(name)))}/>
@@ -156,20 +144,54 @@ export function LookupPane({lookup,query,catalog,pref,patch,revision,change,noti
  const current=options.find(s=>s.id===selected)?.src
  function switchSource(s:Source){
   const source=blockRef(s)
-  const {fileId,sheet}=lookup.source
-  const scope=query.sheetScope?.map(target=>isOther(target,s)?target:{fileId,sheet})
+  const blocks=lookup.blocks?.map(target=>blockId(target)===blockId(s)?lookup.source:target)
+  const scope=blocks?sheets(blocks):undefined
   change({...query,linkedCell:undefined,sheetScope:scope?.length?scope:undefined,sort:undefined,filters:undefined},
-   {source,filter:"",preferredFields:s.keyColumns??[],matchMode:lookup.matchMode,mappings:{}})
+   {source,blocks,filter:"",preferredFields:s.keyColumns??[],matchMode:lookup.matchMode,mappings:{}})
   patch({lookupSource:source})
  }
- function choose(hit:Hit,column:string){
+ const available=useMemo(()=>targetCatalog(catalog,lookup,query),[catalog,lookup,query])
+ const backups=available.filter(backup)
+ const names=useMemo(()=>distinct(available.flatMap(s=>s.headers)),[available])
+ const pending=useRef(0)
+ const [prompt,confirm]=useState<{hit:Hit;column:string;preview:Preview;chosen:string[]}>()
+ const [preview,showPreview]=useState<Preview>()
+ const cell=query.linkedCell
+ useEffect(()=>{
+  let live=true
+  showPreview(undefined)
+  if(cell)engine<Preview>("linked_preview",{column:cell.column,targets:cell.targets,value:cell.value,names}).then(res=>{if(live)showPreview(res)}).catch(()=>{})
+  return ()=>{live=false;pending.current++}
+ },[names,cell,revision])
+ function select(hit:Hit,column:string,targets?:string[],remember=false){
+  const mappings=remember?{...lookup.mappings,[column]:targets!}:lookup.mappings
+  change({...query,filters:undefined,sort:undefined,linkedCell:{source:blockRef(hit),blocks:lookup.blocks,column,value:getValue(hit,column),matchMode:lookup.matchMode,targets}},
+   {...lookup,mappings,selected:{id:hit.id,row:hit.row,column,revision:revision!}})
+  confirm(undefined)
+ }
+ async function choose(hit:Hit,column:string){
   if(revision===undefined)return
   const value=getValue(hit,column)
   if(!value.trim())return
+  const id=++pending.current
   const targets=Object.hasOwn(lookup.mappings,column)?lookup.mappings[column]:undefined
-  change({...query,filters:undefined,sort:undefined,linkedCell:{source:{fileId:hit.fileId,sheet:hit.sheet},column,value,matchMode:lookup.matchMode,targets}},
-   {...lookup,selected:{id:hit.id,row:hit.row,column,revision}})
+  if(targets?.length){select(hit,column,targets);return}
+  try{
+   const preview=await engine<Preview>("linked_preview",{column,names,value})
+   if(id!==pending.current)return
+   const mapped=new Set(preview.targets.map(t=>t.name))
+   if(available.some(s=>s.headers.filter(n=>mapped.has(n)).length>1)){
+    confirm({hit,column,preview,chosen:[]})
+   }else select(hit,column)
+  }catch(e){if(id===pending.current)problem(String(e))}
  }
+ function excludeBackup(){
+  const blocks=available.filter(s=>!backup(s)).map(blockRef)
+  change({...query,filters:undefined,sort:undefined,sheetScope:sheets(blocks),linkedCell:cell?{...cell,blocks}:undefined},{...lookup,blocks})
+ }
+ const sources=available.map(label).join("\n")
+ const note=available.length===1?"查 "+label(available[0]):(lookup.blocks?"已选 ":"将查其余 ")+sheets(available).length+" 张 · "+available.length+" 个表块"
+ const description=preview&&cell?cell.column+" "+preview.rule+"「"+preview.key+"」 · "+(lookup.matchMode==="exact"?"整格":"包含")+" → "+(preview.targets.map(t=>t.name+"（"+t.rule+"）").join("、")||"未找到对应列"):"左侧单击联查，右侧单击仅复制值，右键查看更多操作"
  function drag(e:PointerEvent<HTMLDivElement>){
   if(e.buttons!==1)return
   const rect=e.currentTarget.parentElement!.getBoundingClientRect()
@@ -185,6 +207,21 @@ export function LookupPane({lookup,query,catalog,pref,patch,revision,change,noti
      {options.map(({id,label})=><option key={id} value={id}>{label}</option>)}
     </select>
    </div>
+   <div className="line linked-scope-note">
+    <span className={"clip grow"+(backups.length?" warn":"")} title={sources}>
+     {note}{!!backups.length&&" · 含"+backupName(backups[0])}</span>
+    {!!backups.length&&<button disabled={backups.length===available.length} onClick={excludeBackup}>排除疑似备份</button>}
+   </div>
+   <div className="linked-key clip" title={description}>{description}</div>
+   {prompt&&<Modal title="确认对应列" close={()=>confirm(undefined)}>
+    <p>同一表块有多个对应列。{prompt.column} · {prompt.preview.rule}「{prompt.preview.key}」，请勾选本次联查使用的列。</p>
+    <div className="linked-fields">{prompt.preview.targets.map(({name,rule})=><label key={name}>
+     <input type="checkbox" checked={prompt.chosen.includes(name)} onChange={e=>confirm({...prompt,chosen:e.target.checked?[...prompt.chosen,name]:prompt.chosen.filter(n=>n!==name)})}/>
+     {name}<small>{rule}</small>
+    </label>)}</div>
+    <div className="buttons"><button onClick={()=>confirm(undefined)}>取消</button>
+     <button disabled={!prompt.chosen.length} className="primary" onClick={()=>select(prompt.hit,prompt.column,prompt.chosen,true)}>确认并联查</button></div>
+   </Modal>}
    {current&&revision!==undefined?<LookupSource {...{notify,problem}} pref={pref} patch={patch} key={selected} dbId={pref.dbId} source={current} revision={revision} selected={lookup.selected} choose={choose}
     onlineOnly={query.onlineOnly} visibleOnly={query.visibleOnly}
     filter={lookup.filter} sourceFilters={lookup.sourceFilters}

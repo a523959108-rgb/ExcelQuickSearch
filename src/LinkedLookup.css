@@ -17,3 +17,11 @@
 .linked-fields label:has(:checked){background:var(--soft);color:var(--green)}
 @media(max-width:1150px){.global:has(.brand){gap:6px}.global button:not(.icon){padding-inline:8px;gap:4px}}
 .linked-preview{padding-inline:6px;color:var(--muted)}
+.linked-blocks,.linked-plan{max-height:25vh;overflow:auto;padding-block:6px}
+.linked-blocks label,.linked-plan .line{padding:5px 3px}
+.linked-plan select{width:0}
+.linked-tree:has(+.linked-blocks) .sheet-tree{height:min(34vh,300px)}
+.linked-preset{margin-top:14px}
+.linked-scope-note{padding:3px 8px 6px;font-size:12px;color:var(--muted)}
+.linked-scope-note button{height:24px;font-size:12px;padding:0 5px;flex:none}
+.linked-key{font-size:12px;padding:2px 8px 6px;color:var(--green);cursor:help}

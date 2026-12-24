@@ -68,6 +68,7 @@ pub struct Hit {
     pub headers: Vec<String>,
     pub values: Vec<String>,
     pub pinned: bool,
+    pub pin_id: Option<i64>,
     pub stale: bool,
     pub group: String,
     pub schema: String,
@@ -769,6 +770,9 @@ fn exec(db: &Path, op: &str, args: &Value) -> Fallible<Value> {
     if op == "cancel" {
         cancel_all();
         return Ok(Value::Null);
+    }
+    if op == "linked_preview" {
+        return Ok(result::linked_preview(args));
     }
     if op == "linked_targets" {
         return Ok(json!(result::linked_targets(

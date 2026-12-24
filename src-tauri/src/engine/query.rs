@@ -277,6 +277,16 @@ impl Query {
             _ => None,
         }
     }
+    // Expansion replaces positive value terms by a complete primary key.
+    // Keep explicit source constraints and exclusions in the search syntax.
+    pub(super) fn allows_related(&self, h: &mut Hit, pref: &Value, scope: &Value) -> bool {
+        match self {
+            Self::And(q) => q.iter().all(|t| t.allows_related(h, pref, scope)),
+            Self::Or(q) => q.iter().any(|t| t.allows_related(h, pref, scope)),
+            Self::Term { field, .. } if field != "file" && field != "sheet" => true,
+            _ => self.accepts(h, pref, scope, false),
+        }
+    }
     pub(super) fn accepts(&self, h: &mut Hit, pref: &Value, scope: &Value, extended: bool) -> bool {
         match self {
             Self::All => true,

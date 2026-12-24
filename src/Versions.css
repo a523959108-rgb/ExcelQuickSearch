@@ -64,3 +64,23 @@ dialog.versions[open]{width:100vw;height:100dvh;max-width:100vw;max-height:100dv
 .versions .v-help p,.versions .v-blocks>small{white-space:normal;overflow-wrap:anywhere}
 .versions .v-help label{font-size:12px}
 .versions .v-help label+small,.versions .v-help p{margin-top:6px}
+.versions .v-align{max-height:46vh;overflow:auto;flex:none}
+.versions .v-align>.line{flex-wrap:wrap}
+.versions .v-matrix{max-height:18vh;overflow:auto;padding:6px 0}
+.versions .v-matrix>.line{gap:10px;padding:5px 0}
+.versions .v-matrix span{width:125px;flex:none}
+.versions .v-matrix select{max-width:225px}
+.versions .v-preview{display:flex;flex-wrap:wrap;gap:4px 16px;padding:6px 0 0;font-size:12px;max-height:10vh;overflow:auto}
+.versions .v-warning{border:1px solid var(--line);border-left:4px solid #d69b34;padding:6px 12px;background:var(--base);border-radius:6px;flex:none}
+.versions .v-warning .line{gap:10px;flex-wrap:wrap}
+.versions .v-warning button{height:29px}
+.versions .v-warning strong{overflow-wrap:anywhere}
+.versions .v-stats,.versions .v-ops{gap:8px;flex-wrap:wrap}
+.versions .v-align>p{white-space:normal}
+@media(max-height:760px){
+ .versions .v-strip>div{padding-block:3px}
+ .versions .v-strip>div>.line{margin:0}
+ .versions .v-strip small{line-height:1.35}
+ .versions .v-matrix{max-height:15vh}
+ .versions .v-order{min-height:95px}
+}

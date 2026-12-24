@@ -1058,3 +1058,70 @@ fn version_history_resolves_duplicate_keys_and_distinguishes_absence_from_blank(
     assert_eq!(cell("回款备注")["count"], 0);
     Ok(())
 }
+
+#[test]
+fn related_rows_respect_scope_filters_missing_keys_and_export() -> Res<()> {
+    let (_dir, db, file_id) = stores()?;
+    let mut args = json!({"query":"北京 00001","primaryFields":["编号"], "limit":1,
+      "groupBy":"union","sheetScope":[{"fileId":file_id,"sheet":"门店1"},{"fileId":file_id,"sheet":"门店6"}]});
+    assert_eq!(command(&db, "search", args.clone())?["total"], 1);
+    args["expandPrimary"] = json!(true);
+    let page = command(&db, "search", args.clone())?;
+    assert_eq!(page["total"], 2);
+    assert_eq!(page["supplementCount"], 1);
+    assert_eq!(
+        command(&db, "ids", args.clone())?.as_array().unwrap().len(),
+        2
+    );
+    let related = selected(&db, args.clone())?;
+    assert_eq!(related.len(), 2);
+    assert!(related
+        .iter()
+        .any(|h| h.sheet == "门店6" && h.meta["supplemented"] == true));
+    args["primaryFields"] = json!(["编号", "负责人"]);
+    assert_eq!(command(&db, "search", args.clone())?["total"], 1);
+    args["primaryFields"] = json!(["编号"]);
+    args["filters"] = json!([{"column":"城市","value":"北京","exact":true}]);
+    assert_eq!(command(&db, "search", args.clone())?["total"], 1);
+    args["filters"] = json!([]);
+    args["query"] = json!("北京 00001 -杭州");
+    assert_eq!(command(&db, "search", args.clone())?["total"], 1);
+    args["query"] = json!("北京 sheet:门店1");
+    assert_eq!(command(&db, "search", args.clone())?["total"], 100);
+    Ok(())
+}
+
+#[test]
+fn reused_row_opens_only_the_matching_pin() -> Res<()> {
+    let dir = tempfile::tempdir().map_err(err)?;
+    let path = dir.path().join("业务.csv");
+    fs::write(&path, "合同编号,客户,金额\nHT-1,甲,100\n").map_err(err)?;
+    let (_temp, db) = database(dir.path());
+    let add = json!({"query":"HT-","kind":"pin","selection":{"all":true}});
+    assert_eq!(command(&db, "add", add)?["added"], 1);
+    fs::write(&path, "合同编号,客户,金额\nHT-9,新客户,999\nHT-1,甲,100\n").map_err(err)?;
+    sync(&db, None, noop)?;
+    let q = json!({"query":"HT-9"});
+    assert_eq!(
+        command(&db, "search", q.clone())?["items"][0]["pinned"],
+        false
+    );
+    assert_eq!(
+        command(&db, "add", json!({"query":"HT-9","kind":"pin"}))?["added"],
+        1
+    );
+    let pins = command(&db, "snapshots", json!({"kind":"pin"}))?;
+    let hit = command(&db, "search", q.clone())?;
+    assert_eq!(list(&pins).len(), 2);
+    assert_eq!(hit["items"][0]["pinId"], pins[1]["id"]);
+    assert_eq!(pins[1]["values"][0], "HT-9");
+    command(
+        &db,
+        "add",
+        json!({"query":"HT-9","kind":"pin","groupName":"另存"}),
+    )?;
+    let ambiguous = command(&db, "search", q)?;
+    assert_eq!(ambiguous["items"][0]["pinned"], true);
+    assert_eq!(ambiguous["items"][0]["pinId"], Value::Null);
+    Ok(())
+}

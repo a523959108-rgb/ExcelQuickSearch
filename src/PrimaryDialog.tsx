@@ -44,7 +44,7 @@ export function PrimaryDialog({query,catalog,close,apply}:{
  function remove(name:string){setFields(fields.filter(n=>n!==name))}
  function confirm(){
   const groupBy=merge?"union":query.groupBy
-  apply({...query,primaryFields:fields,primarySource:ref?{fileId:ref.fileId,sheet:ref.sheet}:undefined,
+  apply({...query,expandPrimary:undefined,primaryFields:fields,primarySource:ref?{fileId:ref.fileId,sheet:ref.sheet}:undefined,
    groupBy,sort:undefined,filters:groupBy===query.groupBy?query.filters:undefined,dedup:undefined})
  }
  return <Modal title="主字段对照" close={close}>
@@ -70,9 +70,9 @@ export function PrimaryDialog({query,catalog,close,apply}:{
    {query.groupBy!=="union"&&<Tick label="切换到全部合并展示，让相同主字段的明细相邻" v={merge} change={toggle}/>}
    {fields.length>0&&candidates.length<2&&<small className="warn">至少两张表包含全部主字段时，才能跨表对照。</small>}
   </div>
-  <p>仅对照本次查询命中的行。以同组第一条主表记录为准，标黄其他表有差异的同名列。应用后关闭去重、清除排序{merge&&query.groupBy!=="union"?"和原分组筛选":""}，保留每条明细。</p>
+  <p>默认只对照当前命中。可在结果栏按主字段补齐同一范围的其他明细。以同组第一条主表记录为准，标黄其他表有差异的同名列。应用后关闭去重、清除排序{merge&&query.groupBy!=="union"?"和原分组筛选":""}，保留每条明细。</p>
   <div className="buttons">
-   <button disabled={!query.primaryFields?.length} onClick={()=>apply({...query,primaryFields:undefined,primarySource:undefined})}>清除对照</button>
+   <button disabled={!query.primaryFields?.length} onClick={()=>apply({...query,expandPrimary:undefined,primaryFields:undefined,primarySource:undefined})}>清除对照</button>
    <div className="grow"/><button onClick={close}>取消</button>
    <button className="primary" disabled={!fields.length||!candidates.length||!!main&&!ref} onClick={confirm}>应用对照</button>
   </div>

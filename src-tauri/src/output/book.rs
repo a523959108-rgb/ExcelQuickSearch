@@ -304,6 +304,12 @@ pub fn export_book(db: &Path, path: &Path, request: Value) -> Result<usize> {
 pub fn export_with_ticket(db: &Path, path: &Path, request: Value, ticket: u64) -> Result<usize> {
     writing(ticket)?;
     WRITTEN.store(0, Ordering::Relaxed);
+    if let Some(args) = request.get("versionDiff") {
+        if request["format"] != "xlsx" {
+            return Err("版本差异仅支持 XLSX".into());
+        }
+        return engine::versions::export(db, path, args, || writing(ticket));
+    }
     let mut req: Request = serde_json::from_value(request).map_err(err)?;
     if req.stamp != revision(db)? {
         return Err("索引已变化，请重新预览后保存".into());
@@ -975,3 +981,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod regression;

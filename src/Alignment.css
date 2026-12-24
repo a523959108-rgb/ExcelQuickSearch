@@ -1,6 +1,6 @@
 dialog.wide:has(.alignment){width:97vw;max-width:97vw;max-height:96vh}
 .alignment{display:flex;flex-direction:column;gap:10px;height:calc(94vh - 93px);min-height:410px}
-.al-options,.al-grid{display:grid;grid-template-columns:minmax(0,1fr) 80px minmax(0,1fr);align-items:center}
+.al-options,.al-grid{display:grid;grid-template-columns:minmax(0,1fr) 112px minmax(0,1fr);align-items:center}
 .al-options>svg{margin:auto;width:22px;height:22px}
 .al-options>div{min-width:0;display:grid;gap:8px}
 .al-options label,.al-options .line{height:32px}
@@ -26,3 +26,8 @@ dialog.wide:has(.alignment){width:97vw;max-width:97vw;max-height:96vh}
 .al-many{color:#3975bf}
 .al-row.al-hover,.al-states .al-hover{background:var(--soft)}
 .alignment .center{flex:1;min-height:160px}
+
+.al-counts button{height:27px}
+.al-states span{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;cursor:help}
+.al-states small{font-size:11px;color:inherit}
+@media(max-height:760px){.alignment{gap:6px}}

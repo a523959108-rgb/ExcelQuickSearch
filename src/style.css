@@ -393,3 +393,7 @@ td.diff{background:#fff0cf;color:#6a4200}
 .sheet tbody tr td.conflict:not(.marked){background:#fff1c6;color:#744407;box-shadow:inset 3px 0 #e8aa34}
 :root[data-theme=dark] .sheet tbody tr td.conflict:not(.marked){background:#543d1a;color:#ffdf94}
 :root[data-theme=dark] :is(.compare-cell .different,.resultbar .main-source.warn){color:#ffd68c}
+.desk .batchbar,.desk .resultbar,.desk .shortcuts{flex-wrap:wrap;height:auto}
+.desk .resultbar{min-height:36px}
+.results .center p,.results .center button{max-width:92%;overflow-wrap:anywhere}
+.password-form>label{font-weight:600}

@@ -8,7 +8,7 @@ mod scan_tests;
 mod source_filter;
 use super::*;
 pub(super) use alignment::align;
-pub(super) use linked::linked_targets;
+pub(super) use linked::{linked_preview, linked_targets};
 use source_filter::{Choices, SourceFilter};
 use std::cmp::Ordering as Cmp;
 use std::rc::Rc;
@@ -17,7 +17,7 @@ static REQUEST: AtomicU64 = AtomicU64::new(1);
 
 const FIELDS:&str="a.row_id,a.file_path,a.file_name,a.sheet_name,a.block_key,a.excel_row_num,a.first_column_num,a.headers_json,
  a.values_json,a.cell_meta_json,a.schema_hash,a.file_id,a.workspace_id,a.file_state,a.workspace_state,a.key_columns_json,
- EXISTS(SELECT 1 FROM snapshots p WHERE p.kind='pin' AND p.path_key=a.path_key AND p.sheet_name=a.sheet_name AND p.block_key=a.block_key
+ (SELECT CASE count(*) WHEN 0 THEN 0 WHEN 1 THEN min(p.id) ELSE -1 END FROM snapshots p WHERE p.kind='pin' AND p.path_key=a.path_key AND p.sheet_name=a.sheet_name AND p.block_key=a.block_key
  AND p.excel_row_num=a.excel_row_num AND p.row_digest=a.row_digest AND p.schema_hash=a.schema_hash),a.sheet_id";
 pub(super) fn fetch(
     c: &Connection,
@@ -72,7 +72,8 @@ fn read(row: &rusqlite::Row<'_>, by_source: bool) -> Fallible<Hit> {
         stale: state != "ok",
         state,
         key_columns: serde_json::from_slice(row.get_ref(15)?.as_bytes()?)?,
-        pinned: row.get(16)?,
+        pinned: row.get::<_, i64>(16)? != 0,
+        pin_id: Some(row.get::<_, i64>(16)?).filter(|id| *id > 0),
         ..Hit::default()
     })
 }
@@ -625,7 +626,20 @@ pub(super) fn run_with(
     let mut result_ids = Vec::new();
     let offset = a["offset"].as_u64().unwrap_or_default() as usize;
     let limit = a["limit"].as_u64().unwrap_or(200).clamp(1, 1000) as usize;
-    let mut grams = if let Some(cell) = &linked {
+    // A first pass gathers exact matching keys across *all* pages, without
+    // retaining row payloads. The second pass observes the same transaction,
+    // source scopes and column filters, including for export and selection.
+    let expand = yes(&a["expandPrimary"])
+        && !list(&a["primaryFields"]).is_empty()
+        && !matches!(q, Query::All)
+        && batch.is_none()
+        && linked.is_none();
+    let mut seed_pass = expand;
+    let mut keys = HashSet::new();
+    let mut supplement_count = 0;
+    let mut grams = if expand {
+        None
+    } else if let Some(cell) = &linked {
         cell.fts(c, &a["sheetScope"])?
     } else if extended || yes(&a["searchFormulas"]) {
         None
@@ -809,6 +823,11 @@ pub(super) fn run_with(
                     }
                 }
                 (read(row, by_source)?, sheet_id)
+            } else if seed_pass {
+                seed_pass = false;
+                drop(rows);
+                rows = stmt.query(rusqlite::params_from_iter(&params))?;
+                continue;
             } else if gathering {
                 gathering = false;
                 ordered = Some(layout.finish(&a["sort"]));
@@ -851,6 +870,14 @@ pub(super) fn run_with(
                 continue;
             }
         }
+        if seed_pass {
+            if q.accepts(&mut h, &pref, a, false) {
+                if let Some(key) = layout.key(&h) {
+                    keys.insert(key);
+                }
+            }
+            continue;
+        }
         if let Some(b) = &mut batch {
             let reference = if detail_page { h.id as usize } else { count };
             if !b.accepts(&mut h, a, &pref, reference) || (!gathering && (detail_page || only_main))
@@ -864,10 +891,18 @@ pub(super) fn run_with(
         } else if !q.accepts(&mut h, &pref, a, false) {
             h.matched_columns.clear();
             h.reasons.clear();
-            if !extended || !q.accepts(&mut h, &pref, a, true) {
+            if expand
+                && layout.key(&h).is_some_and(|key| keys.contains(&key))
+                && q.allows_related(&mut h, &pref, a)
+            {
+                h.meta["supplemented"] = true.into();
+                h.reasons.push("按相同主字段补入，未直接命中关键词".into());
+                if !gathering {
+                    supplement_count += 1;
+                }
+            } else if !extended || !q.accepts(&mut h, &pref, a, true) {
                 continue;
-            }
-            if ordered.is_none()
+            } else if ordered.is_none()
                 && !(op == "add" && text(&a["kind"]) == "collection" && approved.contains(&h.id))
             {
                 if n_suggest >= offset && suggestions.len() < limit {
@@ -1092,7 +1127,7 @@ pub(super) fn run_with(
                 .map(move |(sheet, n)| json!({"fileId":file,"sheet":sheet,"count":n}))
         })
         .collect();
-    let response = json!({"sheetCounts":sheet_counts,"duplicates":layout.duplicates,"items":hits,"total":total,"hasMore":!complete||count>offset.saturating_add(limit),
+    let response = json!({"supplementCount":supplement_count,"sheetCounts":sheet_counts,"duplicates":layout.duplicates,"items":hits,"total":total,"hasMore":!complete||count>offset.saturating_add(limit),
      "revision":rev,"dbId":db,"queryId":format!("{db}-{rev}-{}",REQUEST.fetch_add(1,Ordering::Relaxed)),
      "groups":groups.render(complete && !detail_page),"suggestions":suggestions,"suggestionCount":n_suggest,
      "warnings":if warnings{vec!["仅在已读取范围内查询，部分来源不可用或正在更新"]}else{vec![]},

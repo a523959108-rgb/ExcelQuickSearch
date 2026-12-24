@@ -7,7 +7,7 @@ export function useColumnDrag(scroller:RefObject<HTMLDivElement>,columns:string[
  move:(from:string,to:string)=>void,select:(column:string)=>void){
  const cancel=useRef<()=>void>()
  useLayoutEffect(()=>()=>cancel.current?.(),[columns])
- function start(e:ReactPointerEvent<HTMLButtonElement>,from:string){
+ function start(e:ReactPointerEvent<HTMLElement>,from:string,click:()=>void){
   if(!scroller.current||!e.isPrimary||e.button!==0)return
   const sheet=scroller.current
   cancel.current?.()
@@ -17,10 +17,18 @@ export function useColumnDrag(scroller:RefObject<HTMLDivElement>,columns:string[
   const {pointerId,clientX:startX,clientY:startY}=e
   sheet.setPointerCapture(pointerId)
   let x=startX,y=startY,dragging=false,frame=0
+  const bubble=document.createElement("div")
+  bubble.className="result-tip column-move-tip"
   let target:HTMLElement|undefined
   const sourceIndex=columns.indexOf(from)
 
   function indicate(next?:HTMLElement){
+   if(dragging){
+    const name=next?.dataset.field
+    bubble.textContent=name?from+" → "+name+(columns.indexOf(name)>sourceIndex?"之后":"之前"):"松开取消"
+    bubble.style.left=Math.max(4,Math.min(window.innerWidth-315,x+14))+"px"
+    bubble.style.top=Math.max(6,Math.min(window.innerHeight-56,y+20))+"px"
+   }
    if(next===target)return
    if(target)delete target.dataset.insert
    target=next
@@ -29,7 +37,7 @@ export function useColumnDrag(scroller:RefObject<HTMLDivElement>,columns:string[
   function update(release=false){
    frame=0
    const box=sheet.getBoundingClientRect()
-   if(x<box.left||x>=box.right||y<box.top||y>=box.bottom){indicate();return}
+   if(x<box.left||x>=box.right||y<box.top||y>=box.bottom+56){indicate();return}
    const left=sheet.querySelector("th.lead")?.getBoundingClientRect().right??box.left
    const right=sheet.querySelector("th.trail")?.getBoundingClientRect().left??box.right
    const hitX=Math.max(left+1,Math.min(right-1,x))
@@ -51,6 +59,7 @@ export function useColumnDrag(scroller:RefObject<HTMLDivElement>,columns:string[
    if(!dragging){
     if(Math.hypot(x-startX,y-startY)<5)return
     dragging=true
+    document.body.appendChild(bubble)
     sheet.classList.add("moving-column")
     grip.classList.add("drag-source")
    }
@@ -62,7 +71,7 @@ export function useColumnDrag(scroller:RefObject<HTMLDivElement>,columns:string[
    if(frame){cancelAnimationFrame(frame);update(true)}
    const to=target?.dataset.field
    cleanup()
-   if(!dragging)select(from)
+   if(!dragging)click()
    else if(to)move(from,to)
   }
   function abort(ev:PointerEvent){if(ev.pointerId===pointerId)cleanup()}
@@ -75,6 +84,7 @@ export function useColumnDrag(scroller:RefObject<HTMLDivElement>,columns:string[
    indicate()
    sheet.classList.remove("moving-column")
    grip.classList.remove("drag-source")
+   bubble.remove()
    listener.abort()
    if(sheet.hasPointerCapture(pointerId))sheet.releasePointerCapture(pointerId)
   }
@@ -86,11 +96,11 @@ export function useColumnDrag(scroller:RefObject<HTMLDivElement>,columns:string[
   window.addEventListener("blur",cleanup,{signal})
   window.addEventListener("keydown",key,{signal,capture:true})
  }
- return (name:string)=>({
+ return (name:string,click=()=>select(name))=>({
   title:"选择整列 "+name+" · 拖动调整列序，Esc 取消",
   "aria-label":"选择整列 "+name,
-  onPointerDown:(e:ReactPointerEvent<HTMLButtonElement>)=>start(e,name),
+  onPointerDown:(e:ReactPointerEvent<HTMLElement>)=>start(e,name,click),
   // A pointer click is handled on release. Keep keyboard and AT activation.
-  onClick:(e:ReactMouseEvent<HTMLButtonElement>)=>{if(e.detail===0)select(name)}
+  onClick:(e:ReactMouseEvent<HTMLElement>)=>{if(e.detail===0)click()}
  })
 }
