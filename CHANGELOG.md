@@ -2,7 +2,7 @@
 
 ## 0.5.0-beta.3 · 联查范围、按序回填与版本核对
 
-[Windows 下载](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.5.0-beta.3) · [操作示例与复审清单](docs/beta3/review.md)
+[Windows 下载](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.5.0-beta.3) · [操作示例与复审清单](docs/beta3/review.md) · [Windows 云构建](https://github.com/a523959108-rgb/ExcelQuickSearch/actions/runs/51497350447) · [测试记录](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.5.0-beta.3/Windows-tests.md) · [构建提交](https://github.com/a523959108-rgb/ExcelQuickSearch/commit/b23af24965f538609c8cde03aec04e17a0208b20)
 
 - 主字段对照显示直接命中与补入数量。可在原工作表范围内按非空主字段补齐改名合同，保留来源、列筛选和排除条件。图钉按快照 ID 打开，插行后遇到歧义提示核对。
 - 联查预告目标范围，支持排除疑似备份、保存与复用方案、同页不同表块互查。编码与名称混排支持双向联查，显示实际取值、列与规则，歧义先确认。提示键重复和关联关系，提供按目标行汇总，防止重复计算回款。

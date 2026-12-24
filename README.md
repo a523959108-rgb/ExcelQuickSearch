@@ -4,7 +4,7 @@ Windows 本地表格检索、批量对账、图钉对照和带列头导出。数
 
 ## 0.5.0-beta.3 预览版
 
-[日常使用推荐 0.4.0 稳定版](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.4.0)。Beta 用于测试硬件加速和可选缓存。
+[日常使用推荐 0.4.0 稳定版](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.4.0)。Beta.3 包含本轮联查、批量回填、图钉和版本对比改进，支持可选硬件加速和本机缓存。
 
 [下载便携包和样表](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.5.0-beta.3/ExcelQuickSearch-0.5.0-beta.3-x64-portable.zip) · [Beta 安装包](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.5.0-beta.3/ExcelQuickSearch-0.5.0-beta.3-x64-setup.exe) · [变更与校验值](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.5.0-beta.3)
 
@@ -21,6 +21,8 @@ Windows 本地表格检索、批量对账、图钉对照和带列头导出。数
 **常用操作**　在搜索框按 ↓ 进入结果，方向键移动，空格勾选，Ctrl+C 复制，Esc 返回。拖列名或六点手柄调序，拖右边缘调宽。列被遮挡时悬停读值，点「详情」旁的 › 向右查看。最近一次列调整、范围或筛选操作可点「撤销」或按 Ctrl+Z。换关键词前点「锁定临时筛选」可保留列条件。搜不到时可保留关键词扩大工作表范围。
 
 [复审逐项验收与操作边界](docs/beta3/review.md) · [多版本操作](docs/version-comparison.md) · [完整变更](CHANGELOG.md)
+
+[Windows 云构建](https://github.com/a523959108-rgb/ExcelQuickSearch/actions/runs/51497350447) · [测试记录](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.5.0-beta.3/Windows-tests.md) · [基准明细](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.5.0-beta.3/Windows-benchmark.csv) · [构建提交](https://github.com/a523959108-rgb/ExcelQuickSearch/commit/b23af24965f538609c8cde03aec04e17a0208b20)
 
 ### 从 Beta.2 更新
 
