@@ -17,40 +17,88 @@ export function masterWidths(viewport:number,total:number,frozen:number){
   return {fixed,left,pinWidth,width,rowWidth,tableWidth:left+width*(total-fixed)}
 }
 
+// Find the column containing x, including when the viewport starts in the
+// middle of a long, manually widened cell.
+function columnAt(edges:number[],x:number){
+  let lo=0,hi=edges.length-1
+  while(lo<hi){
+    const mid=(lo+hi)>>>1
+    if(edges[mid+1]<=x)lo=mid+1
+    else hi=mid
+  }
+  return lo
+}
+
 // Keep one small window over the scrollable columns. Frozen columns and row
 // numbers stay mounted. Each gap is one inert cell with the omitted width.
-export function useMasterViewport(layout:MasterLayout,rows:Hit[]){
+export function useMasterViewport(layout:MasterLayout,rows:Hit[],widths:Record<string,number>){
   const scroller=useRef<HTMLDivElement>(null)
   const [viewport,resize]=useState(420)
-  const [start,setStart]=useState(0)
+  const [range,setRange]=useState({first:0,last:0,fixed:0})
   const {columns,frozen}=layout
   const count=columns.length
-  const {fixed,left,pinWidth,width,tableWidth}=masterWidths(viewport,count,frozen.length)
+  const {edges,fixed}=useMemo(()=>{
+    const defaults=masterWidths(viewport,count,frozen.length)
+    const edges=[rowWidth]
+    columns.forEach(({name},i)=>{
+      const w=widths[name]
+      const width=typeof w==="number"?w:i<defaults.fixed?defaults.pinWidth:defaults.width
+      edges.push(edges[i]+width)
+    })
+    // A manual width can move a frozen column beyond the pane. Keep its
+    // chosen width and let it scroll until the pane has room to pin it again.
+    let fixed=frozen.length
+    if(fixed<count||edges[count]>viewport){
+      while(fixed>0&&edges[fixed]>viewport-84)fixed--
+    }
+    return {edges,fixed}
+  },[columns,count,frozen.length,viewport,widths])
+  const left=edges[fixed],tableWidth=edges[count]
   useLayoutEffect(()=>{
     const el=scroller.current!
     const size=()=>resize(el.clientWidth)
-    const scroll=()=>setStart(count>16?Math.floor(el.scrollLeft/width):0)
     const observer=new ResizeObserver(size)
     observer.observe(el)
-    el.addEventListener("scroll",scroll,{passive:true})
-    size();scroll()
-    return ()=>{el.removeEventListener("scroll",scroll);observer.disconnect()}
-  },[count,width])
+    size()
+    return ()=>observer.disconnect()
+  },[])
 
-  const span=count>16?Math.ceil((viewport-left)/width)+overscan+1:count
-  const from=Math.min(Math.max(0,count-fixed-span),Math.max(0,start-overscan))
-  const end=Math.min(count,fixed+start+span)
-  const before=from*width,after=(count-end)*width
+  // When widening a frozen column releases it, keep its resize handle on
+  // screen even if the user was scrolled to the far end of a wide sheet.
+  const released=fixed<range.fixed
+  useLayoutEffect(()=>{
+    const el=scroller.current!
+    if(released)el.scrollLeft=0
+    const scroll=()=>{
+      const first=count>16?columnAt(edges,left+el.scrollLeft):0
+      const last=count>16?columnAt(edges,viewport+el.scrollLeft):count
+      setRange(old=>old.first===first&&old.last===last&&old.fixed===fixed?old:{first,last,fixed})
+    }
+    scroll()
+    if(count<=16)return
+    el.addEventListener("scroll",scroll,{passive:true})
+    return ()=>el.removeEventListener("scroll",scroll)
+  },[count,edges,fixed,left,viewport,released])
+
+  const from=count>16&&!released?Math.min(count,Math.max(fixed,range.first-overscan)):fixed
+  const last=released?columnAt(edges,viewport):range.last
+  const end=count>16?Math.max(from,Math.min(count,last+1+overscan)):count
+  const before=edges[from]-left,after=tableWidth-edges[end]
+  function revealStart(name:string){
+    const position=columns.findIndex(c=>c.name===name)
+    const el=scroller.current
+    if(el&&position>=fixed&&edges[position]<left+el.scrollLeft)el.scrollLeft=edges[position]-left
+  }
   const shown=useMemo(()=>{
     const visible=(column:MasterLayout["columns"][number],pos:number)=>({
-      ...column,pos,style:pos<fixed?{left:rowWidth+pos*pinWidth}:undefined,
+      ...column,pos,width:edges[pos+1]-edges[pos],style:pos<fixed?{left:edges[pos]}:undefined,
       className:pos<fixed?"ls-fixed"+(pos===fixed-1?" ls-edge":""):"",
     })
     return [
       ...columns.slice(0,fixed).map(visible),
-      ...columns.slice(fixed+from,end).map((column,i)=>visible(column,fixed+from+i)),
+      ...columns.slice(from,end).map((column,i)=>visible(column,from+i)),
     ]
-  },[columns,fixed,pinWidth,from,end])
+  },[columns,fixed,edges,from,end])
 
   // Key presses may target a column outside the rendered range. Scroll first,
   // then restore focus once React has mounted the new window.
@@ -88,14 +136,14 @@ export function useMasterViewport(layout:MasterLayout,rows:Hit[]){
       if(!rows[r].values[columns[c].index]?.trim())continue
       const el=scroller.current!
       if(c>=fixed){
-        const x=width*(c-fixed)
-        if(x<el.scrollLeft)el.scrollLeft=x
-        else if(x+width>el.scrollLeft+viewport-left)el.scrollLeft=x+width-viewport+left
+        const start=edges[c]-left
+        if(start<el.scrollLeft||edges[c+1]-edges[c]>viewport-left)el.scrollLeft=start
+        else if(edges[c+1]>el.scrollLeft+viewport)el.scrollLeft=edges[c+1]-viewport
       }
       pending.current={r,c}
       focus()
       return
     }
   }
-  return {scroller,shown,fixed,left,before,after,rowWidth,width,pinWidth,tableWidth,moveFocus}
+  return {scroller,shown,fixed,left,before,after,rowWidth,tableWidth,moveFocus,revealStart}
 }

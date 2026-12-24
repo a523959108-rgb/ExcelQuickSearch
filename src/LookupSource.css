@@ -84,6 +84,7 @@ dialog.ls-menu section {padding:10px 12px 12px; display:grid; gap:6px; grid-temp
 .lookup-source .ls-scroll .ls-fixed {position:sticky; z-index:1}
 .lookup-source .ls-scroll thead .ls-fixed {z-index:3}
 .lookup-source .ls-fixed .ls-column {gap:3px; padding-inline:5px; justify-content:flex-start}
+.lookup-source .ls-scroll .ls-column {padding-right:12px}
 .lookup-source .ls-fixed .ls-column .lucide:first-child {color:var(--green); width:12px}
 .lookup-source .ls-fixed .ls-column .lucide:last-child {margin-left:auto}
 .lookup-source .ls-edge {border-right:2px solid var(--green)}

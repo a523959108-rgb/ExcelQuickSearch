@@ -36,8 +36,8 @@ fn checked_scores(output: &[u8], cpu: &[f32]) -> Result<(Vec<f32>, f32), &'stati
     }
     let mut maximum = 0.0_f32;
     let mut scores = Vec::with_capacity(cpu.len());
-    for (bytes, reference) in output[4..].chunks_exact(4).zip(cpu) {
-        let score = f32::from_le_bytes(bytes.try_into().unwrap());
+    for (&bytes, reference) in output[4..].as_chunks::<4>().0.iter().zip(cpu) {
+        let score = f32::from_le_bytes(bytes);
         let delta = (score - reference).abs();
         if !(0.0..=1.0).contains(&score) || !delta.is_finite() || delta > 0.02 {
             return Err(BAD_RESULT);
@@ -169,6 +169,7 @@ pub(crate) fn suggest(column: &str, names: &[String], npu: bool) -> Result<Value
     order.sort_by(|&i, &j| {
         rows[j][0]
             .total_cmp(&rows[i][0])
+            .then_with(|| rows[j][1].total_cmp(&rows[i][1]))
             .then_with(|| scores[j].total_cmp(&scores[i]))
     });
     let items: Vec<_> = order
@@ -238,6 +239,38 @@ mod tests {
         );
         assert_eq!(ranked("分区", &["地区负责人", "区域", "金额"]), ["区域"]);
         assert!(ranked("合同金额", &["项目名称", "合同日期", "客户"]).is_empty());
+    }
+
+    #[test]
+    fn crm_opportunity_advice_is_bidirectional_and_role_safe() {
+        for (left, right) in [
+            ("CRM 机会点编码", "机会点编码"),
+            ("机会点编码", "CRM 机会点编码"),
+            ("ＣＲＭ / 机会点 / 编码", "商机 ID"),
+            ("机会点编码（CRM）", "Opportunity Code"),
+        ] {
+            assert_eq!(
+                ranked(
+                    left,
+                    &[
+                        "旧机会点编码",
+                        "CRM 机会点名称",
+                        "CRM 客户编码",
+                        "关联机会点编码",
+                        "CRM 机会点负责人",
+                        "机会点名称/项目编码",
+                        "CRM 机会点编码 / 机会点名称",
+                        right,
+                        left
+                    ]
+                ),
+                [left, right, "CRM 机会点编码 / 机会点名称"]
+            );
+        }
+        assert_eq!(
+            ranked("CRM 机会点名称", &["机会点编码", "机会点名称"]),
+            ["机会点名称"]
+        );
     }
 
     #[test]

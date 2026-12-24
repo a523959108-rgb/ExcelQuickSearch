@@ -3,6 +3,12 @@
 #[cfg(windows)]
 mod desktop;
 
+// Exercise the shared model, ranking and worker validation on non-Windows CI.
+#[cfg(all(test, not(windows)))]
+mod desktop {
+    mod npu;
+}
+
 #[cfg(windows)]
 fn main() {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--self-test")) {

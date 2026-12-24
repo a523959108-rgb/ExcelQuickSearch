@@ -2,19 +2,30 @@
 
 Windows 本地表格检索、批量对账、图钉对照和带列头导出。数据保存在本机，日常搜索和导出无需安装办公软件。以 Windows 11 x64 为主，支持调用 Excel 和 WPS 表格。
 
-## 0.5.0-beta.1 预览版
+## 0.5.0-beta.2 预览版
 
 [日常使用推荐 0.4.0 稳定版](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.4.0)。Beta 用于测试硬件加速和可选缓存。
 
-[下载便携包和样表](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.5.0-beta.1/ExcelQuickSearch-0.5.0-beta.1-x64-portable.zip) · [Beta 安装包](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.5.0-beta.1/ExcelQuickSearch-0.5.0-beta.1-x64-setup.exe) · [变更与校验值](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.5.0-beta.1)
+[下载便携包和样表](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.5.0-beta.2/ExcelQuickSearch-0.5.0-beta.2-x64-portable.zip) · [Beta 安装包](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.5.0-beta.2/ExcelQuickSearch-0.5.0-beta.2-x64-setup.exe) · [变更与校验值](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.5.0-beta.2)
 
 可与 0.4.0 稳定版并装。请解压到新目录，保留 `npu` 子目录，打开 `ExcelQuickSearchBeta.exe`，另建测试库。两版请勿共用正在使用的数据库。程序未签名，运行需要 WebView2。
+
+### 从 Beta.1 更新
+
+已安装 Beta.1 的用户请关闭软件，运行新版安装包并点「更新」。便携版请解压到新目录，选择打开已有的 Beta 测试库。手动指定过目标列时，请在「目标列」里点「恢复自动」再试新的匹配规则。
+
+- **左右联查**会识别「CRM 机会点编码」和「机会点编码」。将 `samples/08_CRM机会点联查` 加入测试库，选 A 为主表、B 为目标表。点 A 的 OP-001，应得到 HT-001、HT-002 两份合同。点 OP-003 应无结果。CPU 和 Intel NPU 推荐共用这套字段规则，无需开启 NPU。
+- **左键复制**适用于查出的非空数据格，一次复制一个完整原值。左侧主表仍用单击发起联查。点击空单元格会保留剪贴板内容。结果格右键可查看完整内容、复制可见行、筛选、钉住或打开原表。整行或多行按原来的勾选加 Ctrl+C 操作。
+- **调列宽**请拖动表头右边缘，双击边缘按本页适配，方向键微调。标准查询、联查两侧、批量比对和版本对比都可调整。结果表与联查主表还可以右键表头恢复默认列宽。
+- **调列序**请按住结果表头左边的六点手柄拖动，靠近左右边缘可自动滚动，Esc 取消。单击手柄选择整列。
+
+### 测试计算与缓存
 
 1. 用 `samples/07_主表筛选与机会点联查` 打开「左右联查 → 批量比对」。筛选北区后，选 A 主表「机会点编码」和 B 明细「机会点编/名称」。切换普通、多核 CPU 和 WebGPU，核对 3 行主表、4 条明细和实际耗时。默认多核 CPU，记住上次选择。GPU 只接收临时整数键，CPU 逐条核验。加密库、不可用的显卡或校验失败时用 CPU。小表使用显卡可能更慢。
 2. 在选择目标列时点「推荐对应列」，检查候选和理由。先在 CPU 上计算，可点「用 Intel NPU 试算」。使用本地 OpenVINO 模型，仅传入表头特征。需匹配的 Intel NPU 驱动和 VC++ 2015–2022 x64 运行库。若显示 CPU，请看回退原因。选择后才应用。
 3. 普通库可在「设置 → 计算与缓存」测试本机 Redis 后点「本次开启」。仅连接已有的 `127.0.0.1:6379` 服务，暂未支持认证，请勿为此关闭服务的认证。重复相同标准查询，观察底栏是否出现「Redis 命中」。Redis 默认关闭，软件不会安装后台服务。加密资料库不使用 Redis，可另建普通测试库试用。
 
-[十万行合成样表与核对清单](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.5.0-beta.1/ExcelQuickSearch-Beta-100k.zip)包含 A、B 两个 CSV 和参考答案。只添加解压后的 data 文件夹，按上述两列比对，未筛选时应展开 66,667 行，只筛主表北区后为 33,333 行。若已开启本机 Redis，可依次搜索 `分区:北区`、`分区:南区`、`分区:北区`，每次等到 50,000 行完整统计出现，120 秒内第三次查询可验证命中。仅一页的小结果可能不使用缓存。
+[十万行合成样表与核对清单](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.5.0-beta.2/ExcelQuickSearch-Beta-100k.zip)包含 A、B 两个 CSV 和参考答案。只添加解压后的 data 文件夹，按上述两列比对，未筛选时应展开 66,667 行，只筛主表北区后为 33,333 行。若已开启本机 Redis，可依次搜索 `分区:北区`、`分区:南区`、`分区:北区`，每次等到 50,000 行完整统计出现，120 秒内第三次查询可验证命中。仅一页的小结果可能不使用缓存。
 
 打开工作簿、首次建库及首屏速查仍走原有本地流程。可从「设置 → 诊断与日志」导出排错记录，反馈时请一并记录计算方式、显示的设备与耗时，先检查再分享。
 

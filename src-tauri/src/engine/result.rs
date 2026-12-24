@@ -584,7 +584,7 @@ pub(super) fn run_with(
         .then(|| Choices::new(a))
         .transpose()?;
     let filters = SourceFilter::parse(a, choices.as_ref().map(|v| v.column))?;
-    let linked = linked::LinkedCell::parse(a)?;
+    let mut linked = linked::LinkedCell::parse(a)?;
     let mut batch = if a["entries"].is_array() {
         Some(batch::Batch::new(a)?)
     } else {
@@ -857,7 +857,7 @@ pub(super) fn run_with(
             {
                 continue;
             }
-        } else if let Some(cell) = &linked {
+        } else if let Some(cell) = &mut linked {
             if !cell.accepts(&mut h, &pref, a) {
                 continue;
             }
@@ -1033,7 +1033,7 @@ pub(super) fn run_with(
             let mut h = read(rows.next()?.ok_or("所选行已更新")?, by_source)?;
             if let Some(b) = &mut recheck {
                 b.accepts(&mut h, a, &pref, 0);
-            } else if let Some(cell) = &linked {
+            } else if let Some(cell) = &mut linked {
                 cell.accepts(&mut h, &pref, a);
             } else {
                 q.accepts(&mut h, &pref, a, false);

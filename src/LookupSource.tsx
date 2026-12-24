@@ -1,9 +1,11 @@
 import {useEffect, useMemo, useState, Fragment} from "react"
-import {ChevronLeft, ChevronRight, Filter, Pin, Search, X} from "lucide-react"
-import {engine, limit as defaultLimit, num, type UI, type Patch, type Hit, type Page, type SourceFilter, type Source} from "./data"
+import {ChevronLeft, ChevronRight, Copy, EyeOff, Filter, FilterX, MoveHorizontal, Pin, PinOff, RotateCcw, Search, X} from "lucide-react"
+import {copyText, engine, limit as defaultLimit, num, type UI, type Patch, type Hit, type Page, type SourceFilter, type Source} from "./data"
 import {SourceFilterMenu,filterLabel} from "./SourceFilterMenu"
 import {MasterColumnsButton,useMasterColumns} from "./MasterColumns"
 import {useMasterViewport} from "./MasterViewport"
+import {ColumnSizer,fitWidth,useColumnWidths} from "./ColumnSizer"
+import {useTableMenu,type Action} from "./TableMenu"
 import "./LookupSource.css"
 
 type Props = {
@@ -19,12 +21,14 @@ type Props = {
   filter:string
   sourceFilters?:SourceFilter[]
   changeFilter:(s:string,filters:SourceFilter[])=>void
+  notify:(s:string)=>void
+  problem:(s:string)=>void
   preferredFields:string[]
 }
 
 const noFilters:SourceFilter[]=[]
 
-export function LookupSource({source,pref,patch,dbId,revision,onlineOnly,visibleOnly,selected,choose,filter,sourceFilters=noFilters,changeFilter,preferredFields}:Props) {
+export function LookupSource({source,pref,patch,dbId,revision,onlineOnly,visibleOnly,selected,choose,filter,sourceFilters=noFilters,changeFilter,preferredFields,notify,problem}:Props) {
   const {fileId,sheet,block,headers}=source
   const layout=useMasterColumns(source,pref,patch,preferredFields)
   // Rows include the full cell values and metadata, even for hidden columns.
@@ -59,7 +63,44 @@ export function LookupSource({source,pref,patch,dbId,revision,onlineOnly,visible
   },[request,ime])
 
   const rows=page?.items??[]
-  const {scroller,shown,fixed,left,before,after,rowWidth,width,pinWidth,tableWidth,moveFocus}=useMasterViewport(layout,rows)
+  const [savedWidths,setWidth]=useColumnWidths("master:"+dbId+":"+layout.key,headers)
+  const [preview,previewWidth]=useState<{name:string;width:number}>()
+  const widths=useMemo(()=>preview?{...savedWidths,[preview.name]:preview.width}:savedWidths,[preview,savedWidths])
+  const {scroller,shown,fixed,left,before,after,rowWidth,tableWidth,moveFocus,revealStart}=useMasterViewport(layout,rows,widths)
+  function applyWidth(name:string,width?:number){
+    // Fitting a partially scrolled column can shrink it behind the frozen pane.
+    revealStart(name)
+    setWidth(name,width)
+  }
+  function fit(name:string,index:number){
+    applyWidth(name,fitWidth(name,rows.map(hit=>hit.values[index]??""),56))
+  }
+  const context=useTableMenu(page)
+  function menuFor(e:React.MouseEvent){
+    const cell=(e.target as HTMLElement).closest<HTMLElement>("[data-col]")
+    if(!cell)return
+    const column=layout.columns[Number(cell.dataset.col)]
+    if(!column)return
+    const {name,index,frozen}=column
+    const hit=rows[Number(cell.closest("tr")?.dataset.row)]
+    const value=hit?.values[index]??""
+    const rect=cell.getBoundingClientRect()
+    const actions:Action[]=[]
+    if(hit)actions.push({label:"按此值联查",icon:Search,disabled:!value.trim(),run:()=>choose(hit,name)})
+    actions.push({label:hit?"复制单元格":"复制列名",icon:Copy,disabled:!!hit&&!value.trim(),run:()=>{
+      void copyText(hit?value:name).then(()=>notify(hit?"已复制单元格":"已复制列名")).catch(e=>problem(String(e)))
+    }})
+    const filters:Action[]=[{label:"筛选主表列…",icon:Filter,run:()=>openMenu({column:name,anchor:rect})}]
+    const rule=sourceFilters.find(f=>f.column===name)
+    if(rule)filters.push({label:"清除此列筛选",icon:FilterX,run:()=>updateFilter({...rule,values:[]})})
+    const unpin=layout.frozen.filter(c=>c!==name)
+    context.open(e,name,actions,filters,[
+      {label:"适应本页内容",icon:MoveHorizontal,run:()=>fit(name,index)},
+      {label:"恢复默认列宽",icon:RotateCcw,disabled:typeof widths[name]!=="number",run:()=>applyWidth(name)},
+      {label:frozen?"取消冻结":"冻结此列",icon:frozen?PinOff:Pin,run:()=>layout.apply({hidden:layout.hidden,frozen:frozen?unpin:[...unpin,name]})},
+      {label:"隐藏此列",icon:EyeOff,disabled:layout.columns.length===1,run:()=>layout.apply({hidden:[...layout.hidden,name],frozen:unpin})}
+    ])
+  }
   const active=selected&&shown.some(c=>c.name===selected.column)&&rows.some(h=>h.id===selected.id&&h.values[headers.indexOf(selected.column)]?.trim())
   const first=active?undefined:rows.find(h=>shown.some(c=>h.values[c.index]?.trim()))
   const firstCol=first&&shown.find(c=>first.values[c.index]?.trim())
@@ -92,16 +133,17 @@ export function LookupSource({source,pref,patch,dbId,revision,onlineOnly,visible
       })}</div>
       <button className="bare" onClick={()=>changeFilter(filter,[])}>清空列筛选</button>
     </div>}
+    {context.view}
     {menu&&<SourceFilterMenu key={menu.column} {...menu} scope={scope} current={sourceFilters.find(f=>f.column===menu.column)}
       apply={updateFilter} close={()=>openMenu(undefined)}/>}
     <div ref={scroller} className="ls-scroll" aria-busy={busy} style={{scrollPaddingLeft:left}}>
       {error?<div className="center"><p className="error">{error}</p><button onClick={()=>retry(n=>n+1)}>重试</button></div>
-      :<><table aria-label={sheet+" 主表"} aria-colcount={layout.columns.length+1} onKeyDown={moveFocus} style={{width:tableWidth}}>
+      :<><table onContextMenu={menuFor} aria-label={sheet+" 主表"} aria-colcount={layout.columns.length+1} onKeyDown={moveFocus} style={{width:tableWidth}}>
         <colgroup>
           <col style={{width:rowWidth}}/>
           {shown.map((c,i)=><Fragment key={c.name}>
             {i===fixed&&before>0&&<col style={{width:before}}/>}
-            <col style={{width:i<fixed?pinWidth:width}}/>
+            <col style={{width:c.width}}/>
           </Fragment>)}
           {after>0&&<col style={{width:after}}/>}
         </colgroup>
@@ -110,12 +152,14 @@ export function LookupSource({source,pref,patch,dbId,revision,onlineOnly,visible
             const active=sourceFilters.some(f=>f.column===c.name)
             return <Fragment key={c.name}>
               {i===fixed&&before>0&&<th className="ls-gap" aria-hidden/>}
-              <th scope="col" className={c.className+(c.preferred?" ls-priority":"")} style={c.style} aria-colindex={c.pos+2}>
+              <th scope="col" data-col={c.pos} className={c.className+(c.preferred?" ls-priority":"")} style={c.style} aria-colindex={c.pos+2}>
                 <button className={"ls-column"+(active?" filtered":"")} title={"筛选主表 · "+c.name+(i<fixed?"（已冻结）":"")}
                   aria-label={"筛选主表列 "+c.name} aria-haspopup="dialog" aria-expanded={menu?.column===c.name}
                   onClick={e=>openMenu({column:c.name,anchor:e.currentTarget.getBoundingClientRect()})}>
                   {i<fixed&&<Pin/>}<span className="clip">{c.name}</span><Filter/>
                 </button>
+                <ColumnSizer name={c.name} width={c.width} onChange={w=>applyWidth(c.name,w)} onFit={()=>fit(c.name,c.index)}
+                  onPreview={width=>previewWidth(width===undefined?undefined:{name:c.name,width})}/>
               </th>
             </Fragment>
           })}

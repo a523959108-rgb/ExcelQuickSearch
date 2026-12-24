@@ -1,6 +1,10 @@
 //! Shared by the synthetic trainer and the desktop. Only header text is required.
 use std::collections::HashSet;
 
+#[path = "opportunity.rs"]
+mod opportunity;
+use self::opportunity::Opportunity;
+
 pub const D: usize = 16;
 pub const W: usize = D * D + D + D + 1;
 pub type Features = [f32; D];
@@ -27,6 +31,19 @@ impl Header {
             .filter(|ch| ch.is_alphanumeric())
             .flat_map(char::to_lowercase)
             .collect();
+        if let Some(field) = opportunity::parse(&raw) {
+            let kind = match field {
+                Opportunity::Code => CODE,
+                Opportunity::Name => NAME,
+                Opportunity::CodeName | Opportunity::NameCode => BOTH,
+            };
+            // Keep the original text feature so exact names outrank aliases.
+            return Self {
+                raw,
+                stem: "机会点".into(),
+                kind,
+            };
+        }
         let mut text = raw.as_str();
         let mut kind = 0;
         for (ty, words) in [

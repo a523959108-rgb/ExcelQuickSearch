@@ -589,7 +589,7 @@ mod tests {
         let root = dir.path().join("来源");
         fs::create_dir(&root)?;
         let db = dir.path().join("app.db");
-        fs::write(root.join("A.csv"), "机会点编码,分区,项目\nＯＰ-１,北区,甲\nOP-2,北区,乙\nOP-1,南区,丙\n,北区,丁\nOP-3,北区,戊\n")?;
+        fs::write(root.join("A.csv"), "CRM 机会点编码,分区,项目\nＯＰ-１,北区,甲\nOP-2,北区,乙\nOP-1,南区,丙\n,北区,丁\nOP-3,北区,戊\n")?;
         fs::write(root.join("B.csv"), "机会点编/名称,明细,零,空\nop-1 / 甲,1,,\nOP-3,4,0,\nOP-1/乙,2,,\n,3,,\nOP-4,5,1,备注\n")?;
         init(&db)?;
         sync(&db, Some(&root), |_, _, _| {})?;
@@ -605,8 +605,16 @@ mod tests {
         let mut a = json!({"dbId":info["dbId"],"revision":info["revision"],
             "source":side("A.csv"),"target":side("B.csv"),"hideEmpty":true,"gpu":true,
             "sourceFilters":[{"column":"分区","values":["北区"]}],"limit":1});
-        a["source"]["column"] = "机会点编码".into();
-        a["target"]["column"] = "机会点编/名称".into();
+        a["source"]["column"] = "CRM 机会点编码".into();
+        let names = command(
+            &db,
+            "linked_targets",
+            json!({
+                "column": a["source"]["column"], "names":a["target"]["headers"]
+            }),
+        )?;
+        assert_eq!(names, json!(["机会点编/名称"]));
+        a["target"]["column"] = names[0].clone();
         let prepare = |db: &Path, a: &mut Value| -> Fallible<Value> {
             let p = command(db, "align_prepare", a.clone())?;
             a["planId"] = p["planId"].clone();

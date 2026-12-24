@@ -26,3 +26,11 @@
 .sheet th .line button.rc-first:hover {background:var(--soft); color:var(--green)}
 .sheet .rc-first .lucide {display:none; width:13px}
 .sheet .rc-first:is(:focus-visible,:hover) .lucide {display:inline-block}
+.sheet table.rc-sized {width:max-content}
+.sheet th[data-field] {padding-right:9px}
+.sheet th[data-field] .line button.icon {flex-shrink:0}
+.rc-full {
+ max-height:58vh; overflow:auto; padding:14px; white-space:pre-wrap; overflow-wrap:anywhere;
+ border:1px solid var(--line); border-radius:7px; background:var(--slate);
+ font-size:14px; line-height:1.75; user-select:text;
+}

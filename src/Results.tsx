@@ -6,6 +6,12 @@ import {Modal} from "./Chrome"
 import {Tick,Text} from "./Control"
 import {SourceHint,type Origin} from "./ResultSource"
 import {ColumnsDialog,moveColumn} from "./ResultColumns"
+import {ColumnSizer,fitWidth} from "./ColumnSizer"
+import {useColumnDrag} from "./ColumnDrag"
+import {ArrowLeft,ArrowRight,MoveHorizontal,RotateCcw,Expand,Copy,ClipboardCopy,EyeOff,FileUp,FilterX,FolderOpen,TableColumnsSplit} from "lucide-react"
+import {copyText,copyTable} from "./data"
+import {useTableMenu,type Action} from "./TableMenu"
+import {useResultClick} from "./useResultClick"
 import "./Results.css"
 export {ColumnsDialog}
 
@@ -16,7 +22,7 @@ export interface Board{
  query?:Query;change?:(q:Query)=>void;page?:Page;compact?:boolean;cards?:boolean;hideSource?:boolean
  detail:(r:Hit)=>void;open:(r:Hit)=>void;pin:(r:Hit)=>void;collect:(r:Hit)=>void
  drop?:(hit:Hit,before:Hit)=>void;remove?:(r:Hit)=>void
- allIds?:(group:string)=>Promise<number[]>;problem:(s:string)=>void
+ allIds?:(group:string)=>Promise<number[]>;problem:(s:string)=>void;notify:(s:string)=>void
 }
 type Anchor={id:number;column?:string}
 type Range={from:Anchor;to:Anchor;append:boolean}
@@ -174,9 +180,12 @@ function ResultGroup(p:WithAnchors&{pager?:Pager}){
  const [collapse,fold]=useState(false),[dialog,show]=useState<"columns"|{column:string}>()
  const scroller=useRef<HTMLDivElement>(null),drag=useRef<Range>()
  const [range,draw]=useState<Range>()
+ const [fullText,preview]=useState<{name:string;value:string}>()
  const [previewWidth,size]=useState<Record<string,number>>()
  const width=previewWidth??config.width
  const token=p.page?.queryId
+ const menu=useTableMenu(token)
+ const single=useResultClick(token,p.notify,p.problem)
  const partial=!!p.allIds&&(count>items.length||p.page?.total===null)
  const cached=useRef<{token?:string;promise:Promise<number[]>}>()
  const [members,storeMembers]=useState<{token?:string;ids:number[]}>()
@@ -228,7 +237,7 @@ function ResultGroup(p:WithAnchors&{pager?:Pager}){
    const value=hit.values[cellIndex(hit,name)]
    if(!value?.trim())continue
    if(preview.length===8){preview.push("…");break}
-   preview.push(<span key={name}>{name}　{highlight(value)}　</span>)
+   preview.push(<span key={name} data-field={name}>{name}　{highlight(value)}　</span>)
   }
   return preview
  }
@@ -261,7 +270,8 @@ function ResultGroup(p:WithAnchors&{pager?:Pager}){
   return i<0||j<0?[b]:list.slice(Math.min(i,j),Math.max(i,j)+1)
  }
  useEffect(()=>{
-  const up=()=>{
+  const up=(e:MouseEvent)=>{
+   if(e.button!==0)return
    const r=drag.current
    if(!r)return
    drag.current=undefined;draw(undefined)
@@ -280,18 +290,26 @@ function ResultGroup(p:WithAnchors&{pager?:Pager}){
    const step=(value:number,start:number,end:number)=>value<start+26?-22:value>end-26?22:0
    node.scrollBy(step(e.clientX,box.left,box.right),step(e.clientY,box.top,box.bottom))
   }
+  function cancel(){if(drag.current){drag.current=undefined;draw(undefined)}}
+  window.addEventListener("blur",cancel)
   window.addEventListener("mouseup",up);window.addEventListener("mousemove",move)
-  return ()=>{window.removeEventListener("mouseup",up);window.removeEventListener("mousemove",move)}
+  return ()=>{window.removeEventListener("blur",cancel);window.removeEventListener("mouseup",up);window.removeEventListener("mousemove",move)}
  })
  const drawRows=range?between(items.map(h=>h.id),range.from.id,range.to.id):[]
  const drawCols=range?between(columns,range.from.column!,range.to.column!):[]
- function resize(e:React.MouseEvent,k:string){
-  e.preventDefault();e.stopPropagation()
-  const start=e.clientX,w=e.currentTarget.parentElement!.getBoundingClientRect().width
-  let next=width??{}
-  function move(ev:MouseEvent){next={...width,[k]:Math.round(Math.max(90,Math.min(880,w+ev.clientX-start)))};size(next)}
-  function end(){window.removeEventListener("mousemove",move);setWidths(next);size(undefined)}
-  window.addEventListener("mousemove",move);window.addEventListener("mouseup",end,{once:true})
+ function applyWidth(name:string,w?:number){
+  const el=scroller.current
+  const th=el?.querySelector<HTMLElement>('th[data-field="'+CSS.escape(name)+'"]')
+  const lead=el?.querySelector("th.lead")
+  if(el&&th&&lead)el.scrollLeft+=Math.min(0,th.getBoundingClientRect().left-lead.getBoundingClientRect().right)
+  if(w!==undefined)return setWidths({...config.width,[name]:w})
+  const next={...config.width}
+  delete next[name]
+  setWidths(next)
+ }
+ function fitColumn(name:string){
+  const w=fitWidth(name,items.map(hit=>hit.values[cellIndex(hit,name)]),112)
+  applyWidth(name,w)
  }
  function toStart(){if(scroller.current)scroller.current.scrollLeft=0}
  function reorder(from:string,to?:string){
@@ -301,6 +319,7 @@ function ResultGroup(p:WithAnchors&{pager?:Pager}){
   patch({columns:{...pref.columns,[key]:{...config,order}}})
   if(!to)toStart()
  }
+ const grip=useColumnDrag(scroller,columns,reorder,name=>exec(()=>whole(false,name)))
  const source=(h:Hit)=>h.file+" / "+h.sheet+" · "+h.block+" · "+address(h)
  function controls(hit:Hit){
   return <div className="line">
@@ -314,8 +333,75 @@ function ResultGroup(p:WithAnchors&{pager?:Pager}){
   </div>
  }
  const drop=(e:React.DragEvent,h:Hit)=>{
+  e.preventDefault()
+  if(!p.drop||!e.dataTransfer.types.includes("text/eqs-row"))return
   const from=p.items.find(item=>item.id===Number(e.dataTransfer.getData("text/eqs-row")))
   if(from&&from!==h)p.drop?.(from,h)
+ }
+ function clickValue(e:React.MouseEvent){
+  if(p.area!=="result")return
+  const target=(e.target as HTMLElement).closest<HTMLElement>("td[data-field],.digest [data-field],td[data-keywords]")
+  if(!target)return
+  const hit=items[Number(target.closest("tr")?.dataset.index)]
+  if(hit)single.click(e,target.dataset.field===undefined?hit.matchedKeywords.join("、"):hit.values[cellIndex(hit,target.dataset.field)]??"")
+ }
+ function context(e:React.MouseEvent){
+  const node=e.target as HTMLElement
+  if(node.closest("input,textarea,select,.resizer,td button"))return
+  const cell=node.closest<HTMLElement>("td,th")
+  if(!cell||cell.hasAttribute("aria-hidden"))return
+  const name=node.closest<HTMLElement>("[data-field]")?.dataset.field
+  const hit=items[Number(cell.closest("tr")?.dataset.index)]
+  const copy=(value:string,label:string)=>exec(async()=>{await copyText(value);p.notify(label)})
+  const filters:Action[]=[]
+  if(name&&query&&p.change){
+   const other=(query.filters??[]).filter(r=>r.column!==name||r.group!==g)
+   if(hit){
+    const value=getValue(hit,name)
+    filters.push({label:"仅看此值",icon:ListFilter,disabled:!value.trim(),run:()=>p.change!({...query,filters:[...other,{group:g,column:name,exact:true,value}]})})
+   }
+   filters.push({label:"筛选此列…",icon:ListFilter,run:()=>show({column:name})})
+   if(other.length!==(query.filters?.length??0))
+    filters.push({label:"清除此列筛选",icon:FilterX,run:()=>p.change!({...query,filters:other})})
+  }
+  if(!hit){
+   if(!name)return
+   const i=columns.indexOf(name)
+   const sort=(desc:boolean)=>p.change?.({...query!,sort:{column:name,desc,type:query?.sort?.type??"auto"}})
+   menu.open(e,name,[
+    {label:"复制列名",icon:Copy,run:()=>copy(name,"已复制列名")},
+    {label:"选择整列",icon:TableColumnsSplit,run:()=>exec(()=>whole(false,name))}
+   ],query?[{label:"升序",icon:ArrowUp,run:()=>sort(false)},{label:"降序",icon:ArrowDown,run:()=>sort(true)},...filters]:[],[
+    {label:"适应本页内容",icon:MoveHorizontal,run:()=>fitColumn(name)},
+    {label:"恢复默认列宽",icon:RotateCcw,disabled:!Object.hasOwn(config.width??{},name),run:()=>applyWidth(name)}
+   ],[
+    {label:"移至首列",icon:ArrowLeftToLine,disabled:i===0,run:()=>reorder(name)},
+    {label:"向左移",icon:ArrowLeft,disabled:i===0,run:()=>reorder(name,columns[i-1])},
+    {label:"向右移",icon:ArrowRight,disabled:i===columns.length-1,run:()=>reorder(name,columns[i+1])},
+    {label:"隐藏此列",icon:EyeOff,disabled:columns.length<=1,run:()=>{
+     const order=visible(first,pref.columns).filter(c=>c!==name)
+     patch({columns:{...pref.columns,[key]:{...config,order}}})
+    }},
+    {label:"显示列设置…",icon:Columns3,run:()=>show("columns")}
+   ])
+   return
+  }
+  const value=name?getValue(hit,name):cell.hasAttribute("data-keywords")?hit.matchedKeywords.join("、"):undefined
+  const clipboard:Action[]=[]
+  if(value!==undefined)clipboard.push({label:"复制单元格",icon:Copy,disabled:!value.trim(),run:()=>copy(value,"已复制单元格")})
+  clipboard.push({label:"复制此行",icon:ClipboardCopy,disabled:!columns.length,run:()=>exec(async()=>{
+   await copyTable({headers:columns,rows:[columns.map(h=>hit.values[cellIndex(hit,h)]??"")]},"excel",false)
+   p.notify("已按显示列顺序复制此行")
+  })})
+  if(value)clipboard.push({label:"查看完整内容",icon:Expand,run:()=>preview({name:name??"命中关键词",value})})
+  const actions:Action[]=[{label:"查看详情",icon:PanelRightOpen,run:()=>p.detail(hit)}]
+  if(p.area==="result")actions.push(
+   {label:hit.pinned?"已固定":"固定此行",icon:Pin,disabled:hit.pinned,run:()=>p.pin(hit)},
+   {label:"加入收集",icon:FolderPlus,run:()=>p.collect(hit)})
+  menu.open(e,(name?name+" · ":"")+"第 "+hit.row+" 行",clipboard,filters,actions,[
+   {label:"打开原表",icon:FileUp,run:()=>p.open(hit)},
+   {label:"复制来源路径",icon:FolderOpen,run:()=>copy(hit.path,"已复制来源路径")}
+  ])
  }
  const groupTitle=group?heading(group,query):first.headers.slice(0,3).join(" · ")
  const compare=!!(query?.primarySource&&query?.primaryFields?.length)
@@ -340,8 +426,9 @@ function ResultGroup(p:WithAnchors&{pager?:Pager}){
     <small><SourceHint item={hit}>{source(hit)}</SourceHint></small>
     {columns.filter(n=>getValue(hit,n)).map(n=><p key={n}>{n}　{getValue(hit,n)}</p>)}
     {hit.note&&<p className="warn">{hit.note}</p>}
-  </section>)}</div>:<div ref={scroller} className="sheet">
-   <table>
+  </section>)}</div>:<div ref={scroller} className="sheet" onContextMenu={context}
+    onMouseDownCapture={()=>{single.moved.current=false}} onClick={clickValue}>
+   <table className={!compact&&width&&Object.keys(width).length?"rc-sized":undefined}>
     <thead><tr>
      <th className="lead"><input type="checkbox" aria-label="全选本组所有页面" checked={all} ref={node=>{if(node)node.indeterminate=some&&!all}} onChange={()=>exec(()=>whole())}/>原表位置</th>
      {compare&&<th>对照</th>}
@@ -350,9 +437,9 @@ function ResultGroup(p:WithAnchors&{pager?:Pager}){
      {compact?<><th>来源文件</th><th>工作表 · 表块</th><th>命中摘要</th></>:displayed.map(name=>{
       const sorted=query?.sort?.column===name,active=query?.filters?.some(r=>r.column===name&&r.group===g)
       const w=cellWidth(name)
-      return <th key={name} style={{minWidth:w,maxWidth:w}} draggable onDragStart={e=>e.dataTransfer.setData("text/eqs-col",name)} onDragOver={e=>e.preventDefault()} onDrop={e=>reorder(e.dataTransfer.getData("text/eqs-col"),name)}>
+      return <th key={name} style={{width:w,minWidth:w,maxWidth:w}} data-field={name}>
        <div className="line">
-        <button className="handle icon" title={"选择整列 "+name} onClick={()=>exec(()=>whole(false,name))}><GripVertical/></button>
+        <button className="handle icon" {...grip(name)}><GripVertical/></button>
         {query?.primaryFields?.includes(name)&&<KeyRound className="accent" aria-label="主字段"/>}
         {columns[0]===name?<span className="clip grow" title={name}>{name}</span>:
          <button className="rc-first grow" title={"移至首列 "+name} onClick={()=>reorder(name)}>
@@ -362,7 +449,9 @@ function ResultGroup(p:WithAnchors&{pager?:Pager}){
          {sorted?(query.sort?.desc?<ArrowDown/>:<ArrowUp/>):<ArrowUpDown/>}</button>
         <button title={"筛选 "+name} className={"icon"+(active?" accent":"")} onClick={()=>show({column:name})}><ListFilter/></button></>}
        </div>
-       <span className="resizer" onMouseDown={e=>resize(e,name)} onDragStart={e=>e.preventDefault()}/>
+       <ColumnSizer name={name} width={w}
+        onPreview={v=>size(v===undefined?undefined:{...config.width,[name]:v})}
+        onChange={v=>applyWidth(name,v)} onFit={()=>fitColumn(name)}/>
       </th>
      })}
      {rightGap>0&&<th aria-hidden className="rc-gap" style={{minWidth:rightGap}}/>}
@@ -379,10 +468,10 @@ function ResultGroup(p:WithAnchors&{pager?:Pager}){
         <span className={hit.meta?.primaryMatch} title={hit.meta?.differentColumns?.join("、")||"查看记录详情"}>{status[hit.meta?.primaryMatch]??"—"}</span>
        </td>}
        {sourceCol&&<td className="origin"><SourceHint item={hit}>{hit.file} / {hit.sheet} · {hit.block}</SourceHint></td>}
-       {batch&&<td title={hit.matchedKeywords.join("、")}>{hit.matchedKeywords.join("、")}</td>}
+       {batch&&<td data-keywords="" title={hit.matchedKeywords.join("、")}>{hit.matchedKeywords.join("、")}</td>}
        {p.remove&&<td onClick={()=>p.detail(hit)} title="编辑备注">{hit.note||"添加备注"}</td>}
        {leftGap>0&&<td aria-hidden className="rc-gap"/>}
-       {compact?<><td onClick={()=>p.detail(hit)}><SourceHint item={hit}>{hit.file}</SourceHint></td><td onClick={()=>p.detail(hit)}><SourceHint item={hit}>{hit.sheet} · {hit.block}</SourceHint></td><td onClick={()=>p.detail(hit)} className="digest">{digest(hit)}</td></>:
+       {compact?<><td onClick={()=>p.detail(hit)}><SourceHint item={hit}>{hit.file}</SourceHint></td><td onClick={()=>p.detail(hit)}><SourceHint item={hit}>{hit.sheet} · {hit.block}</SourceHint></td><td onClick={e=>{if(p.area!=="result"||!(e.target as HTMLElement).closest("[data-field]"))p.detail(hit)}} className="digest">{digest(hit)}</td></>:
        displayed.map(name=>{
         const different=compare&&hit.meta?.differentColumns?.includes(name)
         const i=cellIndex(hit,name)
@@ -390,14 +479,14 @@ function ResultGroup(p:WithAnchors&{pager?:Pager}){
         const hidden=hit.meta?.hiddenCols?.includes(i),inherited=hit.meta?.inherited?.includes(i),masked=p.area==="collection"&&hit.projection?.length&&!hit.projection.includes(name)
         const tag=hidden?"原表隐藏列　":inherited?"合并单元格继承值　":masked?"未收集此列　":""
         const w=cellWidth(name)
-        return <td key={name} className={"cell"+(different?" conflict":"")+(marked?" marked":"")+(tag?" annotated":"")+(hit.matchedColumns?.includes(name)?" matched":"")} title={(different?"主表值　"+(hit.meta.primaryValues?.[name]||"（空）")+"\n当前值　":"")+tag+val} style={{minWidth:w,maxWidth:w}}
+        return <td key={name} data-field={name} className={"cell"+(different?" conflict":"")+(marked?" marked":"")+(tag?" annotated":"")+(hit.matchedColumns?.includes(name)?" matched":"")} title={(different?"主表值　"+(hit.meta.primaryValues?.[name]||"（空）")+"\n当前值　":"")+tag+val} style={{width:w,minWidth:w,maxWidth:w}}
          onMouseDown={e=>{
           if(e.button!==0)return
           e.preventDefault();(document.activeElement as HTMLElement)?.blur()
           const to={id:hit.id,column:name},from=e.shiftKey&&anchors[g]?.column?anchors[g]:to
           anchors[g]=from;drag.current={from,to,append:e.ctrlKey||e.metaKey};draw(drag.current)
          }}
-         onMouseEnter={()=>{if(drag.current){drag.current={...drag.current,to:{id:hit.id,column:name}};draw(drag.current)}}}
+         onMouseEnter={()=>{if(drag.current){single.moved.current=true;drag.current={...drag.current,to:{id:hit.id,column:name}};draw(drag.current)}}}
         >{highlight(val)}</td>
        })}
        {rightGap>0&&<td aria-hidden className="rc-gap"/>}
@@ -413,6 +502,11 @@ function ResultGroup(p:WithAnchors&{pager?:Pager}){
     </tbody>
    </table>
   </div>)}
+  {menu.view}
+  {fullText&&<Modal title={fullText.name} close={()=>preview(undefined)} wide>
+   <div className="rc-full" tabIndex={0}>{fullText.value}</div>
+   <div className="buttons"><button onClick={()=>exec(async()=>{await copyText(fullText.value);preview(undefined);p.notify("已复制单元格")})}><Copy/>复制完整内容</button></div>
+  </Modal>}
   {dialog==="columns"&&<ColumnsDialog {...{first,close,pref,patch,group}} ignoreEmpty={!!query?.linkedCell&&pref.lookupHideEmpty} onApply={toStart}/>}
   {dialog&&dialog!=="columns"&&query&&p.change&&<Filter query={query} group={g} column={dialog.column} apply={p.change} close={close}/>}
  </article>

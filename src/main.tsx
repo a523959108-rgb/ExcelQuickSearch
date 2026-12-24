@@ -19,6 +19,14 @@ import {single,useDesk,useEvent} from "./useDesk"
 import {address,engine,clearChoice,distinct,localProjection,summary,project,copyTable,num,basename,limit,getValue,type UI,type Kind,type Choice,type Hit,type ExportSource,type Area,type TableData,type Compare,type Totals,type Mode,type Query,type Lookup,type Scope,type Page,type GroupBy} from "./data"
 import "./style.css"
 
+// Native file handling is disabled for HTML column/row dragging. Never let
+// a file dropped from Explorer replace the application in the WebView.
+function preventFileNavigation(event:DragEvent){
+ if(event.dataTransfer?.types.includes("Files"))event.preventDefault()
+}
+window.addEventListener("dragover",preventFileNavigation)
+window.addEventListener("drop",preventFileNavigation)
+
 type Feedback={message:string;failure?:boolean;path?:string}
 type Popup={condition:number}|"versions"|"primary"|"options"|"history"|"aliases"|"help"|"more"|"main"|"detail"|"missing"|"suggestions"|"stats"|{edit:Hit}|{keys:Hit}
  |{hit:Hit;area:Area}|{sources:ExportSource[]}|{custom:TableData}|{collect:Choice;expanded?:Hit}
@@ -182,7 +190,7 @@ function Workbench({library,manage,reload}:{library:string;manage:()=>void;reloa
   })
  }
  function board(a:Area):Board{
-  return {area:a,pref,patch,problem,items:a==="result"?page?.items??[]:filtered(a),choice:a==="result"?current.choice:zones[a].choice,
+  return {area:a,pref,patch,problem,notify,items:a==="result"?page?.items??[]:filtered(a),choice:a==="result"?current.choice:zones[a].choice,
    pick:c=>{focus(a);if(a==="result")d.pick(c);else zoneChange(a,{choice:c})},
    open:h=>open(h,a),detail:h=>inspect(h,a),pin,collect:hit=>show({collect:remember(hit)})}
  }
@@ -254,7 +262,7 @@ function Workbench({library,manage,reload}:{library:string;manage:()=>void;reloa
   d.create(lookupView(query,catalog,pref));expand(false);focus("result")
   if(pref.layout==="full"||pref.layout==="right")patch({layout:"fold"})
  }
- const linked=lookup?{lookup,query,catalog,pref,patch,revision:d.catalogRevision,page,change:(q:Query,next:Lookup)=>{
+ const linked=lookup?{lookup,query,catalog,pref,patch,notify,problem,revision:d.catalogRevision,page,change:(q:Query,next:Lookup)=>{
   apply(q,true,false,next);focus("result")
   if(pref.layout==="full")patch({layout:"fold"})
  }}:undefined
@@ -432,7 +440,7 @@ function Workbench({library,manage,reload}:{library:string;manage:()=>void;reloa
     <span className="clip">{summaryData.sources} 个来源　非空 {num(summaryData.nonEmpty)}　数值 {num(summaryData.numericCount)}
      {summaryData.byUnit.length===1?"　合计 "+num(summaryData.byUnit[0].sum)+"　平均 "+num(summaryData.byUnit[0].average)+" "+summaryData.byUnit[0].unit:
       summaryData.byUnit.length>1?"　查看 "+summaryData.byUnit.length+" 组统计":""}</span></button>:
-    <small className="clip">拖动选区 · Shift 连选 · Ctrl 追加 · 双击打开原表</small>}
+    <small className="clip">{area==="result"&&"单击复制 · 右键菜单 · "}拖动选区 · Shift 连选 · Ctrl 追加 · 双击打开原表</small>}
   </div>
   <footer className="line">
    <button className="bare" onClick={manage} title={library}><Database/><span className="clip">{basename(library)}</span></button>

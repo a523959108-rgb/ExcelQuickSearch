@@ -1,12 +1,13 @@
-import {useEffect,useMemo,useRef,useState} from "react"
+import {useEffect,useLayoutEffect,useMemo,useRef,useState} from "react"
 import {useVirtualizer} from "@tanstack/react-virtual"
-import {ArrowRight,ChevronLeft,ChevronRight,Copy,RefreshCw} from "lucide-react"
+import {ArrowRight,ChevronLeft,ChevronRight,Copy,RefreshCw,RotateCcw} from "lucide-react"
 import {Modal} from "./Chrome"
 import {Tick} from "./Control"
 import {useMasterColumns,MasterColumnsButton} from "./MasterColumns"
 import {AlignmentSession,type Mode,type Report} from "./alignSession"
 import {FieldAdvice} from "./FieldAdvice"
-import {copyTable,distinct,engine,num,visible,type Lookup,type Source,type Patch,type Query,type UI} from "./data"
+import {ColumnSizer,fitWidth,useColumnWidths} from "./ColumnSizer"
+import {copyText,copyTable,distinct,engine,num,visible,type Lookup,type Source,type Patch,type Query,type UI} from "./data"
 import "./Alignment.css"
 import "./AlignmentEngine.css"
 
@@ -18,6 +19,7 @@ const describe=(s:Source)=>s.file+" / "+s.sheet+" · "+s.block
 const path=(s:Source)=>s.path+"\n工作表　"+s.sheet+"　表块　"+s.block
 const ref=(s:Source,column:string)=>({fileId:s.fileId,sheet:s.sheet,block:s.block,column})
 const colWidth=154
+const rowWidth=58
 const modes={plain:"普通",cpu:"多核 CPU",gpu:"WebGPU"}
 function describeEngine(stats:Report["stats"]){
  const {backend,threads,reason,gpu,reused,elapsed}=stats
@@ -28,20 +30,54 @@ function describeEngine(stats:Report["stats"]){
   memory?"显卡缓冲区 "+(memory>=1048576?(memory/1048576).toFixed(2)+" MiB":memory>=1024?(memory/1024).toFixed(1)+" KiB":memory+" B"):null,
   gpu?.device].filter(Boolean).join("　·　")
 }
-function Lane({headers,fields,items,left,scroll,frozen}:{headers:string[];fields:string[];items:Pair[];left:boolean;scroll:(n:number)=>void;frozen:string[]}){
+function Lane({headers,fields,items,left,scroll,frozen,copyCell}:{copyCell?:(text:string)=>void;headers:string[];fields:string[];items:Pair[];left:boolean;scroll:(n:number)=>void;frozen:string[]}){
  const lane=useRef<HTMLDivElement>(null)
  const [width,size]=useState(0)
  useEffect(()=>{const el=lane.current!;const observer=new ResizeObserver(()=>size(el.clientWidth));observer.observe(el);return ()=>observer.disconnect()},[])
- const sticky=Math.max(0,Math.min(frozen.length,Math.floor((width-160)/colWidth)))
- const virtual=useVirtualizer({horizontal:true,count:fields.length-sticky,getScrollElement:()=>lane.current,estimateSize:()=>colWidth,overscan:2})
- const cols=[...Array.from({length:sticky},(_,i)=>i),...virtual.getVirtualItems().map(v=>v.index+sticky)]
- const map=new Map(headers.map((name,i)=>[name,i]))
- const line=(pair?:Pair,i=-1)=><div className={"al-row"+(!pair?" al-head":"")} key={i} data-n={i} style={{width:58+colWidth*fields.length}}>
-  <span className="al-idx">{!pair?"行号":left?pair.sourceRow:pair.targetRow??"—"}</span>
+ const [widths,setWidth,resetWidths]=useColumnWidths(left?"alignment-left":"alignment-right",headers)
+ const [draft,preview]=useState<{name:string;w:number}>()
+ const {sizes,positions,total}=useMemo(()=>{
+  const sizes=fields.map(k=>draft?.name===k?draft.w:typeof widths[k]==="number"?widths[k]:colWidth)
+  let total=rowWidth
+  const positions=sizes.map(w=>{const start=total;total+=w;return start})
+  return {sizes,positions,total}
+ },[widths,fields,draft])
+ // Keep space for scrolling even if a frozen column is widened past the viewport.
+ let sticky=0
+ while(sticky<frozen.length&&positions[sticky]+sizes[sticky]<=width-102)sticky++
+ const virtual=useVirtualizer({horizontal:true,count:fields.length-sticky,getScrollElement:()=>lane.current,estimateSize:i=>sizes[i+sticky],overscan:2})
+ useLayoutEffect(()=>virtual.measure(),[virtual,sizes,sticky])
+ const visible=virtual.getVirtualItems()
+ // Keep the first released handle mounted while the scroll event catches
+ // up with a frozen column expanding past the available space.
+ const pinned=sticky+(sticky<frozen.length&&visible[0]?.index!==0?1:0)
+ const cols=[...Array.from({length:pinned},(_,i)=>i),...visible.map(v=>v.index+sticky)]
+ const map=useMemo(()=>new Map(headers.map((name,i)=>[name,i])),[headers])
+ const valueAt=(pair:Pair,name:string)=>(left?pair.left:pair.right)[map.get(name)!]??""
+ function resize(idx:number,w:number){
+  if(lane.current&&idx>=sticky){
+   const start=positions[idx]-(positions[sticky]??rowWidth)
+   if(start<lane.current.scrollLeft)lane.current.scrollLeft=start
+  }
+  if(idx<sticky&&positions[idx]+w>width-102&&lane.current)lane.current.scrollLeft=0
+  setWidth(fields[idx],w)
+ }
+ const resetLabel="恢复"+(left?"主表":"目标表")+"默认列宽"
+ const line=(pair?:Pair,i=-1)=><div className={"al-row"+(!pair?" al-head":"")} key={i} data-n={i} style={{width:total}}>
+  <span className="al-idx">{!pair?(Object.keys(widths).length?<button className="bare" aria-label={resetLabel} title={resetLabel} onClick={resetWidths}><RotateCcw/>行号</button>:"行号"):left?pair.sourceRow:pair.targetRow??"—"}</span>
   {cols.map(idx=>{
-   const name=fields[idx],value=pair?(left?pair.left:pair.right)[map.get(name)!]??"":name
-   return <span className={"clip"+(!idx?" al-key":"")+(idx<sticky?" al-fix":"")} key={name} title={value}
-    style={{width:colWidth,left:58+idx*colWidth}}>{value}</span>
+   const name=fields[idx],value=pair?valueAt(pair,name):name
+   const copy=pair&&!left&&value.trim()?copyCell:undefined
+   return <span onClick={copy?e=>{if(!e.ctrlKey&&!e.metaKey&&!e.shiftKey&&!e.altKey&&e.detail<=1)copy(value)}:undefined}
+    className={"clip"+(copy?" copy-value":"")+(!idx?" al-key":"")+(idx<sticky?" al-fix":"")} key={name} title={value}
+    style={{width:sizes[idx],left:positions[idx]}}>{value}
+    {!pair&&<ColumnSizer name={name} width={sizes[idx]} onChange={w=>resize(idx,w)}
+     onPreview={w=>{
+      if(w!==undefined&&idx<sticky&&positions[idx]+w>width-102&&lane.current)lane.current.scrollLeft=0
+      preview(w===undefined?undefined:{name,w})
+     }}
+     onFit={()=>resize(idx,fitWidth(name,items.map(p=>valueAt(p,name)),30))}/>}
+   </span>
   })}
  </div>
  return <div className="al-lane" ref={lane} onScroll={e=>scroll(e.currentTarget.scrollTop)} tabIndex={0} aria-label={left?"主表明细":"目标表明细"}>
@@ -164,7 +200,8 @@ export function Alignment({source,targets,lookup,query,pref,patch,revision,close
     <div className="al-states" onWheel={e=>scroll(e.currentTarget.scrollTop+e.deltaY)}>
      <b>匹配情况</b>{report.items.map((p,i)=><span key={i} className={"al-"+p.status} data-n={i} title={title[p.status]}>{p.status==="many"?p.ordinal+" / "+p.count:title[p.status]}</span>)}
     </div>
-    <Lane headers={target.headers} fields={right} items={report.items} left={false} scroll={scroll} frozen={[]}/>
+    <Lane headers={target.headers} fields={right} items={report.items} left={false} scroll={scroll} frozen={[]}
+     copyCell={value=>{void copyText(value).then(()=>note("已复制单元格")).catch(e=>fail(String(e)))}}/>
    </div>:<div className="center">主表筛选范围内没有可比对的行</div>}
    <div className="line">
     <small className="grow">{message||"按主表原行号排列，同一行匹配多条时逐条展开。比对列始终显示在前。"}</small>

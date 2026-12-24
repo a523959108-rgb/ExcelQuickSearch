@@ -51,6 +51,7 @@ export function ColumnsDialog({first,close,pref,patch,group,ignoreEmpty,onApply}
      const h=matches[v.index],i=position.get(h)
      return <div className="line prefrow" key={h} style={{top:v.start}} draggable
       onDragStart={e=>e.dataTransfer.setData("text/eqs-col",h)} onDragOver={e=>e.preventDefault()} onDrop={e=>{
+       e.preventDefault()
        const from=e.dataTransfer.getData("text/eqs-col")
        if(first.headers.includes(from)&&from!==h)move(from,i??order.length)
       }}>

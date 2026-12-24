@@ -33,6 +33,7 @@ export function lookupView(query:Query,catalog:Source[],pref:UI):View{
 }
 type Props={
  lookup:Lookup;query:Query;catalog:Source[];page?:Page;pref:UI;patch:Patch;revision?:number
+ notify:(s:string)=>void;problem:(s:string)=>void
  change:(q:Query,next:Lookup)=>void
 }
 export function LookupHeading({lookup,query,exit}:{lookup:Lookup;query:Query;exit:()=>void}){
@@ -140,7 +141,7 @@ export function LookupTools({lookup,query,catalog,page,change,pref,patch,revisio
  </>
 }
 
-export function LookupPane({lookup,query,catalog,pref,patch,revision,change}:Props){
+export function LookupPane({lookup,query,catalog,pref,patch,revision,change,notify,problem}:Props){
  const [ratio,resize]=useState(pref.lookupWidth??38)
  const options=useMemo(()=>{
   const titles=new Map<string,number>()
@@ -184,7 +185,7 @@ export function LookupPane({lookup,query,catalog,pref,patch,revision,change}:Pro
      {options.map(({id,label})=><option key={id} value={id}>{label}</option>)}
     </select>
    </div>
-   {current&&revision!==undefined?<LookupSource pref={pref} patch={patch} key={selected} dbId={pref.dbId} source={current} revision={revision} selected={lookup.selected} choose={choose}
+   {current&&revision!==undefined?<LookupSource {...{notify,problem}} pref={pref} patch={patch} key={selected} dbId={pref.dbId} source={current} revision={revision} selected={lookup.selected} choose={choose}
     onlineOnly={query.onlineOnly} visibleOnly={query.visibleOnly}
     filter={lookup.filter} sourceFilters={lookup.sourceFilters}
     changeFilter={(filter,sourceFilters)=>change({...query,linkedCell:undefined,filters:undefined,sort:undefined},{...lookup,filter,sourceFilters,selected:undefined})}

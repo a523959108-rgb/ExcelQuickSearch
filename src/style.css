@@ -242,8 +242,6 @@ button.active,button.active:hover:enabled{background:var(--soft);color:var(--gre
 .sheet th .icon .lucide{width:14px}
 .sheet th .handle{color:#8d9b9c;cursor:cell}
 .sheet th .icon.accent{background:var(--soft)}
-.sheet .resizer{position:absolute;right:0;top:0;width:6px;height:100%;cursor:col-resize}
-.sheet .resizer:hover{background:var(--green)}
 .sheet th.lead,.sheet th.trail{z-index:4}
 .sheet td.lead,.sheet th.lead{min-width:122px;width:130px}
 .sheet td.trail,.sheet th.trail{width:62px;padding:0 5px}

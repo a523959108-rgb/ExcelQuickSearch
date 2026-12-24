@@ -13,7 +13,8 @@ import winreg
 
 ROOT = Path(__file__).resolve().parents[1]
 KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\ExcelQuickSearch Beta"
-PREVIOUS_VERSION = "0.5.0-beta.0"
+PREVIOUS_VERSION = "0.5.0-beta.1"
+PREVIOUS_SHA256 = "a0e594a9250a582f2e34982ffebf7d79bc423509c8f495aec33b335efad18440"
 
 
 def registered(name):
@@ -26,15 +27,20 @@ def simulate_version(version):
         winreg.SetValueEx(key, "DisplayVersion", 0, winreg.REG_SZ, version)
 
 
-def install_previous(setup, folder):
+def install_previous(folder):
+    setup = folder.parent / "previous.exe"
+    url = (
+        "https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/"
+        f"v{PREVIOUS_VERSION}/ExcelQuickSearch-{PREVIOUS_VERSION}-x64-setup.exe"
+    )
+    subprocess.run(["curl.exe", "--fail", "--silent", "--show-error", "--location",
+                    "--retry", "3", "--proto", "=https", "--output", setup, url],
+                   check=True, timeout=180)
+    if sha256(setup.read_bytes()).hexdigest() != PREVIOUS_SHA256:
+        raise RuntimeError("Unexpected previous installer digest")
     # /D must be unquoted and last, even with spaces in the destination.
-    # The first Beta has no installable predecessor. Seed a separate Beta
-    # registration, simulate an older version, then drive the real installer.
     subprocess.run(f'"{setup}" /S /D={folder}', timeout=90, check=True)
-    simulate_version(PREVIOUS_VERSION)
-    (folder / "ExcelQuickSearchBeta.exe").write_bytes(b"simulated previous binary")
-    (folder / "npu" / "eqs-npu.exe").write_bytes(b"simulated previous helper")
-    print("Installed Beta and simulated previous Beta version", PREVIOUS_VERSION)
+    print("Installed published Beta version", PREVIOUS_VERSION)
     assert registered("DisplayVersion") == PREVIOUS_VERSION
     assert Path(registered("InstallLocation")) == folder
 
@@ -94,7 +100,7 @@ def main():
     fixture = Path(os.environ["RUNNER_TEMP"]) / "EQS upgrade"
     fixture.mkdir()
     folder = fixture / "应用 目录"
-    install_previous(setup, folder)
+    install_previous(folder)
     installed = folder / "ExcelQuickSearchBeta.exe"
     # Tauri stamps NSIS payloads, then restores the unstamped portable EXE.
     binary = (release / installed.name).read_bytes()

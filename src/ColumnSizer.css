@@ -1,0 +1,11 @@
+i.resizer {
+ position:absolute; right:0; top:0; height:100%; width:8px; z-index:1;
+ touch-action:none; cursor:col-resize; user-select:none;
+}
+i.resizer::after {
+ content:""; position:absolute; top:25%; bottom:25%; right:2px;
+ width:2px; border-radius:2px; background:var(--muted); opacity:.35;
+}
+i.resizer:is(:focus-visible,:hover,.sizing)::after {
+ background:var(--green); top:0; bottom:0; opacity:1; width:3px;
+}

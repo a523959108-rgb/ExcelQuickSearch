@@ -169,6 +169,7 @@ export function BatchResults({page,query,close,initial,save,copy}:{
  const missing=initial==="missing",detail=initial==="detail"
  const [offset,set]=useState(0)
  const [rows,show]=useState<Hit[]>([])
+ const [copied,message]=useState("")
  const [error,fail]=useState("")
  const size=100
  const main=page.main??[],labels=query.returnColumns??[]
@@ -182,10 +183,16 @@ export function BatchResults({page,query,close,initial,save,copy}:{
  const total=detail?page.detailCount??0:main.length
  return <Modal title={missing?"未命中清单":detail?"逐项命中明细":"按原序回填"} close={close} wide>
   {missing?<><textarea readOnly rows={10} value={page.unmatchedKeywords?.join("\n")}/><button className="primary" onClick={()=>copy({headers:["未命中"],rows:page.unmatchedKeywords!.map(x=>[x])},false)}>复制未命中项</button></>:<>
-   <p>仅唯一命中写入回填列。空行、重复项和原始序号均保留。</p>
+   <p>仅唯一命中写入回填列。空行、重复项和原始序号均保留。<span className="accent" role="status">{copied||"单击结果值即可复制。"}</span></p>
    {error&&<p className="error">{error}</p>}
    <div className="previewtable"><table><thead><tr>{(detail?["原序号","来源","工作表","记录"]:table.headers).map((x,i)=><th key={i}>{x}</th>)}</tr></thead>
-    <tbody>{(detail?rows.map(h=>[String(h.inputRow),h.file,h.sheet,h.values.join("　")]):table.rows.slice(offset,offset+size)).map((r,i)=><tr key={i}>{r.map((v,j)=><td key={j} title={v}>{v}</td>)}</tr>)}</tbody>
+    <tbody>{(detail?rows.map(h=>[String(h.inputRow),h.file,h.sheet,h.values.join("　")]):table.rows.slice(offset,offset+size)).map((r,i)=><tr key={i}>{r.map((v,j)=>{
+     const clickable=(detail?j===3:j>=4)&&!!v.trim()
+     return <td key={j} title={v} className={clickable?"copy-value":""} onClick={clickable?e=>{
+      if(e.ctrlKey||e.shiftKey||e.altKey||e.metaKey||e.detail>1)return
+      void copyText(v).then(()=>message("已复制单元格")).catch(e=>fail(String(e)))
+     }:undefined}>{v}</td>
+    })}</tr>)}</tbody>
    </table></div>
    <div className="buttons"><small>共 {total} 条</small><button disabled={!offset} onClick={()=>set(offset-size)}>上一页</button><button disabled={offset+size>=total} onClick={()=>set(offset+size)}>下一页</button><div className="grow"/>
     {!detail&&<><button onClick={()=>copy(table,true)}>复制主表</button><button onClick={()=>copy({headers:labels,rows:table.rows.map(r=>r.slice(4))},false)}>只复制回填列</button></>}

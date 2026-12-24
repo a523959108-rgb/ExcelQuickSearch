@@ -1,0 +1,6 @@
+.sheet th .handle.icon {cursor:grab; touch-action:none}
+.sheet th .handle.icon:hover,.sheet.moving-column th.drag-source {background:var(--soft); color:var(--green)}
+.sheet.moving-column,.sheet.moving-column * {cursor:grabbing!important}
+.sheet.moving-column th[data-insert] {background:var(--soft); color:var(--green)}
+.sheet.moving-column th[data-insert="before"] {box-shadow:inset 3px 0 var(--green)}
+.sheet.moving-column th[data-insert="after"] {box-shadow:inset -3px 0 var(--green)}

@@ -17,6 +17,10 @@ dialog.wide:has(.alignment){width:97vw;max-width:97vw;max-height:96vh}
 .al-head,.al-states>b{position:sticky;z-index:4;top:0;background:var(--quiet);font-weight:600}
 .al-row .al-idx,.al-row .al-fix{position:sticky;display:inline-block;z-index:2;vertical-align:top}
 .al-idx{width:58px;left:0;color:var(--muted);font-size:12px;text-align:right}
+.al-head>.clip{padding-right:16px}
+.al-head>.al-idx{padding-left:0}
+.al-head .al-idx button{height:26px;padding:0 1px;gap:3px;font-size:12px}
+.al-head .al-idx button svg{width:13px;height:13px}
 .al-one,.al-key{color:var(--green);font-weight:600}
 .al-none,.al-blank{color:#b56510}
 .al-many{color:#3975bf}

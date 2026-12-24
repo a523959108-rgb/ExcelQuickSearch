@@ -1,0 +1,16 @@
+.table-menu{
+ position:fixed;z-index:2000;overflow:auto;overscroll-behavior:contain;
+ min-width:174px;max-width:min(254px,96vw);max-height:calc(100vh - 12px);
+ padding:5px;background:var(--base);border:1px solid var(--line);border-radius:10px;
+ box-shadow:0 5px 18px #0e332a22,0 1px 4px #0e332a12;
+}
+.table-menu>.clip{color:var(--muted);font-size:12px;padding:5px 9px 6px}
+.table-menu>[role=group]+[role=group]{padding-top:4px;margin-top:4px;border-top:1px solid var(--line)}
+.table-menu button[role=menuitem]{border:none;display:flex;width:100%;height:30px;justify-content:flex-start;padding:0 10px;gap:10px;border-radius:5px}
+.table-menu button[role=menuitem] svg{width:15px;height:15px;color:var(--muted)}
+.table-menu button[role=menuitem]:is(:hover,:focus-visible):enabled{color:var(--green);background:var(--soft)}
+.table-menu button[role=menuitem]:is(:hover,:focus-visible):enabled svg{color:inherit}
+.results .sheet tbody td.cell:not(:empty),.results .digest [data-field],.results [data-keywords]:not(:empty),
+.al-lane .al-row .copy-value,dialog .previewtable td.copy-value{cursor:copy}
+.al-lane .al-row .copy-value:hover,dialog .previewtable td.copy-value:hover,
+.results .digest [data-field]:hover{background:var(--soft);color:var(--green)}

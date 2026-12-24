@@ -1,6 +1,7 @@
-import {useEffect, useId, useLayoutEffect, useRef, useState, type MouseEventHandler, type ReactNode} from "react"
+import {memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type MouseEventHandler, type ReactNode} from "react"
 import {createPortal} from "react-dom"
-import {History} from "lucide-react"
+import {History, RotateCcw} from "lucide-react"
+import {ColumnSizer, fitWidth, useColumnWidths} from "./ColumnSizer"
 import {num, type Source} from "./data"
 import "./VersionGrid.css"
 
@@ -173,38 +174,77 @@ export function VersionTimelineButton({page,sources,orderBy,children,onClick}:Om
   </>
 }
 
-export function VersionGrid({page,sources,keys,orderBy="created"}:Props){
+function cellLabel(cell:VersionRow["cells"][number]){
+  const last=cell.values.at(-1)
+  const value=last===null?cell.values.slice().reverse().find(v=>v!==null):last
+  return value==null?"—":valueText(value)
+}
+
+type VersionColumn={name:string;index:number;key:boolean}
+// Width changes only update the colgroup. Keep long values and timeline
+// triggers mounted without reconciling every row on each pointer move.
+const VersionBody=memo(function VersionBody({page,sources,columns,orderBy}:Omit<Props,"keys">&{columns:VersionColumn[]}){
   const {trigger,card}=useTimeline({page,sources,orderBy})
-  const columns=page.headers.map((name,index)=>({name,index,key:keys.includes(name)}))
-    .sort((a,b)=>Number(b.key)-Number(a.key))
+  return <>
+    <tbody>{page.rows.map((row,r)=><tr key={r}>
+      <RowState row={row} sources={sources}/>
+      {columns.map(({name,index})=>{
+        const cell=row.cells[index]
+        const label=cellLabel(cell)
+        const missing=cell.values.at(-1)===null&&row.status!=="ambiguous"&&cell.values.some(v=>v!=null)
+        return <td key={index} data-heat={heat(cell.count)} className={missing?"vg-past":""}>
+          {cell.count>0?<button type="button" aria-label={row.key+" "+name+" "+(missing?"最新版缺失，历史值 ":"")+label+" 修改 "+cell.count+" 次"} {...trigger({row,column:index})}>
+            <span className="clip">{label}</span><b>{num(cell.count)} 次</b>
+          </button>:<span className="clip" title={missing?"最新版缺失 · "+label:label}>{label}</span>}
+        </td>
+      })}
+    </tr>)}</tbody>
+    {card}
+  </>
+})
+
+export function VersionGrid({page,sources,keys,orderBy="created"}:Props){
+  const [widths,setWidth,resetWidths]=useColumnWidths("versions",page.headers)
+  const columns=useMemo(()=>page.headers.map((name,index)=>({name,index,key:keys.includes(name)}))
+    .sort((a,b)=>Number(b.key)-Number(a.key)),[page.headers,keys])
+  const scroller=useRef<HTMLDivElement>(null)
+  const [draft,preview]=useState<{name:string;w:number}>()
+  const statusWidth=page.stats.ambiguous?178:78
+  const width=(name:string)=>draft?.name===name?draft.w:typeof widths[name]==="number"?widths[name]:168
+  const total=columns.reduce((w,c)=>w+width(c.name),statusWidth)
+  function resize(name:string,w:number){
+    let start=0
+    for(const c of columns){
+      if(c.name===name)break
+      start+=width(c.name)
+    }
+    const el=scroller.current
+    if(el&&start<el.scrollLeft)el.scrollLeft=start
+    setWidth(name,w)
+  }
+  function fit({name,index}:VersionColumn){
+    const values=page.rows.map(row=>{
+      const cell=row.cells[index]
+      return cellLabel(cell)+(cell.count?"　 "+num(cell.count)+" 次":"")
+    })
+    resize(name,fitWidth(name,values,32))
+  }
   return <div className="version-grid">
     <div className="vg-bar line">
       <VersionTimelineButton page={page} sources={sources} orderBy={orderBy}/>
       <small className="grow clip">{hasChanges(page,sources)?"悬停查看修改时间轴":"无可确认的修改"}</small>
+      {Object.keys(widths).length>0&&<button type="button" className="bare vg-reset" onClick={resetWidths}><RotateCcw/>恢复默认列宽</button>}
       <div className="line vg-legend">{shades.map((text,i)=><span key={text} data-heat={i+1}>{text}</span>)}</div>
     </div>
-    <div className="vg-scroll">
-      {!page.rows.length?<p className="center">当前条件下没有记录</p>:<table aria-label="版本差异">
+    <div ref={scroller} className="vg-scroll">
+      {!page.rows.length?<p className="center">当前条件下没有记录</p>:<table aria-label="版本差异" style={{width:total}}>
+        <colgroup><col style={{width:statusWidth}}/>{columns.map(c=><col key={c.index} style={{width:width(c.name)}}/>)}</colgroup>
         <thead><tr><th>状态</th>{columns.map(c=>
-          <th scope="col" key={c.index} title={c.name} className={c.key?"accent":""}>{c.name}</th>)}</tr></thead>
-        <tbody>{page.rows.map((row,r)=><tr key={r}>
-          <RowState row={row} sources={sources}/>
-          {columns.map(({name,index})=>{
-            const cell=row.cells[index]
-            const last=cell.values.at(-1)
-            const past=last===null
-            const value=past?cell.values.slice().reverse().find(v=>v!==null):last
-            const label=value==null?"—":valueText(value)
-            const missing=past&&row.status!=="ambiguous"&&value!=null
-            return <td key={index} data-heat={heat(cell.count)} className={missing?"vg-past":""}>
-              {cell.count>0?<button type="button" aria-label={row.key+" "+name+" "+(missing?"最新版缺失，历史值 ":"")+label+" 修改 "+cell.count+" 次"} {...trigger({row,column:index})}>
-                <span className="clip">{label}</span><b>{num(cell.count)} 次</b>
-              </button>:<span className="clip" title={missing?"最新版缺失 · "+label:label}>{label}</span>}
-            </td>
-          })}
-        </tr>)}</tbody>
+          <th scope="col" key={c.index} title={c.name} className={c.key?"accent":""}>{c.name}
+            <ColumnSizer name={c.name} width={width(c.name)} onChange={w=>resize(c.name,w)} onPreview={w=>preview(w===undefined?undefined:{name:c.name,w})} onFit={()=>fit(c)}/>
+          </th>)}</tr></thead>
+        <VersionBody page={page} sources={sources} columns={columns} orderBy={orderBy}/>
       </table>}
     </div>
-    {card}
   </div>
 }

@@ -85,5 +85,8 @@ export function SyntaxHelp() {
       <dt><code>{example}</code></dt><dd>{meaning}</dd>
     </div>)}</dl>
     <p className="line"><Search/>Ctrl + K 聚焦搜索框，Enter 立即查询。</p>
+    <p>单击查询结果可复制该格原文。右键单元格可复制整行、筛选或打开原表。左右联查左侧仍是单击查询。</p>
+    <p>按住表头六点手柄拖动可调列序，单击手柄选整列。拖动表头右边缘调整列宽，双击适应本页内容。右键数据格可查看完整内容。</p>
+    <p>拖选多格、Shift 连选或 Ctrl 追加后按 Ctrl + C 复制。</p>
   </>
 }

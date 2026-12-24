@@ -172,10 +172,12 @@ export function Snapshots({board,all,group,choose,filter,onFilter,refresh,check,
  const selected=items.filter(h=>choice.ids.includes(h.id))
  const options=distinct([...(pins?[]:pref.lists),...all.map(h=>h.groupName)].filter(Boolean))
  async function run(op:string,args:object){try{await engine(op,args);refresh();closeDialog()}catch(e){problem(String(e))}}
- function reorder(h:Hit,before:Hit){
+ function reorder(h:Hit,target:Hit){
   const ids=all.map(h=>h.id)
-  ids.splice(ids.indexOf(h.id),1)
-  ids.splice(ids.indexOf(before.id),0,h.id)
+  const from=ids.indexOf(h.id),to=ids.indexOf(target.id)
+  if(from<0||to<0||from===to)return
+  ids.splice(from,1)
+  ids.splice(to,0,h.id)
   void run("reorder",{ids})
  }
  async function rename(){

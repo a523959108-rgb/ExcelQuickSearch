@@ -1,5 +1,14 @@
 # ExcelQuickSearch 变更记录
 
+## 0.5.0-beta.2 · 机会点联查与表格操作
+
+[下载 Beta、样表与测试报告](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.5.0-beta.2)
+
+- 修复自动联查和对应列推荐把「CRM 机会点编码」与「机会点编码」视为不同业务字段的问题。统一处理全角、空白、分层表头和常用别名，区分编码、名称、旧编码等。保留手动指定和一对多明细。增加双向联查及误命中样表 `samples/08_CRM机会点联查`。
+- 单击结果单元格复制完整原值。左侧主表单击仍联查，空值保留剪贴板。右键结果格可查看换行长文、复制、筛选、钉住或打开原表。表头右键可调列，联查主表可冻结列。
+- 修复结果表六点手柄拖动、跨屏移动、列设置及导出列拖放和图钉向下排序。拖动表头右边缘调宽，双击适配当页并记忆列宽。支持标准查询、左右联查、批量比对和版本对比。修复适配后列被冻结区遮住的问题。
+- Windows 更新测试从已发布的 Beta.1 安装包开始，核验更新、配置保留及降级拦截。稳定版仍为 0.4.0。
+
 ## 0.5.0-beta.1 · 本地计算预览版
 
 [下载 Beta、十万行样表与测试报告](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.5.0-beta.1) · [云构建](https://github.com/a523959108-rgb/ExcelQuickSearch/actions/runs/51306403993) · [构建提交](https://github.com/a523959108-rgb/ExcelQuickSearch/commit/17dd0d840270b47eaefa6970bee6185477810940)

@@ -166,8 +166,8 @@ export function ExportDialog({sources,source,close,onSaved}:Props) {
        <div className="ex-list">
          {[...order,...g.headers.filter(h=>!order.includes(h))].map((h,i)=>{
            const active=i<order.length
-           return <div key={h} className="line" onDragOver={e=>e.preventDefault()} onDrop={e=>{e.preventDefault();move(order.indexOf(e.dataTransfer.getData('text/plain')),i)}}>
-             <span className="ex-grip" draggable={active} onDragStart={e=>e.dataTransfer.setData('text/plain',h)}><GripVertical/></span>
+           return <div key={h} className="line" onDragOver={e=>e.preventDefault()} onDrop={e=>{e.preventDefault();move(order.indexOf(e.dataTransfer.getData('text/eqs-export-column')),i)}}>
+             <span className="ex-grip" draggable={active} onDragStart={e=>e.dataTransfer.setData('text/eqs-export-column',h)}><GripVertical/></span>
              <label className="grow" title={h}><input type="checkbox" checked={active} onChange={()=>reorder(include(order,h))}/><span className="clip">{h}</span></label>
              <input className="ex-alias" placeholder="输出列名" aria-label={h+' 的输出列名'} value={Object.hasOwn(s.rename[g.id]??{},h)?s.rename[g.id][h]:h} disabled={!active}
                onChange={e=>patch({rename:{...s.rename,[g.id]:{...s.rename[g.id],[h]:e.target.value}}})}/>
