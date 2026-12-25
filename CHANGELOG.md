@@ -1,5 +1,16 @@
 # ExcelQuickSearch 变更记录
 
+## 0.6.0-beta.1 · 快速查询和数据拆分双工作台
+
+[Windows 下载](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.6.0-beta.1) · [样表和预期](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.1/ExcelQuickSearch-0.6.0-beta.1-samples.zip) · [双工作台图解](https://github.com/a523959108-rgb/ExcelQuickSearch/blob/beta/docs/beta6/workbenches.md) · [构建与测试](https://github.com/a523959108-rgb/ExcelQuickSearch/actions/runs/51759855423) · [Windows 测试报告](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.1/Windows-tests.md) · [百万行压测数据](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.1/Windows-benchmark.csv) · [构建提交](https://github.com/a523959108-rgb/ExcelQuickSearch/commit/fa1ac2041385f5ef88aa34acb5d34a877e80f7d6)
+
+- 新增「Beta 更新」。启动后及每 24 小时自动检查 GitHub，可关闭、手动重试或稍后更新。安装版确认后自动下载安装并重启，便携版另存已验签校验的 ZIP。仅接受本仓库更新密钥签发的更高 Beta 版本，安装与工作台任务互斥。
+- 新增独立「数据拆分」，沿用客户拆分工具 1.0.4 的 DuckDB 格式、批次整日替换、无日期行处理、事务回滚、旧 SQLite 迁移、客户名单、分区配置、日历、字段选择、重名列、分卷与 CSV 清单。支持停止任务、整理事务日志、查看进度和近期导出记录。
+- 快速查询新增「只读查拆分库」。临时查看其他库不会切换正式库。拆分只接受在拆分工作台手动选择并确认的 Excel，不接受查询行、查询工作区或查询索引作为导入批次。
+- 导出前预览实际分组和总数，确认时核对数据库、日期、范围、输出字段及分区规则，防止按过期预览交付。切库后清除待导入文件。
+- 拆分组件按任务启动，结束后退出。限制 DuckDB 的内存预算和中间 CSV 缓冲，保留查询库 Schema 及现有 Beta 更新路径。安装包及便携包包含独立运行组件，体积相应增加。
+- 增加同客户同日隔离样表、原工具快照回归、跨库读写边界与安装升级测试。注意同日资料须一次选齐，交付文件以本次清单为准。
+
 ## 0.5.0-beta.3 · 联查范围、按序回填与版本核对
 
 [Windows 下载](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.5.0-beta.3) · [操作示例与复审清单](docs/beta3/review.md) · [Windows 云构建](https://github.com/a523959108-rgb/ExcelQuickSearch/actions/runs/51497350447) · [测试记录](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.5.0-beta.3/Windows-tests.md) · [构建提交](https://github.com/a523959108-rgb/ExcelQuickSearch/commit/b23af24965f538609c8cde03aec04e17a0208b20)
