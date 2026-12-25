@@ -7,6 +7,7 @@ mod desktop;
 #[cfg(all(test, not(windows)))]
 mod desktop {
     mod npu;
+    mod split;
 }
 
 #[cfg(windows)]

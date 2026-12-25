@@ -13,8 +13,8 @@ import winreg
 
 ROOT = Path(__file__).resolve().parents[1]
 KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\ExcelQuickSearch Beta"
-PREVIOUS_VERSION = "0.5.0-beta.2"
-PREVIOUS_SHA256 = "d307ca56b2f1aeb1959a84d560dc80fa2b8819be2ec3c78d73de8617e12a530f"
+PREVIOUS_VERSION = "0.5.0-beta.3"
+PREVIOUS_SHA256 = "e771ba6b5bece909954e03386512d760a3c84e60393e4b06d42d77dc0b2680b1"
 
 
 def registered(name):
@@ -142,6 +142,13 @@ def main():
             payload = folder / "npu" / item.relative_to(runtime)
             assert payload.read_bytes() == item.read_bytes(), f"Missing or incorrect NPU payload: {payload}"
     print("All installed NPU runtime and license files match the staging directory")
+    runtime = ROOT / "splitter-runtime"
+    for item in runtime.rglob("*"):
+        if item.is_file():
+            payload = folder / "splitter" / item.relative_to(runtime)
+            assert payload.read_bytes() == item.read_bytes(), f"Missing or incorrect splitter payload: {payload}"
+    subprocess.run([folder / "splitter/eqs-split.exe", "--self-test"], check=True, timeout=60)
+    print("Installed splitter runtime matches staged files and passes self-test")
     subprocess.run([installed, "--self-test"], check=True, timeout=30)
     print(f"Upgraded to {version} in {folder}")
 

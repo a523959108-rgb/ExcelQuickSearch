@@ -1,0 +1,20 @@
+.desk-switch{display:flex;align-items:center;height:40px;gap:6px;padding:0 18px;border-bottom:1px solid var(--line);background:var(--wash)}
+.desk-switch .brand{margin-right:17px}
+.desk-switch .brand>svg{width:25px;height:25px}
+.desk-switch .brand strong{font-size:16px}
+.desk-switch button{height:30px;border:1px solid transparent;background:transparent;color:var(--muted);border-radius:6px}
+.desk-switch button[aria-pressed=true]{font-weight:650;color:var(--green);background:var(--base);border-color:var(--line);box-shadow:0 1px 2px #0a503a0c}
+.desk-switch .warehouse-link{color:var(--green);border-color:var(--line);background:var(--base)}
+.query-host,.split-host{height:calc(100dvh - 40px);min-height:0;overflow:hidden}
+.query-host>.desk,.query-host>.boot,.query-host>.welcome{height:100%}
+dialog:has(.warehouse-reader){width:min(94vw,1260px)}
+.warehouse-reader{padding-top:10px}
+.warehouse-reader .reader-grid{overflow:auto;height:min(50vh,510px);border:1px solid var(--line);border-radius:6px;isolation:isolate}
+.reader-grid table{table-layout:fixed;border-collapse:separate;border-spacing:0}
+.reader-grid th,.reader-grid td{white-space:nowrap;border-bottom:1px solid var(--line);border-right:1px solid var(--line);text-align:left;overflow:hidden;text-overflow:ellipsis;padding:0}
+.reader-grid th{position:sticky;top:0;z-index:1;background:var(--wash);padding:7px 12px}
+.reader-grid tr>:first-child{position:sticky;left:0;text-align:center;background:var(--wash)}
+.reader-grid tr>th:first-child{z-index:2}
+.reader-grid td button{display:block;width:100%;text-overflow:ellipsis;text-align:left;overflow:hidden;background:transparent;border:none;border-radius:0}
+.reader-grid tr:hover td{background:var(--hover)}
+.reader-grid p{padding:24px;text-align:center}

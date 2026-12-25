@@ -18,6 +18,7 @@ import {Settings} from "./Settings"
 import {single,useDesk,useEvent} from "./useDesk"
 import {address,engine,clearChoice,distinct,localProjection,summary,project,copyTable,num,basename,limit,getValue,type UI,type Kind,type Choice,type Hit,type ExportSource,type Area,type TableData,type Compare,type Totals,type Mode,type Query,type Lookup,type Scope,type Page,type GroupBy} from "./data"
 import "./style.css"
+import {Desktops} from "./Desktops"
 
 // Native file handling is disabled for HTML column/row dragging. Never let
 // a file dropped from Explorer replace the application in the WebView.
@@ -51,7 +52,7 @@ function Messages(){
   <button className="icon" aria-label="关闭提示" onClick={()=>show()}><X/></button>
  </div>
 }
-function App(){
+function SearchDesk(){
  const [library,choose]=useState<string|null>(),[settings,edit]=useState(false),[session,bump]=useState(1)
  const reload=useRef(()=>{})
  function open(path:string|null){
@@ -314,7 +315,7 @@ function Workbench({library,manage,reload}:{library:string;manage:()=>void;reloa
  }
  useEffect(()=>{
   function keys(e:KeyboardEvent){
-   if(popup==="versions"||document.querySelector("dialog[open]")||e.isComposing)return
+   if(!document.querySelector(".query-host:not([hidden])")||popup==="versions"||document.querySelector("dialog[open]")||e.isComposing)return
    const key=e.key.toLowerCase()
    if(e.defaultPrevented)return
    if(key==="escape"){
@@ -359,7 +360,6 @@ function Workbench({library,manage,reload}:{library:string;manage:()=>void;reloa
  if(!d.loaded)return <div className="center boot"><Brand/>{d.startup?<><p className="error">{d.startup}</p><button onClick={manage}>检查资料库</button></>:<p>正在打开资料库…</p>}</div>
  return <main className="desk">
   <div className="line global">
-   <Brand/>
    {lookup?<LookupHeading lookup={lookup} query={query} exit={()=>{d.remove(current);focus("result")}}/>:<>
    <div className="line input grow">
     <Search/><input ref={search} autoFocus aria-label="搜索表格" placeholder={query.entries?"当前为批量结果，输入关键词切回单搜":"搜索客户、合同号或项目 · Ctrl + K"} value={input}
@@ -635,4 +635,4 @@ function Collect({selection,expanded,args,names,lists,close,save}:{selection:Cho
   </div>
  </Modal>
 }
-createRoot(document.getElementById("root")!).render(<App/>)
+createRoot(document.getElementById("root")!).render(<Desktops><SearchDesk/></Desktops>)

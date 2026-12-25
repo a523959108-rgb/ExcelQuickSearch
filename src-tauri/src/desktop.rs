@@ -4,6 +4,7 @@ mod admin;
 mod background;
 mod npu;
 mod office;
+mod split;
 use admin::Settings;
 use eqs_core::{
     database, diagnostics,
@@ -354,6 +355,7 @@ pub fn run() {
                 .build(),
         )
         .manage(Library::default())
+        .manage(split::SplitState::default())
         .setup(|app| {
             if let Ok(dir) = app.path().app_local_data_dir() {
                 diagnostics::init(dir.join("diagnostics"));
@@ -409,6 +411,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             admin::admin,
             npu::field_advice,
+            split::split_op,
+            split::split_pick,
+            split::split_cancel,
             stats,
             scan,
             remove_root,

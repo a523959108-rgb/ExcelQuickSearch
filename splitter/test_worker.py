@@ -1,0 +1,207 @@
+"""Acceptance checks at the process and two-workbench boundaries."""
+import csv
+import json
+from contextlib import closing
+from decimal import Decimal
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from core import ImportStore
+from test_integrity import read_excel, write_excel
+from warehouse import Warehouse
+from worker import dispatch, self_test
+
+BASE = Path(__file__).resolve().parent
+
+
+class SplitWorkerTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.db = str(self.root / "拆分数据.duckdb")
+        self.plan = dict(db=self.db, selected=["客户", "编码"], customer="客户",
+                         region="地区", regionConfig=str(BASE / "regions.json"), start="",
+                         end="", names=[], output=str(self.root / "输出"))
+        self.query = dict(db=self.db, q="", field="", offset=0, limit=200)
+        self.source = write_excel(self.root / "正式数据.xlsx", [
+            ["客户", "编码", "年", "月", "日", "地区", "金额"],
+            ["星河", "AbC-001", 2026, 1, 1, "浙江", 1.2],
+            ["星河", "AbC-002", 2026, 1, 2, "上海", 3.45],
+            ["远航", "001", 2026, 1, 2, "福建", 12],
+        ])
+
+    def populate(self):
+        dispatch("create", dict(db=self.db))
+        dispatch("import", dict(db=self.db, files=[str(self.source)]))
+
+    def test_original_duckdb_readonly_and_no_search_data_in_split(self):
+        # Prepare both stores in the same folder with the same customer and day.
+        with closing(Warehouse(self.db)) as old:
+            old.import_files([self.source])
+        self.source.unlink()
+        write_excel(self.root / "临时查询表.xlsx", [
+            ["客户", "编码", "年", "月", "日"], ["星河", "查询专用", 2026, 1, 2]])
+        search_db = self.root / "查询.db"
+        with closing(sqlite3.connect(search_db)) as db:
+            db.execute("CREATE TABLE rows(customer,code)")
+            db.execute("INSERT INTO rows VALUES ('星河','查询专用')")
+            db.commit()
+        tracked = (Path(self.db), search_db)
+        before = [f.read_bytes() for f in tracked]
+        self.assertEqual(dispatch("info", {"db": self.db})["rows"], 3)
+        self.assertEqual(dispatch("lookup", dict(self.query, q="查询专用"))["total"], 0)
+        with self.assertRaises(ValueError):
+            dispatch("lookup", dict(self.query, db=str(search_db)))
+        with self.assertRaises(ValueError):
+            dispatch("preview", dict(self.plan, rows=[["星河", "查询专用"]]))
+        with self.assertRaises(ValueError):
+            dispatch("import", dict(db=self.db, files=[str(self.root)]))
+        preview = dispatch("preview", self.plan)
+        self.assertEqual((preview["rows"], preview["files"]), (3, 3))
+        result = dispatch("export", dict(self.plan, stamp=preview["stamp"]))
+        self.assertEqual(result["rows"], 3)
+        files = list(Path(self.plan["output"]).rglob("*.xlsx"))
+        self.assertCountEqual([row for f in files for row in read_excel(f)[1:]],
+                              [("星河", "AbC-001"), ("星河", "AbC-002"), ("远航", "001")])
+        self.assertEqual(before, [f.read_bytes() for f in tracked])
+        with closing(Warehouse(self.db)) as old:
+            self.assertEqual(old.dates(), ["2026-01-01", "2026-01-02"])
+
+    def test_lookup_boundaries_and_pagination(self):
+        self.populate()
+        for offset, code in enumerate(("AbC-001", "AbC-002")):
+            page = dispatch("lookup", dict(self.query, field="编码", q="aBc", offset=offset, limit=1))
+            self.assertEqual(page["total"], 2)
+            self.assertEqual(page["rows"][0][1], code)
+        self.assertEqual(dispatch("lookup", dict(self.query, q="星河", field="编码"))["total"], 0)
+        self.assertEqual(dispatch("lookup", dict(self.query, q="%' OR TRUE --"))["total"], 0)
+        self.assertEqual(dispatch("lookup", dict(self.query, q="1.2", field="金额"))["rows"][0][-1], "1.2")
+        self.assertEqual(dispatch("lookup", dict(self.query, offset=5))["rows"], [])
+        for change in (dict(offset=-1), dict(limit=201), dict(limit=0), dict(field="不存在"), dict(files=[])):
+            with self.assertRaises(ValueError):
+                dispatch("lookup", dict(self.query, **change))
+
+    def test_create_and_missing_database(self):
+        for op in ("lookup", "info", "checkpoint", "import"):
+            args = self.query if op == "lookup" else {"db": self.db}
+            with self.assertRaises(ValueError):
+                dispatch(op, dict(args, files=[str(self.source)]) if op == "import" else args)
+        self.assertFalse(Path(self.db).exists())
+        self.populate()
+        with self.assertRaises(ValueError):
+            dispatch("create", {"db": self.db})
+        self.assertEqual(dispatch("checkpoint", {"db": self.db})["rows"], 3)
+
+    def test_preview_stamp_detects_changes(self):
+        self.populate()
+        config = self.root / "分区.json"
+        config.write_bytes((BASE / "regions.json").read_bytes())
+        plan = dict(self.plan, regionConfig=str(config))
+        preview = dispatch("preview", plan)
+        with self.assertRaisesRegex(ValueError, "重新预览"):
+            dispatch("export", dict(plan, names=["星河"], stamp=preview["stamp"]))
+        config.write_text('{"regions":[]}', encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "重新预览"):
+            dispatch("export", dict(plan, stamp=preview["stamp"]))
+        new = dispatch("preview", plan)
+        dispatch("import", dict(db=self.db, files=[str(self.source)]))
+        with self.assertRaisesRegex(ValueError, "重新预览"):
+            dispatch("export", dict(plan, stamp=new["stamp"]))
+        self.assertFalse(Path(plan["output"]).exists())
+
+    def test_preview_counts_all_groups_and_parts(self):
+        dispatch("create", {"db": self.db})
+        rows = [[f"A{i:03}", str(i), "湖北"] for i in range(105)]
+        file = write_excel(self.root / "分卷.xlsx", [["客户", "编码", "地区"], *rows, *rows])
+        dispatch("import", {"db": self.db, "files": [str(file)]})
+        with patch("core.MAX_DATA_ROWS", 1):
+            preview = dispatch("preview", self.plan)
+            self.assertEqual(len(preview["groups"]), 100)
+            self.assertEqual((preview["rows"], preview["files"]), (210, 210))
+            self.assertEqual(preview["groups"][0]["rows"], 2)
+            selected = dict(self.plan, names=["A001"])
+            preview = dispatch("preview", selected)
+            result = dispatch("export", dict(selected, stamp=preview["stamp"]))
+            self.assertEqual(preview["files"], 2)
+            self.assertEqual(result["files"], 2)
+
+    def test_migration_allows_old_splitter_only(self):
+        source = self.root / "legacy.sqlite3"
+        search = self.root / "search.sqlite3"
+        with closing(sqlite3.connect(search)) as db:
+            db.execute("CREATE TABLE rows(id INTEGER)")
+        dispatch("create", dict(db=self.db))
+        with self.assertRaisesRegex(ValueError, "旧拆分库"):
+            dispatch("migrate", dict(db=self.db, path=str(search)))
+        with closing(ImportStore(source)) as old:
+            old.import_files([self.source])
+        for _ in range(2):
+            result = dispatch("migrate", dict(db=self.db, path=str(source)))
+            self.assertEqual((result["rows"], result["batches"]), (3, 1))
+
+    def test_config_and_scoped_export(self):
+        self.populate()
+        config = self.root / "客户名单.json"
+        config.write_text('{"customers":[{"name":"星河"},"星 河","远航"]}', encoding="utf-8")
+        lists = dispatch("config", dict(customerConfig=str(config), regionConfig=self.plan["regionConfig"]))
+        self.assertEqual(lists["customers"], ["星河", "远航"])
+        self.assertIn("华东区", lists["regions"])
+        selected = dict(self.plan, names=["星河"], start="2026-01-01", end="2026-01-02")
+        preview = dispatch("preview", selected)
+        self.assertEqual(preview["groups"], [dict(date="2026-01-01至2026-01-02", region="华东区",
+                                                  customer="星河", rows=2)])
+        result = dispatch("export", dict(selected, stamp=preview["stamp"]))
+        self.assertEqual(result["files"], 1)
+        self.assertEqual(result["rows"], 2)
+
+    def test_complex_snapshot_original_totals(self):
+        sources = sorted((BASE / "test_samples/复杂快照").glob("*.xlsx"))
+        dispatch("create", dict(db=self.db))
+        first = dispatch("import", dict(db=self.db, files=[str(sources[0])]))
+        self.assertEqual(first["rows"], 5427)
+        final = dispatch("import", dict(db=self.db, files=list(map(str, sources[1:]))))
+        self.assertEqual((final["rows"], len(final["fields"])), (9038, 29))
+        subset = dict(self.plan, selected=["金额", "金额（同名2）"], customer="客户名称", region="代表处")
+        # The original fixture includes six rows without a valid business day.
+        dated = dict(subset, start=final["dates"][0], end=final["dates"][-1])
+        self.assertEqual(dispatch("preview", dated)["rows"], 9032)
+        preview = dispatch("preview", subset)
+        result = dispatch("export", dict(subset, stamp=preview["stamp"]))
+        self.assertEqual((preview["rows"], result["rows"]), (9038, 9038))
+        with open(result["manifest"], encoding="utf-8-sig", newline="") as report:
+            entries = list(csv.reader(report))[1:]
+        self.assertEqual(sum(int(count) for _, count in entries), 9038)
+        totals = [Decimal(0), Decimal(0)]
+        for name, _ in entries:
+            headers, *values = read_excel(Path(subset["output"]) / name)
+            self.assertEqual(headers, ("金额", "金额"))
+            for row in values:
+                for i, value in enumerate(row):
+                    if isinstance(value, (int, float)):
+                        totals[i] += Decimal(str(value))
+        self.assertEqual(totals, [Decimal("29660861.60"), Decimal("31582065.25")])
+
+    def test_ndjson_pipe(self):
+        self.populate()
+        request = {"op": "lookup", "args": dict(self.query, q="星河")}
+        with subprocess.Popen([sys.executable, str(BASE / "worker.py")],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+            child.stdin.write((json.dumps(request, ensure_ascii=False) + "\n").encode("utf-8"))
+            child.stdin.flush()
+            child.wait(timeout=30)
+            frames = child.stdout.read().splitlines()
+            self.assertEqual(len(frames), 1)
+            self.assertEqual(json.loads(frames[0])["result"]["total"], 2)
+
+    def test_packaged_smoke(self):
+        self_test()
+
+
+if __name__ == "__main__":
+    unittest.main()

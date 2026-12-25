@@ -2,13 +2,27 @@
 
 Windows 本地表格检索、批量对账、图钉对照和带列头导出。数据保存在本机，日常搜索和导出无需安装办公软件。以 Windows 11 x64 为主，支持调用 Excel 和 WPS 表格。
 
-## 0.5.0-beta.3 预览版
+## 0.6.0-beta.1 · 快速查询与数据拆分
 
-[日常使用推荐 0.4.0 稳定版](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.4.0)。Beta.3 包含本轮联查、批量回填、图钉和版本对比改进，支持可选硬件加速和本机缓存。
+[下载 Windows x64 安装包](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.1/ExcelQuickSearch-0.6.0-beta.1-x64-setup.exe) · [下载便携版](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.1/ExcelQuickSearch-0.6.0-beta.1-x64-portable.zip) · [双工作台样表](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.1/ExcelQuickSearch-0.6.0-beta.1-samples.zip) · [发布说明和校验值](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.6.0-beta.1) · [稳定版 0.4.0](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.4.0)
 
-[下载便携包和样表](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.5.0-beta.3/ExcelQuickSearch-0.5.0-beta.3-x64-portable.zip) · [Beta 安装包](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.5.0-beta.3/ExcelQuickSearch-0.5.0-beta.3-x64-setup.exe) · [变更与校验值](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.5.0-beta.3)
+同一个窗口顶部切换工作台，切换时保留各自的进度，重启后回到上次的工作台。已有 Beta 用户打开安装包点「更新」。便携版解压到新目录，保留 `npu`、`splitter` 和 `portable.flag`，启动 `ExcelQuickSearchBeta.exe`。无需安装 Python、DuckDB 或 Office。程序未签名，需要 WebView2。稳定版和 Beta 可并装，避免同时打开同一数据库。
 
-可与 0.4.0 稳定版并装。请解压到新目录，保留 `npu` 子目录，打开 `ExcelQuickSearchBeta.exe`，另建测试库。两版请勿共用正在使用的数据库。程序未签名，运行需要 WebView2。
+| 要做的事 | 从哪里开始 | 哪些数据会参与 |
+| --- | --- | --- |
+| 临时查表、联查、对账、固定对照 | 快速查询 | 原查询资料库及自己添加的来源。勾选、图钉、暂存和结果均不会送入拆分 |
+| 查正式业务明细 | 快速查询 → 只读查拆分库 | 查看当前或临时选定的 DuckDB，支持字段筛选、分页和复制。关闭即清除页面，不改变正式拆分目标 |
+| 按日期、分区、客户交付文件 | 数据拆分 → 导入 Excel → 预览拆分 | 仅当前拆分库内已经提交的正式批次。导入需在此单独选文件并确认，没有自动扫描或反向同步 |
+
+### 从原客户拆分工具继续工作
+
+1. 退出[原工具](https://github.com/a523959108-rgb/excel-customer-splitter)并备份旧库。进入「数据拆分」点「打开库」，选择原 `splitter.duckdb` 即可继续。更早的 `splitter.sqlite3` 请新建空拆分库，从「配置维护」执行「迁移旧 SQLite」，按成功批次核对行数和分月金额。快速查询原有的 SQLite / SQLCipher 库、图钉和配置保持独立。拆分库沿用原 DuckDB 格式，不继承查询库的密码保护。
+2. 导入只读取每份 `.xlsx` 或 `.xlsm` 的首张工作表，前 30 行识别表头。使用已保存的公式值，缺少缓存请先用 Excel / WPS 重算并保存。**同一业务日期的所有文件须一次选齐。** 新批次实际包含的日期会整日替换旧明细，导入失败或提交前停止会回滚。未出现的日期原样保留。
+3. 在「配置维护」加载原有 `customer_config.json` 和 `regions.json`。选择客户字段、可选分区和日期，勾选客户与输出列。无名单时覆盖全部客户。选日期范围会合并区间内明细，清除日期时按天输出，无有效日期的记录归入当天。
+4. 预览核对库路径、行数、客户和文件数，再确认导出。文件按「日期或范围 / 分区 / 客户.xlsx」保存，超限自动分卷。库或规则变化需重新预览。建议将输出目录放在查询监听目录外。重复导出可能替换同名文件或留下旧分卷，交付请以本次 CSV 清单为准。
+5. 验证两边没有混入数据，见 [09 双工作台隔离](samples/09_双工作台隔离/说明.txt)。两边同一天都有“示例青禾科技”，只有正式库的 FORMAL-001 应进入该客户文件。详见[拆分引擎、旧库和样本说明](splitter/README.md)。
+
+## 快速查询使用示例（延续 0.5.0-beta.3）
 
 ### 这次怎么核对一份业务清单
 
@@ -122,11 +136,11 @@ Windows 本地表格检索、批量对账、图钉对照和带列头导出。数
 
 ## GitHub 云编译
 
-推送到 main、beta 或向这两个分支发起 PR 会触发 [Windows x64 工作流](.github/workflows/windows.yml)，仅文档变化除外。可从 [Actions](https://github.com/a523959108-rgb/ExcelQuickSearch/actions/workflows/windows.yml) 手动运行。工作流核对数据契约和样表，构建 Tauri 桌面程序，检查 EXE 的运行库依赖，执行 Rust 测试和实际 EXE 的 `--self-test`。随后上传待验证的程序、安装包、便携包、构建号和 SHA-256 清单供并行试机。再生成百万行测试数据，分别验证普通与加密库。另测 1,000 个未变文件跳过和导入单张 50 万行 XLSX 时的并发检索。以全部测试通过后的 Release 为下载入口。
+推送到 main、beta 或向这两个分支发起 PR 会触发 [Windows x64 工作流](.github/workflows/windows.yml)，仅文档变化除外。可从 [Actions](https://github.com/a523959108-rgb/ExcelQuickSearch/actions/workflows/windows.yml) 手动运行。工作流核对数据契约和样表，运行原拆分工具和双库隔离测试，打包、校验独立拆分组件，构建 Tauri 桌面程序，检查 EXE 的运行库依赖，执行 Rust 测试和实际 EXE 的 `--self-test`。随后上传待验证的程序、安装包、便携包、构建号和 SHA-256 清单供并行试机。再生成百万行测试数据，分别验证普通与加密库。另测 1,000 个未变文件跳过和导入单张 50 万行 XLSX 时的并发检索。以全部测试通过后的 Release 为下载入口。
 
 ## 开发
 
-Windows 需 Node.js 22、Rust stable MSVC、Visual Studio C++ 工具、Perl、NASM 和 WebView2。Beta 构建还需 Python、CMake 和 PowerShell 7。在仓库根目录执行 `npm ci`、`pwsh -File npu/prepare.ps1`、`npm run tauri dev`。准备脚本下载并校验固定版本的 OpenVINO，构建独立推理程序并收集许可声明。批量输入测试见 `node --experimental-strip-types --test tests/batchInput.test.mjs`。核心测试见 `cargo test --locked --manifest-path src-tauri/Cargo.toml --lib`。生成压力样本后执行 `cargo test --release --locked --manifest-path src-tauri/Cargo.toml --lib engine::validation::million_rows -- --ignored --exact --nocapture`，环境变量 `EQS_BENCH_ENCRYPTED=1` 启用加密。测试计时范围为引擎调用，界面和办公套件需另测。3.1 为目标需求版本，桌面实现的调用接口见 src/data.ts 和 src-tauri/src/desktop.rs。
+Windows 需 Node.js 22、Rust stable MSVC、Visual Studio C++ 工具、Perl、NASM 和 WebView2。Beta 构建还需 Python、CMake 和 PowerShell 7。在仓库根目录执行 `npm ci`、`pwsh -File npu/prepare.ps1`、`pwsh -File splitter/prepare.ps1`、`npm run tauri dev`。准备脚本下载并校验固定版本的 OpenVINO，构建独立推理程序并收集许可声明。批量输入测试见 `node --experimental-strip-types --test tests/batchInput.test.mjs`。核心测试见 `cargo test --locked --manifest-path src-tauri/Cargo.toml --lib`。生成压力样本后执行 `cargo test --release --locked --manifest-path src-tauri/Cargo.toml --lib engine::validation::million_rows -- --ignored --exact --nocapture`，环境变量 `EQS_BENCH_ENCRYPTED=1` 启用加密。测试计时范围为引擎调用，界面和办公套件需另测。3.1 为目标需求版本，桌面实现的调用接口见 src/data.ts 和 src-tauri/src/desktop.rs。
 
 ## 项目资料
 

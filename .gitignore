@@ -20,3 +20,10 @@ bootstrap.json
 *.eqs-lock
 
 /src-tauri/npu-runtime/
+
+/src-tauri/splitter-runtime/
+/splitter/build/
+/splitter/dist/
+/splitter/*.spec
+*.duckdb
+*.duckdb.*
