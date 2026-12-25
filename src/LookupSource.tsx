@@ -1,6 +1,6 @@
 import {useEffect, useMemo, useState, Fragment} from "react"
 import {ChevronLeft, ChevronRight, Copy, EyeOff, Filter, FilterX, MoveHorizontal, Pin, PinOff, RotateCcw, Search, X} from "lucide-react"
-import {copyText, engine, limit as defaultLimit, num, type UI, type Patch, type Hit, type Page, type SourceFilter, type Source} from "./data"
+import {sheetLabel, isSplitSource, splitOrdinal, rowLabel, copyText, engine, limit as defaultLimit, num, type UI, type Patch, type Hit, type Page, type SourceFilter, type Source} from "./data"
 import {SourceFilterMenu,filterLabel} from "./SourceFilterMenu"
 import {MasterColumnsButton,useMasterColumns} from "./MasterColumns"
 import {useMasterViewport} from "./MasterViewport"
@@ -107,7 +107,7 @@ export function LookupSource({source,pref,patch,dbId,revision,onlineOnly,visible
   const busy=!error&&!page
   return <section className="lookup-source" aria-label="主表">
     <div className="line ls-bar">
-      <strong title={[source.path,sheet,block].join(" · ")}>主表</strong>
+      <strong title={[source.path,sheetLabel(source)].join(" · ")}>主表</strong>
       <div className="line grow ls-filter">
         <Search/>
         <input className="grow" aria-label="筛选主表" placeholder="搜索主表" value={filter}
@@ -147,7 +147,7 @@ export function LookupSource({source,pref,patch,dbId,revision,onlineOnly,visible
           </Fragment>)}
           {after>0&&<col style={{width:after}}/>}
         </colgroup>
-        <thead><tr><th scope="col">行号</th>
+        <thead><tr><th scope="col" title={isSplitSource(source)?splitOrdinal:undefined}>{rowLabel(source)}</th>
           {shown.map((c,i)=>{
             const active=sourceFilters.some(f=>f.column===c.name)
             return <Fragment key={c.name}>

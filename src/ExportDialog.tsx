@@ -2,7 +2,7 @@ import {useEffect,useState} from 'react'
 import {invoke} from '@tauri-apps/api/core'
 import {ChevronUp,ChevronDown,FileDown,GripVertical,LoaderCircle,Save,Trash2} from 'lucide-react'
 import {Modal} from './Chrome'
-import {address,num,type Hit,type UI} from './data'
+import {address,isSplitSource,num,type Hit,type UI} from './data'
 import './ExportDialog.css'
 
 type Source={filteredOut?:number,id:string,label:string,rows?:Hit[]|(()=>Promise<Hit[]>),args?:object,total?:number}
@@ -14,7 +14,7 @@ type Preview={groups:Group[],first:{record:Hit,group:string}[],stamp:string,tota
 const api=<T,>(op:string,args:object={})=>invoke<T>('parser_cmd',{op,args})
 const extras=['来源文件','工作表','表块','原始坐标','命中关键词','来源状态','备注','原序号']
 function extra(h:Hit,name:string) {
- return [h.file,h.sheet,h.block,h.row?address(h):'',h.matchedKeywords.join('、'),h.stale?'旧版本':h.state==='ok'?'正常':h.state,h.note,h.inputRow][extras.indexOf(name)]
+ return [h.file,h.sheet,isSplitSource(h)?'':h.block,h.row?address(h):'',h.matchedKeywords.join('、'),h.stale?'旧版本':h.state==='ok'?'正常':h.state,h.note,h.inputRow][extras.indexOf(name)]
 }
 const defaults=():Settings=>({format:'xlsx',merged:false,extras:[],order:{},rename:{},names:{},mergedName:'查询总表'})
 const include=(values:string[],s:string)=>values.includes(s)?values.filter(x=>x!==s):[...values,s]

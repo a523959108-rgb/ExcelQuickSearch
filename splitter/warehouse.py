@@ -200,7 +200,7 @@ def spool_excel(item, workdir, event):
 
 
 class Warehouse:
-    def __init__(self, path, *, read_only=False, must_exist=False):
+    def __init__(self, path, *, read_only=False, must_exist=False, read_temp=None):
         self.path = Path(path).resolve()
         self.lock = threading.RLock()
         new = not self.path.exists()
@@ -215,6 +215,9 @@ class Warehouse:
                 raise ValueError("无法识别客户数据库文件。")
         # A temporary lookup must not create, change or attach another database.
         config = {"enable_external_access": "false"} if read_only else {}
+        if read_only and read_temp is not None:
+            # DuckDB otherwise spills large sorts alongside the source database.
+            config["temp_directory"] = str(Path(read_temp) / "sort")
         self.db = duckdb.connect(str(self.path), read_only=read_only, config=config)
         try:
             self.db.execute("SET threads=4")

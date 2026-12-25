@@ -2,7 +2,7 @@ import {useMemo,useState} from "react"
 import {Modal} from "./Chrome"
 import {SheetTree} from "./SheetTree"
 import {scopedCatalog} from "./PrimaryDialog"
-import {num,schema,visible,type Source,type BlockRef,type SheetRef,type Lookup,type LookupPreset,type Patch,type UI,type Query,type Page} from "./data"
+import {num,sheetLabel,schema,visible,type Source,type BlockRef,type SheetRef,type Lookup,type LookupPreset,type Patch,type UI,type Query,type Page} from "./data"
 
 export const sheetId=({fileId,sheet}:SheetRef)=>JSON.stringify([fileId,sheet])
 export const blockId=({fileId,sheet,block}:BlockRef)=>JSON.stringify([fileId,sheet,block])
@@ -10,7 +10,7 @@ export const blockRef=({fileId,sheet,block}:BlockRef)=>({fileId,sheet,block})
 const isBackup=(name:string)=>/备份|副本|旧版|历史版|已归档|backup|\.bak\b/i.test(name)
 export const backupName=(s:Source)=>isBackup(s.sheet)?s.sheet:isBackup(s.file)?s.file:""
 export const backup=(s:Source)=>!!backupName(s)
-export const label=(s:Source)=>s.file+" / "+s.sheet+" · "+s.block
+export const label=(s:Source)=>s.file+" / "+sheetLabel(s)
 export function sheets(sources:BlockRef[]){
  const byId=new Map<string,SheetRef>()
  for(const s of sources)byId.set(sheetId(s),{fileId:s.fileId,sheet:s.sheet})
@@ -22,7 +22,8 @@ export function targetCatalog(catalog:Source[],lookup:Lookup,query:Query){
  return scopedCatalog(catalog,query).filter(s=>blockId(s)!==sourceId&&(!selected||selected.has(blockId(s))))
 }
 
-export function TargetDialog({others,query,page,lookup,apply,close}:{
+export function TargetDialog({others,query,page,lookup,source,apply,close}:{
+ source?:Source
  others:Source[];query:Query;page?:Page;lookup:Lookup;apply:(blocks?:BlockRef[])=>void;close:()=>void
 }){
  const [draft,setDraft]=useState(query)
@@ -40,7 +41,7 @@ export function TargetDialog({others,query,page,lookup,apply,close}:{
  const blocks=available.filter(s=>partial.has(sheetId(s))||sheetId(s)===sheetId(lookup.source))
  const backups=selected.filter(backup)
  return <Modal title="选择联查目标表" close={close}>
-  <p>排除主表块「{lookup.source.sheet} · {lookup.source.block}」。未勾选工作表时查询其余全部表。已选 {num(selected.length)} 个表块。</p>
+  <p>排除主表块「{source?sheetLabel(source):lookup.source.sheet}」。未勾选工作表时查询其余全部表。已选 {num(selected.length)} 个表块。</p>
   <div className="linked-tree"><SheetTree catalog={others} page={draft.sheetScope===query.sheetScope?page:undefined} query={draft}
     apply={q=>{setDraft(q);omit(new Set(scopedCatalog(others,q).map(blockId).filter(id=>excluded.has(id))))}} close={close}/></div>
   {!!blocks.length&&<div className="linked-blocks">
@@ -124,7 +125,7 @@ export function PresetDialog({source,lookup,targets,query,catalog,pref,patch,cha
      {parts.map((part,i)=>{
       const src=resolved[i],original=new Set(part.headers),updated=new Set(src?.headers)
       const removed=part.headers.filter(n=>!updated.has(n)),added=src?.headers.filter(n=>!original.has(n))??[]
-      const hint=src?label(src):"原表不可用 · "+part.ref.sheet+" · "+part.ref.block
+      const hint=src?label(src):"原表不可用 · "+sheetLabel({...part.ref,path:part.path})
       return <div key={i}>
        <div className="line">{i?"目标 "+i:"主表"}
         {editing===i?<select autoFocus className="grow" aria-label={"方案来源 "+i} title={src?.path??part.path} value={src?blockId(src):""} onChange={e=>{assign({...replace,[i]:e.target.value});edit(undefined)}}>

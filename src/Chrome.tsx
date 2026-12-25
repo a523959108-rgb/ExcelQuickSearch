@@ -39,7 +39,7 @@ export function Welcome({busy,error,choose}:{
       <div className="setup">
         <div className="line"><Brand/><span className="badge">Windows x64</span></div>
         <h1>打开本机资料库</h1>
-        <p>选择索引库的保存位置，再添加表格文件夹。<br/>下次启动即可继续检索，源表保持只读。</p>
+        <p>选择索引库的保存位置，再添加表格文件夹或只读拆分库。<br/>下次启动即可继续检索，源表保持只读。</p>
         {error && <p className="error" role="alert">{error}</p>}
         <button className="primary" onClick={()=>choose(false)} disabled={!!busy}><DatabaseZap/>新建索引库</button>
         <button onClick={()=>choose(true)} disabled={!!busy}><Database/>打开已有库</button>
@@ -49,8 +49,8 @@ export function Welcome({busy,error,choose}:{
   </main>
 }
 
-export function Modal({title,children,close,drawer=false,wide=false}:{
-  title:string;children:ReactNode;close:()=>void;drawer?:boolean;wide?:boolean
+export function Modal({title,children,close,drawer=false,wide=false,busy=false}:{
+  title:string;children:ReactNode;close:()=>void;drawer?:boolean;wide?:boolean;busy?:boolean
 }) {
   const ref=useRef<HTMLDialogElement>(null)
   useEffect(()=>{
@@ -60,11 +60,11 @@ export function Modal({title,children,close,drawer=false,wide=false}:{
     return ()=>el.close()
   },[])
   return <dialog ref={ref} className={drawer?"drawer":wide?"wide":""}
-    aria-label={title} onCancel={close}
-    onClick={e=>{if (e.target===e.currentTarget) close()}}>
+    aria-label={title} onCancel={e=>{e.preventDefault();if(!busy)close()}}
+    onClick={e=>{if (!busy&&e.target===e.currentTarget) close()}}>
     <section>
       <header className="line"><h2 className="grow">{title}</h2>
-        <button className="icon" aria-label="关闭" onClick={close}><X/></button>
+        <button className="icon" aria-label="关闭" disabled={busy} onClick={close}><X/></button>
       </header>
       {children}
     </section>

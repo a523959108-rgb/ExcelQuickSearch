@@ -1,7 +1,7 @@
 import {useMemo, useRef, useState} from "react"
 import {useVirtualizer} from "@tanstack/react-virtual"
-import {ChevronDown, ChevronsDownUp, ChevronsUpDown, FileSpreadsheet, Folder, PanelLeftClose, Search, X} from "lucide-react"
-import {basename, num, type Page, type Query, type SheetRef, type Source} from "./data"
+import {ChevronDown, ChevronsDownUp, ChevronsUpDown, Database, FileSpreadsheet, Folder, PanelLeftClose, Search, X} from "lucide-react"
+import {basename, isSplitSource, splitStamp, num, type Page, type Query, type SheetRef, type Source} from "./data"
 import "./SheetTree.css"
 
 type Props = {
@@ -12,7 +12,7 @@ type Props = {
   close: () => void
 }
 type Sheet = SheetRef & {key: string; rows: number; blocks: Set<string>}
-type Book = {file: string; path: string; workspaceId: number; sheets: Map<string, Sheet>}
+type Book = {splitSource:boolean; lastScanMs?:number; file: string; path: string; workspaceId: number; sheets: Map<string, Sheet>}
 type Row =
   | {kind:"folder";path:string}
   | {kind:"book";fileId:number;book:Book}
@@ -38,6 +38,8 @@ function treeRows(folders:Map<string,Map<number,Book>>,folded:Set<number|string>
   return rows
 }
 
+const splitFolder = "拆分库（只读）"
+const bookHint = (book:Book) => book.path+(book.splitSource?"\n只读快照 · "+splitStamp(book.lastScanMs)+" · 仅手动刷新":"")
 const sheetKey = (s: SheetRef) => JSON.stringify([s.fileId, s.sheet])
 const compact = new Intl.NumberFormat("zh-CN", {notation:"compact", maximumFractionDigits:1})
 const countLabel = (n: number) => n < 10000 ? num(n) : compact.format(n)
@@ -45,12 +47,13 @@ const countLabel = (n: number) => n < 10000 ? num(n) : compact.format(n)
 // The catalog describes blocks. A sheet with multiple blocks needs a single checkbox.
 function foldersOf(catalog: Source[]) {
   const folders = new Map<string, Map<number, Book>>()
+  if(catalog.some(isSplitSource))folders.set(splitFolder,new Map())
   let size = 0
   for (const src of catalog) {
-    const path = src.path.slice(0, Math.max(0,src.path.lastIndexOf("/"),src.path.lastIndexOf("\\")))
+    const path = isSplitSource(src)?splitFolder:src.path.slice(0, Math.max(0,src.path.lastIndexOf("/"),src.path.lastIndexOf("\\")))
     const folder = folders.get(path) ?? new Map<number, Book>()
     folders.set(path,folder)
-    const book = folder.get(src.fileId) ?? {file:src.file,path:src.path,workspaceId:src.workspaceId,sheets:new Map<string, Sheet>()}
+    const book = folder.get(src.fileId) ?? {splitSource:isSplitSource(src),lastScanMs:src.lastScanMs,file:src.file,path:src.path,workspaceId:src.workspaceId,sheets:new Map<string, Sheet>()}
     folder.set(src.fileId,book)
     const {fileId,sheet,block} = src
     let item = book.sheets.get(sheet)
@@ -122,7 +125,7 @@ export function SheetTree({catalog,page,query,apply,close}: Props) {
     return <div className={"st-sheet line"+(active?" st-selected":"")}>
       <input type="checkbox" aria-label={"勾选工作表 "+book.file+" / "+sheet} checked={active} onChange={e=>toggle([item],e.target.checked)}/>
       <button className="bare grow" aria-pressed={active && selected.size===1}
-        title={book.path+"\n"+sheet+" · "+status+" / 共 "+num(rows)+" 行\n点击只查此表，勾选可多选"}
+        title={bookHint(book)+"\n"+sheet+" · "+status+" / 共 "+num(rows)+" 行\n点击只查此表，勾选可多选"}
         onClick={()=>choose([{fileId,sheet}])}>
         <span className="grow clip">{sheet}</span>
         <small><b>{outside?"—":!page||page.total===null?"…":countLabel(count)}</b> / {countLabel(rows)}</small>
@@ -135,7 +138,7 @@ export function SheetTree({catalog,page,query,apply,close}: Props) {
     if (row.kind==="folder") {
       const {path} = row
       return <button className="st-folder bare" aria-expanded={!folded.has(path)} title={path} onClick={()=>flip(path)}>
-        <ChevronDown className={folded.has(path)?"closed":""}/><Folder/><span className="grow clip">{basename(path)||"本地文件"}</span>
+        <ChevronDown className={folded.has(path)?"closed":""}/>{path===splitFolder?<Database className="accent"/>:<Folder/>}<span className="grow clip">{basename(path)||"本地文件"}</span>
       </button>
     }
     const {fileId,book} = row
@@ -145,8 +148,8 @@ export function SheetTree({catalog,page,query,apply,close}: Props) {
       <input type="checkbox" title="选择文件中的全部工作表" aria-label={"勾选整个文件 "+book.file}
         checked={n===all.length} ref={el=>{if(el) el.indeterminate=n>0&&n<all.length}}
         onChange={e=>toggle(all,e.target.checked)}/>
-      <button className="bare grow" aria-expanded={!folded.has(fileId)} title={book.path+" · "+num(all.length)+" 张工作表"} onClick={()=>flip(fileId)}>
-        <ChevronDown className={folded.has(fileId)?"closed":""}/><FileSpreadsheet className="accent"/><span className="grow clip">{book.file}</span>
+      <button className="bare grow" aria-expanded={!folded.has(fileId)} title={book.splitSource?bookHint(book):book.path+" · "+num(all.length)+" 张工作表"} onClick={()=>flip(fileId)}>
+        <ChevronDown className={folded.has(fileId)?"closed":""}/>{book.splitSource?<Database className="accent"/>:<FileSpreadsheet className="accent"/>}<span className="grow clip">{book.file}</span>
       </button>
     </div>
   }

@@ -1151,7 +1151,7 @@ dependencies = [
 
 [[package]]
 name = "excel-quick-search"
-version = "0.6.0-beta.1"
+version = "0.6.0-beta.2"
 dependencies = [
  "aes-gcm",
  "aho-corasick",

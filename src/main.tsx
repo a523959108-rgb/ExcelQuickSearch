@@ -16,9 +16,10 @@ import {ExportDialog} from "./ExportDialog"
 import {SheetEditor} from "./SheetEditor"
 import {Settings} from "./Settings"
 import {single,useDesk,useEvent} from "./useDesk"
-import {address,engine,clearChoice,distinct,localProjection,summary,project,copyTable,num,basename,limit,getValue,type UI,type Kind,type Choice,type Hit,type ExportSource,type Area,type TableData,type Compare,type Totals,type Mode,type Query,type Lookup,type Scope,type Page,type GroupBy} from "./data"
+import {isSplitSource,address,engine,clearChoice,distinct,localProjection,summary,project,copyTable,num,basename,limit,getValue,type UI,type Kind,type Choice,type Hit,type ExportSource,type Area,type TableData,type Compare,type Totals,type Mode,type Query,type Lookup,type Scope,type Page,type GroupBy} from "./data"
 import "./style.css"
 import {Desktops} from "./Desktops"
+import {SplitSourceDialog,splitPathKey,type OpenSplitSource} from "./SplitSource"
 
 // Native file handling is disabled for HTML column/row dragging. Never let
 // a file dropped from Explorer replace the application in the WebView.
@@ -55,18 +56,34 @@ function Messages(){
 function SearchDesk(){
  const [library,choose]=useState<string|null>(),[settings,edit]=useState(false),[session,bump]=useState(1)
  const reload=useRef(()=>{})
+ // Import notifications are advisory. A comparison keeps its original snapshot
+ // until the user explicitly refreshes this source in the active query library.
+ const [imports,record]=useState<Record<string,number>>({})
+ useEffect(()=>{
+  const changed=(event:Event)=>{
+   const path=(event as CustomEvent<string>).detail
+   if(path)record(prev=>({...prev,[splitPathKey(path)]:Date.now()}))
+  }
+  window.addEventListener("split-db-changed",changed)
+  return ()=>window.removeEventListener("split-db-changed",changed)
+ },[])
+ const [source,setSource]=useState<{db?:string;after?:()=>void}>()
+ const addSource:OpenSplitSource=(db,after)=>setSource({db,after})
  function open(path:string|null){
-  useNotice.getState().show();edit(false);choose(path);bump(v=>v+1)
+  useNotice.getState().show();setSource(undefined);edit(false);choose(path);bump(v=>v+1)
  }
  useEvent("library-locked",()=>open(null))
- return <>
-  {!!library&&<Workbench key={session} library={library} manage={()=>edit(true)} reload={reload}/>}
-  {(!library||settings)&&<Settings key={"settings-"+session} library={library} close={()=>edit(false)} onLibrary={open} onRefresh={()=>reload.current()}/>}
+ return <Desktops addSource={library?addSource:undefined}>
+  {!!library&&<Workbench key={session} library={library} manage={()=>edit(true)} reload={reload} addSource={addSource} imports={imports}/>}
+  {(!library||settings)&&<Settings key={"settings-"+session} library={library} close={()=>edit(false)} onLibrary={open} onRefresh={()=>reload.current()} addSource={addSource}/>}
+  {!!library&&source&&<SplitSourceDialog library={library} initial={source.db} close={()=>setSource(undefined)} updated={message=>{
+   setSource(undefined);reload.current();source.after?.();notify(message)
+  }}/>}
   {!!library&&<Messages/>}
- </>
+ </Desktops>
 }
 function zone(){return {choice:clearChoice(),group:"",filter:""}}
-function Workbench({library,manage,reload}:{library:string;manage:()=>void;reload:{current:()=>void}}){
+function Workbench({library,manage,reload,addSource,imports}:{imports:Record<string,number>;library:string;manage:()=>void;reload:{current:()=>void};addSource:OpenSplitSource}){
  const d=useDesk(problem,notify)
  reload.current=d.refresh
  const {current,view,pref,stats,catalog,query,input,page,args,update,snapshots,resnap,action}=d
@@ -194,7 +211,10 @@ function Workbench({library,manage,reload}:{library:string;manage:()=>void;reloa
   node.addEventListener("scroll",save,true)
   return ()=>node.removeEventListener("scroll",save,true)
  },[current.id,current.offset,page?.queryId])
- const open:OpenSource=(hit,a,suite)=>action(async()=>{notify(await invoke<string>("open_source",{id:hit.id,snapshot:a!=="result",suite}))})
+ const open:OpenSource=(hit,a,suite)=>{
+  if(isSplitSource(hit)){inspect(hit,a);return}
+  action(async()=>{notify(await invoke<string>("open_source",{id:hit.id,snapshot:a!=="result",suite}))})
+ }
  function remember(h:Hit){d.remember();return {ids:[h.id],cells:{}}}
  function inspect(hit:Hit,a:Area){if(a==="result")d.remember();show({hit,area:a})}
  async function add(kind:Kind,sel:Choice,options:Record<string,unknown>={}){
@@ -339,6 +359,10 @@ function Workbench({library,manage,reload}:{library:string;manage:()=>void;reloa
  const theme=({system:"跟随系统",light:"浅色",dark:"深色"})[pref.theme]
  const copyMode=mode==="card"||mode==="markdown"
  const currentTotal=page?.total
+ const [dismissed,dismiss]=useState<Record<string,number>>({})
+ const changedSource=stats.roots.find(r=>isSplitSource(r)&&r.enabled!==false&&
+   imports[splitPathKey(r.path)]>Math.max(r.lastScanMs??0,dismissed[r.path]??0))
+ const hasFolders=stats.roots.some(r=>!isSplitSource(r)&&r.enabled!==false)
  const issues=stats.issues
  const counts=issues.reduce((acc,s)=>{
   const name=/密码|加密/.test(s)?"需密码":/占用|锁定/.test(s)?"占用":/离线|不可达|不存在|断开/.test(s)?"离线":"读取失败"
@@ -360,7 +384,7 @@ function Workbench({library,manage,reload}:{library:string;manage:()=>void;reloa
  if(!d.loaded)return <div className="center boot"><Brand/>{d.startup?<><p className="error">{d.startup}</p><button onClick={manage}>检查资料库</button></>:<p>正在打开资料库…</p>}</div>
  return <main className="desk">
   <div className="line global">
-   {lookup?<LookupHeading lookup={lookup} query={query} exit={()=>{d.remove(current);focus("result")}}/>:<>
+   {lookup?<LookupHeading lookup={lookup} query={query} catalog={catalog} exit={()=>{d.remove(current);focus("result")}}/>:<>
    <div className="line input grow">
     <Search/><input ref={search} autoFocus aria-label="搜索表格" placeholder={query.entries?"当前为批量结果，输入关键词切回单搜":"搜索客户、合同号或项目 · Ctrl + K"} value={input}
      onCompositionStart={()=>d.composing(true)} onCompositionEnd={()=>d.composing(false)}
@@ -381,8 +405,8 @@ function Workbench({library,manage,reload}:{library:string;manage:()=>void;reloa
    <button className={scoped?"active":"bare"} title="搜索范围与匹配方式" onClick={()=>show("options")}><SlidersHorizontal/>范围</button>
    <button className="icon" title="历史与收藏" onClick={()=>show("history")}><Clock/></button>
    </>}
-   <button onClick={()=>show("versions")} disabled={!stats.roots.length} title="按时间对比多份文件，查看单元格变更"><GitCompareArrows/>多版本对比</button>
-   <button className="icon" title="增量同步" disabled={d.pending||!!d.progress||!stats.roots.length} onClick={()=>action(()=>d.scan())}><RefreshCw className={d.pending||d.progress?"spin":""}/></button>
+   <button onClick={()=>show("versions")} disabled={!hasFolders} title="按时间对比多份文件，查看单元格变更"><GitCompareArrows/>多版本对比</button>
+   <button className="icon" title="增量同步文件夹，拆分库快照需单独刷新" disabled={d.pending||!!d.progress||!hasFolders} onClick={()=>action(()=>d.scan())}><RefreshCw className={d.pending||d.progress?"spin":""}/></button>
    <button title="资料库与工作区设置" className="icon" onClick={manage}><Settings2/></button>
   </div>
   <div className="line shortcuts">
@@ -424,6 +448,11 @@ function Workbench({library,manage,reload}:{library:string;manage:()=>void;reloa
   </div>:!!(issues.length||page?.warnings?.length||invalidSource)&&<button className="notice clip" onClick={invalidSource&&!lookup?()=>show("options"):manage}><TriangleAlert/>
    {invalidSource?"当前来源已失效，请重新绑定":(page?.warnings?.[0]||"仅在已读取范围内查询")+"　"+issueText}
   </button>}
+  {changedSource&&<div className="line coverage" role="status">
+   <Database/><span className="grow clip" title={changedSource.path}>{basename(changedSource.path)} 已导入新明细，当前查询仍使用上次快照。</span>
+   <button disabled={d.pending||!!d.progress} onClick={()=>addSource(changedSource.path)}>刷新快照</button>
+   <button className="bare" onClick={()=>dismiss({...dismissed,[changedSource.path]:imports[splitPathKey(changedSource.path)]})}>暂不刷新</button>
+  </div>}
   <div className="line actions">
    <strong className="clip" title={"当前操作对象为"+areaLabel[area]}>{areaLabel[area]} · 已选 {Object.keys(choice.cells).length?[count>Object.keys(choice.cells).length?num(count-Object.keys(choice.cells).length)+" 整行":"",num(Object.values(choice.cells).reduce((n,a)=>n+a.length,0))+" 格"].filter(Boolean).join(" + "):num(count)+" 行"}</strong>
    {!!count&&<button className="icon" title="清空当前选择" onClick={()=>select(clearChoice())}><X/></button>}
@@ -485,9 +514,12 @@ function Workbench({library,manage,reload}:{library:string;manage:()=>void;reloa
       <p>{!query.linkedCell?"点击主表列头筛选行，点击单元格自动查找其他表中的对应列。":"列名不一致时，可点上方目标列按钮手动指定一列或多列。也可以切换为包含匹配。"}</p>
      </div>:
      !stats.roots.length&&!running&&!d.progress?<div className="center">
-      <FolderPlus/><h2>添加表格文件夹</h2>
-      <p>选择本机的 Excel 或 CSV 文件夹，索引完成后即可查找和对照。<br/>下次打开会直接使用本地索引，原表保持只读。</p>
-      <button className="primary" disabled={d.pending} onClick={()=>action(()=>d.scan(true))}><Plus/>添加文件夹</button>
+      <FolderPlus/><h2>添加查询来源</h2>
+      <p>选择本机 Excel 或 CSV 文件夹，也可加入拆分库的只读快照。<br/>两种来源可以一起搜索、左右联查和批量比对。</p>
+      <div className="line">
+       <button className="primary" disabled={d.pending} onClick={()=>action(()=>d.scan(true))}><Plus/>添加文件夹</button>
+       <button disabled={d.pending} onClick={()=>addSource()}><Database/>添加拆分库（只读）</button>
+      </div>
      </div>:<div className="center">
       <FileSearch/><h2>{running||d.waiting?"正在检索…":d.progress?"正在读取表格…":"没有匹配的记录"}</h2>
       {!running&&!d.waiting&&!d.progress&&<><p>{limited?"当前只搜 "+(scopeName||"已选工作表"):"请检查关键词和列筛选。"}{query.filters?.length?" 仍有 "+query.filters.length+" 个列筛选条件。":""}</p>
@@ -508,11 +540,12 @@ function Workbench({library,manage,reload}:{library:string;manage:()=>void;reloa
     <span className="clip">{summaryData.sources} 个来源　非空 {num(summaryData.nonEmpty)}　数值 {num(summaryData.numericCount)}
      {summaryData.byUnit.length===1?"　合计 "+num(summaryData.byUnit[0].sum)+"　平均 "+num(summaryData.byUnit[0].average)+" "+summaryData.byUnit[0].unit:
       summaryData.byUnit.length>1?"　查看 "+summaryData.byUnit.length+" 组统计":""}</span></button>:
-    <small className="clip">{area==="result"&&"单击复制 · 右键菜单 · "}拖动选区 · Shift 连选 · Ctrl 追加 · 双击打开原表</small>}
+    <small className="clip">{area==="result"&&"单击复制 · 右键菜单 · "}拖动选区 · Shift 连选 · Ctrl 追加 · 双击打开原表或快照详情</small>}
   </div>
   <footer className="line">
    <button className="bare" onClick={manage} title={library}><Database/><span className="clip">{basename(library)}</span></button>
    <button className="bare" onClick={manage}>{stats.files} 个文件 · {num(stats.rows)} 行 · {issues.length?issues.length+" 项待处理":"来源管理"}</button>
+   <button className="bare accent" disabled={d.pending||!!d.progress} title="添加只读拆分库或手动刷新快照" onClick={()=>addSource()}><Database/>拆分库</button>
    <small className="clip">{d.stamp>0&&"最近同步　"+new Date(d.stamp).toLocaleString("zh-CN",{hour12:false})}</small>
    <div className="grow"/>
    {page?.cache&&<small role="status" title={"完整查询用时 "+page.tookMs+" ms"}>{{hit:"Redis 命中",stored:"已缓存到 Redis",large:"结果页过大 · SQLite",offline:"Redis 不可用 · SQLite",busy:"SQLite"}[page.cache]}</small>}
@@ -635,4 +668,4 @@ function Collect({selection,expanded,args,names,lists,close,save}:{selection:Cho
   </div>
  </Modal>
 }
-createRoot(document.getElementById("root")!).render(<Desktops><SearchDesk/></Desktops>)
+createRoot(document.getElementById("root")!).render(<SearchDesk/>)

@@ -4,16 +4,17 @@ import {invoke} from '@tauri-apps/api/core'
 import {listen} from '@tauri-apps/api/event'
 import {Welcome,Modal} from './Chrome'
 import {SheetEditor} from './SheetEditor'
-import {engine,num,basename} from './data'
+import {engine,num,basename,isSplitSource,type Root} from './data'
+import type {OpenSplitSource} from './SplitSource'
 import {Acceleration} from './Acceleration'
 import {Diagnostics} from './Diagnostics'
 import './settings.css'
 
-type Props={library:string|null|undefined,close:()=>void,onLibrary:(path:string|null)=>void,onRefresh:()=>void}
+type Props={addSource:OpenSplitSource,library:string|null|undefined,close:()=>void,onLibrary:(path:string|null)=>void,onRefresh:()=>void}
 type Options={startup:boolean,watch:boolean,minutes:number,backupDir:string|null,backupKeep:number,backupDays:number,hotkey:boolean,shortcut:string,tray:boolean,suite:string}
 type Info={settings:Options,encrypted:boolean,portable:boolean,size:number,main:number,free:number,compactIndex:boolean,warning:string}
-type Folder={id:number,path:string,enabled:boolean,state:string,lastScanMs:number,files:number,rows:number,error:string}
-type Doc={id:number,workspaceId:number,file:string,path:string,state:string,rows:number,lastGoodMs:number,error:string,blocks:{sheet:string,block:string,warnings:string[]}[]}
+type Folder=Root&{enabled:boolean,state:string,lastScanMs:number,files:number,rows:number,error:string}
+type Doc={splitSource?:boolean,id:number,workspaceId:number,file:string,path:string,state:string,rows:number,lastGoodMs:number,error:string,blocks:{sheet:string,block:string,warnings:string[]}[]}
 type Health={roots:Folder[],files:Doc[]}
 type Mode='new'|'unlock'|'rekey'|'restore'|'private'
 type Opened={path:string,protected?:boolean,name:string}
@@ -57,7 +58,7 @@ function PrivateView({rows,close}:{rows:Row[],close:()=>void}){
   {shown.length>max&&<button onClick={()=>more(max+120)}>继续查看</button>}
  </div></Modal>
 }
-export function Settings({library,close,onLibrary,onRefresh}:Props){
+export function Settings({library,close,onLibrary,onRefresh,addSource}:Props){
  const [tab,pick]=useState(0),[id,folder]=useState(0),[status,filter]=useState(''),[q,query]=useState(''),[max,limit]=useState(60)
  const [busy,wait]=useState(''),[error,fail]=useState(''),[note,tip]=useState(''),[title,name]=useState('')
  const [info,set]=useState<Info>(),[health,list]=useState<Health>({roots:[],files:[]}),[keepHistory,keep]=useState(false)
@@ -108,6 +109,10 @@ export function Settings({library,close,onLibrary,onRefresh}:Props){
  function apply(job:()=>Promise<unknown>,message='已更新'){
    perform('正在处理…',async()=>{await job();await reload();onRefresh();tip(message)})
  }
+ const splitSource=(path?:string)=>addSource(path,()=>perform('读取来源…',async()=>{
+   await reload();tip('只读快照已保存，可在工作表树中勾选或用于左右联查。')
+ }))
+ const hasFolders=health.roots.some(r=>!isSplitSource(r)&&r.enabled)
  const check=(key:'startup'|'watch'|'hotkey'|'tray',label:string)=><label><input type="checkbox" checked={!!opt?.[key]} onChange={e=>change({[key]:e.target.checked})}/>{label}</label>
  const visible=health.files.filter(d=>(!id||d.workspaceId===id)&&(!status||state(d)===status)&&d.path.toLowerCase().includes(q.toLowerCase()))
  const line=(label:string,children:ReactNode)=><div className="pref-line"><b>{label}</b><div>{children}</div></div>
@@ -131,24 +136,35 @@ export function Settings({library,close,onLibrary,onRefresh}:Props){
   </div>,
   <div className="health">
    <div className="line"><button className="primary" onClick={()=>apply(()=>invoke('scan',{add:true}),'来源已刷新')}><FolderPlus/>添加文件夹</button>
-    <button onClick={()=>apply(()=>invoke('scan',{add:false}))}><RefreshCw/>增量同步</button>
-    <button onClick={()=>request('将重新解析全部启用的来源文件，保留图钉、收集和已保存的规则。',()=>apply(()=>engine('rebuild')))}>强制重建</button>
+    <button onClick={()=>splitSource()}><Database/>添加拆分库（只读）</button>
+    <button disabled={!hasFolders} onClick={()=>apply(()=>invoke('scan',{add:false}))}><RefreshCw/>增量同步</button>
+    <button disabled={!hasFolders} onClick={()=>request('将重新解析启用的文件夹，保留拆分库快照、图钉、收集和已保存的规则。',()=>apply(()=>engine('rebuild')))}>强制重建</button>
     <button onClick={()=>perform('正在转换…',async()=>{const p=await admin<{path:string,source:string}|null>('convert');if(p)tip('源文件 '+p.source+' 已另存为 '+p.path)})}>用 WPS 转换 .et</button>
    </div>
-   {health.roots.map(r=><div key={r.id} className="root-row"><div className="grow"><div className="clip" title={r.path}><b>{r.path}</b></div><small>{r.enabled?(r.state==='online'?'启用':'离线或异常'):'已停用'} · {r.files} 个文件 · {num(r.rows)} 行 · {date(r.lastScanMs)}</small>{r.error&&<div className="warn">{r.error}</div>}</div>
-    <button onClick={()=>apply(async()=>{await engine('toggle',{id:r.id,enabled:!r.enabled});if(!r.enabled)await invoke('scan',{add:false})})}>{r.enabled?'停用':'启用'}</button>
-    <button onClick={()=>apply(()=>engine('relocate',{id:r.id}))}>重定位</button>
-    <button className="icon" title="移除来源" onClick={()=>request('移除 '+r.path+' 的 '+r.files+' 个文件、'+num(r.rows)+' 行索引？原表、图钉和收集快照都会保留。',()=>apply(async()=>{await invoke('remove_root',{id:r.id});folder(0)}))}><Trash2/></button></div>)}
+   {health.roots.some(isSplitSource)&&<p>拆分库只保留手动刷新时的快照。文件夹同步和强制重建不会刷新快照。</p>}
+   {health.roots.map(r=>{
+    const split=isSplitSource(r)
+    const message=split?'移除 '+r.path+' 的 '+num(r.rows)+' 行查询快照？拆分库、图钉和收集记录都会保留。'
+      :'移除 '+r.path+' 的 '+r.files+' 个文件、'+num(r.rows)+' 行索引？原表、图钉和收集快照都会保留。'
+    return <div key={r.id} className="root-row"><div className="grow">
+     <div className="clip" title={r.path}><b>{split?'拆分库（只读） · '+basename(r.path):r.path}</b></div>
+     {split&&<div className="clip" title={r.path}>{r.path}</div>}
+     <small>{r.enabled?(r.state==='online'?'启用':'离线或异常'):'已停用'} · {!split&&r.files+' 个文件 · '}{num(r.rows)} 行 · {split&&'快照 '}{date(r.lastScanMs)}</small>
+     {r.error&&<div className="warn">{r.error}</div>}</div>
+     <button onClick={()=>apply(async()=>{await engine('toggle',{id:r.id,enabled:!r.enabled});if(!split&&!r.enabled)await invoke('scan',{add:false})})}>{r.enabled?'停用':'启用'}</button>
+     {split?<button disabled={!r.enabled} onClick={()=>splitSource(r.path)}>刷新快照</button>:<button onClick={()=>apply(()=>engine('relocate',{id:r.id}))}>重定位</button>}
+     <button className="icon" title="移除来源" onClick={()=>request(message,()=>apply(async()=>{await invoke('remove_root',{id:r.id});folder(0)}))}><Trash2/></button></div>
+   })}
    <div className="line filters">
-    <select aria-label="文件夹" value={id} onChange={e=>folder(+e.target.value)}><option value={0}>全部文件夹</option>{health.roots.map(r=><option key={r.id} value={r.id}>{basename(r.path)}</option>)}</select>
+    <select aria-label="文件夹" value={id} onChange={e=>folder(+e.target.value)}><option value={0}>全部来源</option>{health.roots.map(r=><option key={r.id} value={r.id}>{isSplitSource(r)&&"只读 · "}{basename(r.path)}</option>)}</select>
     <select aria-label="文件状态" value={status} onChange={e=>filter(e.target.value)}><option value="">全部状态</option>{Object.keys(statuses).map(k=><option key={k} value={k}>{statuses[k]} · {health.files.filter(d=>state(d)===k).length}</option>)}</select>
     <input className="grow" value={q} placeholder="查找文件或路径" onChange={e=>query(e.target.value)}/><small>{visible.length} 个</small>
    </div>
-   {!visible.length&&<p>{health.roots.length?'未找到符合条件的文件。':'先添加存放 Excel 或 CSV 的文件夹。子目录也会一起扫描。'}</p>}
+   {!visible.length&&<p>{health.roots.length?'未找到符合条件的文件。':'可添加存放 Excel 或 CSV 的文件夹，也可单独加入拆分库的只读快照。'}</p>}
    {visible.slice(0,max).map(d=><div className="file-row" key={d.id}>
      <div className="line"><FileSpreadsheet/><b className="clip grow" title={d.path}>{d.file}</b><span className={state(d)==='ok'?'accent':'warn'}>{statuses[state(d)]||d.state}</span>
-     <button title="强制重读此文件" onClick={()=>apply(()=>engine('retry',{fileId:d.id}))}><RotateCw/>重试</button>
-     {d.state==='protected'?<button disabled={!/\.xlsx$/i.test(d.file)} onClick={()=>{file(d.id);dialog('private',d.file)}}>临时查阅</button>:<button disabled={d.state==='missing'} onClick={()=>edit(d)}>修正表头</button>}</div>
+     {isSplitSource(d)?<small>只读快照</small>:<><button title="强制重读此文件" onClick={()=>apply(()=>engine('retry',{fileId:d.id}))}><RotateCw/>重试</button>
+     {d.state==='protected'?<button disabled={!/\.xlsx$/i.test(d.file)} onClick={()=>{file(d.id);dialog('private',d.file)}}>临时查阅</button>:<button disabled={d.state==='missing'} onClick={()=>edit(d)}>修正表头</button>}</>}</div>
      <small>{d.blocks.length} 个表块 · {num(d.rows)} 行 · 上次成功读取 {date(d.lastGoodMs)}</small>
      {d.error&&<div className="warn">{d.error}</div>}
      {d.blocks.map(b=>b.warnings?.length?<div key={b.sheet+b.block} className="warn">{b.sheet} / {b.block} · {b.warnings.join('，')}</div>:null)}

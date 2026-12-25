@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     fs,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::Mutex,
@@ -24,6 +24,7 @@ fn err(e: impl std::fmt::Display) -> String {
 pub(super) struct SplitState {
     session: Mutex<Session>,
     control: Mutex<Control>,
+    source_control: Mutex<Control>,
 }
 
 #[derive(Default)]
@@ -265,13 +266,26 @@ impl Drop for ChildGuard {
 }
 
 fn call(
-    mut command: Command,
+    command: Command,
     control: &Mutex<Control>,
     op: &str,
     args: &Value,
     progress: impl Fn(&str),
 ) -> Reply<Value> {
     *control.lock().map_err(|_| BUSY)? = Control::default();
+    call_stream(command, control, op, args, progress, &mut |_| {
+        Err(BAD_REPLY.into())
+    })
+}
+
+fn call_stream(
+    mut command: Command,
+    control: &Mutex<Control>,
+    op: &str,
+    args: &Value,
+    progress: impl Fn(&str),
+    accept: &mut dyn FnMut(Value) -> Reply<()>,
+) -> Reply<Value> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -299,12 +313,42 @@ fn call(
     let response = (|| {
         let output = child.0.stdout.take().ok_or(BAD_REPLY)?;
         let mut result = None;
-        for line in BufReader::new(output).lines() {
-            let frame: Value = serde_json::from_str(&line.map_err(err)?).map_err(|_| BAD_REPLY)?;
+        let mut reader = BufReader::new(output);
+        let mut line = String::new();
+        let mut rejected = None;
+        let streaming = op == "query_source";
+        loop {
+            line.clear();
+            // Bound the snapshot protocol but keep legacy lookup/export responses intact.
+            let size = if streaming {
+                (&mut reader).take(2 * 1024 * 1024 + 3).read_line(&mut line)
+            } else {
+                reader.read_line(&mut line)
+            }
+            .map_err(err)?;
+            if size == 0 {
+                break;
+            }
+            if streaming {
+                if size > 2 * 1024 * 1024 + 2 {
+                    return Err(BAD_REPLY.to_string());
+                }
+                // Let the read-only worker close and clean its scratch directory on
+                // normal cancellation and on a rejected chunk (e.g. disk full).
+                if control.lock().map_err(|_| BUSY)?.cancelled {
+                    continue;
+                }
+            }
+            let frame: Value = serde_json::from_str(&line).map_err(|_| BAD_REPLY)?;
             if result.is_some() || frame.as_object().is_none_or(|map| map.len() != 1) {
                 return Err(BAD_REPLY.to_string());
             }
-            if let Some(text) = frame["progress"].as_str() {
+            if streaming && (frame.get("source").is_some() || frame.get("chunk").is_some()) {
+                if let Err(e) = accept(frame) {
+                    rejected = Some(e);
+                    control.lock().map_err(|_| BUSY)?.cancel();
+                }
+            } else if let Some(text) = frame["progress"].as_str() {
                 progress(text);
             } else if let Some(error) = frame["error"].as_str() {
                 result = Some(Err(error.to_string()));
@@ -315,6 +359,12 @@ fn call(
             }
         }
         let status = child.0.wait().map_err(err)?;
+        if let Some(e) = rejected {
+            return Err(e);
+        }
+        if streaming && control.lock().map_err(|_| BUSY)?.cancelled {
+            return Err("已取消读取拆分库，原快照未变".into());
+        }
         match result {
             Some(Err(msg)) => Err(msg),
             Some(Ok(data)) if status.success() => Ok(data),
@@ -323,6 +373,38 @@ fn call(
     })();
     control.lock().map_err(|_| BUSY)?.input.take();
     response
+}
+
+// This command can only read a native pick or the default splitter database.
+// It cannot mount it, convey a file list, execute SQL or grant write access.
+fn check_source(access: &Access, db: &Path) -> Reply<()> {
+    if !db.is_absolute()
+        || !extension_in(db, &["duckdb"])
+        || !(access.allows("lookup", db) || access.allows("db", db))
+    {
+        return Err("请在快速查询中重新选择要只读联查的拆分库".into());
+    }
+    if !db.is_file() {
+        return Err("找不到拆分库，请检查文件位置。已有快照仍可查询".into());
+    }
+    Ok(())
+}
+
+fn read_query_source(
+    command: Command,
+    control: &Mutex<Control>,
+    path: &Path,
+    accept: &mut dyn FnMut(Value) -> Reply<()>,
+) -> Reply<usize> {
+    let result = call_stream(
+        command,
+        control,
+        "query_source",
+        &json!({"db":path}),
+        |_| {},
+        accept,
+    )?;
+    usize::try_from(result["rows"].as_u64().ok_or(BAD_REPLY)?).map_err(err)
 }
 
 #[cfg(windows)]
@@ -373,7 +455,7 @@ pub(super) async fn split_pick(app: AppHandle, kind: String) -> Reply<Vec<PathBu
             _ => {
                 let (title, extensions): (&str, &[&str]) = match kind.as_str() {
                     "open" => ("打开正式拆分库", &["duckdb"]),
-                    "lookup" => ("临时只读查看拆分库", &["duckdb"]),
+                    "lookup" => ("选择只读拆分库", &["duckdb"]),
                     "json" => ("选择客户或分区配置", &["json"]),
                     "migrate" => ("选择旧版拆分 SQLite 库", &["sqlite3", "sqlite", "db"]),
                     _ => return Err(DENIED.into()),
@@ -401,6 +483,44 @@ pub(super) async fn split_cancel(app: AppHandle) -> Reply<()> {
     let state = app.state::<SplitState>();
     state.control.lock().map_err(|_| BUSY)?.cancel();
     Ok(())
+}
+
+#[cfg(windows)]
+#[tauri::command]
+pub(super) async fn cancel_split_source(app: AppHandle) -> Reply<()> {
+    let state = app.state::<SplitState>();
+    state.source_control.lock().map_err(|_| BUSY)?.cancel();
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tauri::command]
+pub(super) async fn index_split_source(
+    app: AppHandle,
+    db: PathBuf,
+    db_id: String,
+) -> Reply<eqs_core::engine::Stats> {
+    super::worker(move || {
+        let state = app.state::<SplitState>();
+        let _session = state.session.try_lock().map_err(|_| BUSY)?;
+        *state.source_control.lock().map_err(|_| BUSY)? = Control::default();
+        check_source(&Access::load(&data_dir(&app)?)?, &db)?;
+        let resources = app.path().resource_dir().map_err(err)?.join("splitter");
+        let mut command = Command::new(resources.join("eqs-split.exe"));
+        command.current_dir(&resources);
+        super::with_db(&app, true, |library| {
+            eqs_core::engine::index_split_source(
+                library,
+                &db_id,
+                &db,
+                |accept| read_query_source(command, &state.source_control, &db, accept),
+                |done, total| {
+                    let _ = app.emit("split-source-progress", json!({"done":done,"total":total}));
+                },
+            )
+        })
+    })
+    .await
 }
 
 #[cfg(windows)]
@@ -462,6 +582,7 @@ mod tests {
         let mut session = state.session.lock().unwrap();
         assert!(state.session.try_lock().is_err());
         assert!(state.control.try_lock().is_ok());
+        assert!(state.source_control.try_lock().is_ok());
         for path in [&custom, &other, &file, &extra] {
             fs::write(path, []).unwrap();
         }
@@ -477,7 +598,13 @@ mod tests {
             .picked(&mut access, "lookup", std::slice::from_ref(&other))
             .unwrap();
         let access = Access::load(root).unwrap();
+        assert!(check_source(&access, &file).is_err());
+        assert!(check_source(&access, &root.join("未选.duckdb")).is_err());
         for db in [&custom, &other] {
+            check_source(&access, db).unwrap();
+            assert!(session
+                .check(&access, "query_source", &json!({"db":db}))
+                .is_err());
             session
                 .check(
                     &access,
@@ -581,6 +708,170 @@ if sys.stdin.buffer.readline() == b'cancel\n':
         .is_err());
     }
 
+    fn worker_command(resources: &Path) -> Command {
+        let mut command = if cfg!(windows) {
+            Command::new(resources.join("eqs-split.exe"))
+        } else {
+            let mut cmd = Command::new(std::env::var_os("EQS_SPLIT_PYTHON").unwrap());
+            cmd.arg(resources.join("worker.py"));
+            cmd
+        };
+        command.current_dir(resources);
+        command
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(windows),
+        ignore = "set EQS_SPLIT_PYTHON to the interpreter with splitter dependencies"
+    )]
+    fn query_source_links_both_directions_without_mutating_splitter() -> Reply<()> {
+        use eqs_core::{engine, parser};
+        let project = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let resources = project.join(if cfg!(windows) {
+            "splitter-runtime"
+        } else {
+            "../splitter"
+        });
+        let samples = project
+            .join("../samples/09_双工作台隔离")
+            .canonicalize()
+            .map_err(err)?;
+        let tmp = tempfile::tempdir().map_err(err)?;
+        let db = tmp.path().join("查询.db");
+        let source = tmp.path().join("正式 业务.duckdb");
+        let state = SplitState::default();
+        let worker = |op: &str, args: Value| {
+            call(
+                worker_command(&resources),
+                &state.control,
+                op,
+                &args,
+                |_| {},
+            )
+        };
+        worker("create", json!({"db":source}))?;
+        let formal = samples.join("正式拆分/正式拆分.xlsx");
+        let import = |file: &Path| worker("import", json!({"db":source,"files":[file]}));
+        assert_eq!(import(&formal)?["rows"], 2);
+        let before = fs::read(&source).map_err(err)?;
+        let stamp = || fs::metadata(&source).and_then(|v| v.modified()).unwrap();
+        let before_stamp = stamp();
+        engine::init(&db)?;
+        assert_eq!(
+            engine::sync(&db, Some(&samples.join("仅查询")), |_, _, _| {})?.rows,
+            1
+        );
+        let db_id = engine::command(&db, "get", json!({}))?["dbId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let refresh = |stop: bool| {
+            *state.source_control.lock().unwrap() = Control::default();
+            engine::index_split_source(
+                &db,
+                &db_id,
+                &source,
+                |accept| {
+                    read_query_source(
+                        worker_command(&resources),
+                        &state.source_control,
+                        &source,
+                        accept,
+                    )
+                },
+                |done, _| {
+                    if stop && done > 0 {
+                        state.source_control.lock().unwrap().cancel()
+                    }
+                },
+            )
+        };
+        let result = refresh(false)?;
+        assert_eq!(result.rows, 3);
+        let split_id = result.roots.iter().find(|s| s.split_source).unwrap().id;
+        let catalog = engine::command(&db, "catalog", json!({}))?;
+        assert_eq!(catalog.as_array().unwrap().len(), 2);
+        assert_eq!(catalog[1]["splitSource"], true);
+        let editor = parser::command(&db, "files", json!({}))?;
+        assert_eq!(editor.as_array().unwrap().len(), 1);
+        assert!(parser::command(&db, "preview", json!({"path":catalog[1]["path"]})).is_err());
+        for (left, right) in [(&catalog[0], &catalog[1]), (&catalog[1], &catalog[0])] {
+            let found = engine::command(
+                &db,
+                "search",
+                json!({"linkedCell":{"source":left,
+                "column":"客户名称","value":"示例青禾科技","matchMode":"exact"}}),
+            )?;
+            assert_eq!(found["total"], 1);
+            assert_eq!(found["items"][0]["fileId"], right["fileId"]);
+            let mut args = json!({"source":left,"target":right});
+            args["source"]["column"] = "客户名称".into();
+            args["target"]["column"] = "客户名称".into();
+            let compared = engine::command(&db, "align", args)?;
+            assert_eq!(compared["one"], 1);
+            assert_eq!(
+                compared["items"].as_array().unwrap().len() as u64,
+                left["rows"].as_u64().unwrap()
+            );
+        }
+        let search = |q: &str| engine::search(&db, q, 0, 20).unwrap().items;
+        assert_eq!(search("示例青禾科技").len(), 2);
+        assert_eq!(search("TEMP-999").len(), 1);
+        assert_eq!(
+            worker(
+                "lookup",
+                json!({"db":source,"q":"TEMP-999","field":"","offset":0,"limit":10})
+            )?["total"],
+            0
+        );
+        assert_eq!(stamp(), before_stamp);
+        assert_eq!(fs::read(&source).unwrap(), before);
+        // Only an explicit formal import can change the source. Never follow
+        // it automatically, even on relaunch, ordinary sync or failed refresh.
+        let edited = tmp.path().join("正式新版.xlsx");
+        let mut wb = rust_xlsxwriter::Workbook::new();
+        let sheet = wb.add_worksheet();
+        sheet
+            .write_row(
+                0,
+                0,
+                ["年", "月", "日", "客户名称", "分区", "合同编号", "金额"],
+            )
+            .unwrap();
+        sheet
+            .write_row(
+                1,
+                0,
+                [
+                    "2026",
+                    "2",
+                    "10",
+                    "示例新客户",
+                    "华东区",
+                    "UPDATE-001",
+                    "36",
+                ],
+            )
+            .unwrap();
+        wb.save(&edited).unwrap();
+        assert_eq!(import(&edited)?["rows"], 1);
+        let after = fs::read(&source).unwrap();
+        engine::init(&db)?;
+        engine::sync(&db, None, |_, _, _| {})?;
+        assert!(refresh(true).is_err());
+        assert_eq!(search("FORMAL-001").len(), 1);
+        assert!(search("UPDATE-001").is_empty());
+        assert_eq!(refresh(false)?.rows, 2);
+        assert_eq!(search("UPDATE-001").len(), 1);
+        assert!(search("FORMAL-001").is_empty());
+        assert_eq!(engine::remove(&db, split_id)?.rows, 1);
+        assert_eq!(search("TEMP-999").len(), 1);
+        assert_eq!(fs::read(&source).unwrap(), after);
+        assert!(!source.with_extension("duckdb.wal").exists());
+        Ok(())
+    }
+
     // Each bridge call starts a fresh worker just like the release build. This
     // exercises UTF-8 filenames and verifies the preview stamp across processes.
     #[test]
@@ -597,14 +888,7 @@ if sys.stdin.buffer.readline() == b'cancel\n':
         };
         let control = Mutex::new(Control::default());
         let run = |op: &str, args: Value| {
-            let mut command = if cfg!(windows) {
-                Command::new(resources.join("eqs-split.exe"))
-            } else {
-                let mut cmd = Command::new(std::env::var_os("EQS_SPLIT_PYTHON").unwrap());
-                cmd.arg(resources.join("worker.py"));
-                cmd
-            };
-            command.current_dir(&resources);
+            let command = worker_command(&resources);
             call(command, &control, op, &args, |_| {}).unwrap()
         };
         let tmp = tempfile::tempdir().unwrap();

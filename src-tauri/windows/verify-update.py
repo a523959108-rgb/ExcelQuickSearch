@@ -14,8 +14,8 @@ import winreg
 
 ROOT = Path(__file__).resolve().parents[1]
 KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\ExcelQuickSearch Beta"
-PREVIOUS_VERSION = "0.5.0-beta.3"
-PREVIOUS_SHA256 = "e771ba6b5bece909954e03386512d760a3c84e60393e4b06d42d77dc0b2680b1"
+PREVIOUS_VERSION = "0.6.0-beta.1"
+PREVIOUS_SHA256 = "b0927c6d2dae64251f72a0df106738513918cdd94159993a435d996211d41723"
 
 
 def registered(name):
@@ -210,6 +210,9 @@ def main():
         page = split_request(worker, "lookup", db, q="", field="", offset=0, limit=1)
         assert page["total"] == count, f"Unexpected split records after update in {db}"
     print("Installed worker reopened standalone (32 rows) and Beta (0 rows) DuckDBs independently")
+
+    assert split_request(worker, "query_source", standalone) == {"rows": 32}
+    check_preserved(originals, "Read-only query snapshot")
 
     simulate_version("999.0.0")
     downgrade = subprocess.run([setup, "/S", "/UPDATE"], timeout=30)

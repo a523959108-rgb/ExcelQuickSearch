@@ -6,7 +6,7 @@ import {Alignment} from "./Alignment"
 import {FieldAdvice} from "./FieldAdvice"
 import {LookupSource} from "./LookupSource"
 import {scopedCatalog} from "./PrimaryDialog"
-import {distinct,engine,getValue,num,type Source,type View,type Query,type UI,type Lookup,type BlockRef,type Patch,type Hit,type Page} from "./data"
+import {isSplitSource,distinct,engine,getValue,num,type Source,type View,type Query,type UI,type Lookup,type BlockRef,type Patch,type Hit,type Page} from "./data"
 import "./LinkedLookup.css"
 
 // Keep explicit checkboxes in sync with Rust query::fold (width and case).
@@ -29,12 +29,13 @@ type Props={
  notify:(s:string)=>void;problem:(s:string)=>void
  change:(q:Query,next:Lookup)=>void
 }
-export function LookupHeading({lookup,query,exit}:{lookup:Lookup;query:Query;exit:()=>void}){
+export function LookupHeading({lookup,query,catalog,exit}:{catalog:Source[];lookup:Lookup;query:Query;exit:()=>void}){
  const cell=query.linkedCell
+ const source=cell&&catalog.find(s=>blockId(s)===blockId(cell.source))
  return <>
   <div className="line grow linked-heading">
    <strong className="line accent"><SquareSplitHorizontal/>左右联查</strong>
-   {cell?<><small className="clip" title={cell.source.sheet}>{cell.source.sheet} · 第 {lookup.selected?.row} 行</small>
+   {cell?<><small className="clip" title={cell.source.sheet}>{cell.source.sheet} · {source&&isSplitSource(source)?"序号 "+lookup.selected?.row:"第 "+lookup.selected?.row+" 行"}</small>
     <strong className="clip" title={cell.column}>{cell.column}</strong><ArrowRight/>
     <span className="clip grow" title={cell.value}>{cell.value}</span></>
     :<span className="clip">选择主表，点击左侧单元格查找其他工作表中的相关记录</span>}
@@ -102,7 +103,7 @@ export function LookupTools({lookup,query,catalog,page,change,pref,patch,revisio
   <small className="clip grow linked-preview" title={description}>{description}</small>
   <button disabled={!source||!targets.length||revision===undefined} title="按主表筛选范围逐行对齐目标表" onClick={()=>show("align")}><SquareSplitHorizontal/>批量比对</button>
   {dialog==="align"&&source&&targets.length>0&&revision!==undefined&&<Alignment key={revision} {...{source,targets,lookup,query,pref,patch,revision,close}}/>}
-  {dialog==="targets"&&<TargetDialog {...{others,query,lookup,page,close}} apply={blocks=>apply({...lookup,blocks})}/>}
+  {dialog==="targets"&&<TargetDialog {...{others,query,lookup,source,page,close}} apply={blocks=>apply({...lookup,blocks})}/>}
   {dialog==="preset"&&<PresetDialog {...{source,lookup,targets,query,catalog,pref,patch,change,notify,close}}/>}
   {dialog==="fields"&&<Modal title={"选择「"+column+"」对应的目标列"} close={close}>
    <p>自动匹配同名列和同一对象的编码、名称对应列。手动指定后只查勾选的列，本次联查会按主表字段记住选择。</p>
@@ -134,9 +135,9 @@ export function LookupPane({lookup,query,catalog,pref,patch,revision,change,noti
  const options=useMemo(()=>{
   const titles=new Map<string,number>()
   const rows=catalog.map(s=>{
-   const label=s.file+" / "+s.sheet+" · "+s.block
-   titles.set(label,(titles.get(label)??0)+1)
-   return {id:blockId(s),src:s,label}
+   const title=label(s)
+   titles.set(title,(titles.get(title)??0)+1)
+   return {id:blockId(s),src:s,label:title}
   })
   return rows.map(s=>({...s,label:s.label+(titles.get(s.label)!>1?" · "+s.src.path:"")}))
  },[catalog])

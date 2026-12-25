@@ -3,7 +3,7 @@ import {Pin, PanelTop, PanelRight, Maximize2, Minimize2, LayoutGrid, Table, List
 import {Modal} from "./Chrome"
 import {Text,Tick,Pick} from "./Control"
 import {Results,type Board} from "./Results"
-import {engine,copyText,getValue,unitName,distinct,address,type Compare,type Hit,type Area,type Kind,type Patch,type UI,type Page} from "./data"
+import {sheetLabel,splitOrdinal,isSplitSource,engine,copyText,getValue,unitName,distinct,address,type Compare,type Hit,type Area,type Kind,type Patch,type UI,type Page} from "./data"
 
 const places={top:"顶部停靠",right:"右侧分屏",full:"全屏对照",fold:"折叠"}
 export const areaLabel={pin:"图钉",collection:"收集",result:"结果"}
@@ -12,11 +12,11 @@ export type OpenSource=(hit:Hit,area:Area,suite?:"excel"|"wps"|"system"|"folder"
 export function Detail({hit,area,close,open,pin,collect,edit,keys,problem,notify,refresh}:Basic&{
  hit:Hit;area:Area;open:OpenSource;pin:()=>void;collect:()=>void;edit:()=>void;keys:()=>void;refresh:()=>void
 }){
- const snapshot=area!=="result"
+ const snapshot=area!=="result",split=isSplitSource(hit)
  const [note,set]=useState(hit.note),[group,type]=useState(hit.groupName)
  const [error,fail]=useState("")
  const [suite,pick]=useState("")
- const location=hit.path+" / "+hit.sheet+" · "+hit.block+" · "+address(hit)
+ const location=hit.path+" / "+sheetLabel(hit)+" · "+address(hit)
  const copy=(value:string)=>copyText(value).then(()=>{close();notify("已复制到剪贴板")}).catch(e=>fail(String(e)))
  const metadata=hit.meta??{}
  async function save(){
@@ -25,17 +25,17 @@ export function Detail({hit,area,close,open,pin,collect,edit,keys,problem,notify
  return <Modal title={snapshot?areaLabel[area]+"快照":"记录详情"} close={close} drawer>
   <strong>{hit.file}</strong>
   <p className="path">{location}</p>
-  <p>原表第 {hit.row} 行　{metadata.physicalRow&&"物理起始行 "+metadata.physicalRow}　{metadata.hidden&&"原表隐藏行"}</p>
+  {split?<p>仅手动刷新。{splitOrdinal}</p>:<p>原表第 {hit.row} 行　{metadata.physicalRow&&"物理起始行 "+metadata.physicalRow}　{metadata.hidden&&"原表隐藏行"}</p>}
   {hit.stale&&<p className="warn">显示的是上次可用版本。请先核对来源。</p>}
   {hit.reasons?.length>0&&<p>命中原因　{hit.reasons.join("、")}</p>}
   {(metadata.warnings??[]).map((s:string,i:number)=><p className="warn" key={i}><AlertTriangle/> {s}</p>)}
   <div className="wrap">
-   <select value={suite} onChange={e=>pick(e.target.value)} aria-label="单次打开方式"><option value="">默认应用</option><option value="excel">Excel</option><option value="wps">WPS</option><option value="system">系统关联</option></select>
+   {!split&&<><select value={suite} onChange={e=>pick(e.target.value)} aria-label="单次打开方式"><option value="">默认应用</option><option value="excel">Excel</option><option value="wps">WPS</option><option value="system">系统关联</option></select>
    <button onClick={()=>{close();open(hit,area,suite as Parameters<OpenSource>[2]||undefined)}}><ExternalLink/>打开原表</button>
-   <button className="icon" title="打开文件夹" onClick={()=>{close();open(hit,area,"folder")}}><FolderOpen/></button>
+   <button className="icon" title="打开文件夹" onClick={()=>{close();open(hit,area,"folder")}}><FolderOpen/></button></>}
    <button className="icon" title="复制位置" onClick={()=>copy(location)}><Copy/></button>
    {!snapshot&&<><button onClick={pin}><Pin/>{hit.pinned?"查看图钉":"固定此行"}</button><button onClick={collect}><FolderPlus/>加入收集</button>
-    <button onClick={edit}><SquarePen/>修正表头</button><button onClick={keys}><KeyRound/>识别字段</button></>}
+    {!split&&<><button onClick={edit}><SquarePen/>修正表头</button><button onClick={keys}><KeyRound/>识别字段</button></>}</>}
   </div>
   {snapshot&&<div className="stack pad">
    <small>快照时间　{new Date(hit.capturedMs).toLocaleString()}</small>
@@ -108,7 +108,7 @@ function FindReplacement({before,revision,choose}:{before:Hit;revision:number;ch
   {error&&<p className="error">{error}</p>}
   {found&&<><div className="previewtable"><table><tbody>
    {found.page.items.filter(h=>h.fileId===before.fileId&&h.sheet===before.sheet).map(h=><tr key={h.id}>
-    <td>{h.block} · {address(h)}</td><td>{h.values.filter(Boolean).slice(0,5).join(" / ")}</td>
+    <td>{!isSplitSource(h)&&h.block+" · "}{address(h)}</td><td>{h.values.filter(Boolean).slice(0,5).join(" / ")}</td>
     <td><button disabled={pending} onClick={()=>choose(h)}>对照此行</button></td>
    </tr>)}
   </tbody></table></div>
@@ -210,7 +210,7 @@ export function Snapshots({board,all,group,choose,filter,onFilter,refresh,check,
     <button className="icon" title={cards?"对齐表格":"非空字段卡片"} onClick={()=>toggle(!cards)}>{cards?<Table/>:<LayoutGrid/>}</button>
     <button className="icon" title="全选筛选结果" onClick={()=>pick({ids:items.map(h=>h.id),cells:{}})}><ListChecks/></button>
     <button disabled={selected.length<2} title="比较已选记录" className="icon" onClick={()=>show("compare")}><ArrowLeftRight/></button>
-    <button disabled={!items.length} title="核对原表最新值" className="icon" onClick={()=>check(selected.length?selected:items)}><CheckCheck/></button>
+    <button disabled={!items.length} title="核对最新索引值（拆分库依据上次手动刷新）" className="icon" onClick={()=>check(selected.length?selected:items)}><CheckCheck/></button>
     <button disabled={!items.length} title="移除所选或清空分组" className="icon" onClick={()=>show("clear")}><Trash2/></button>
    </div>
    <div className="pinbody">{items.length?<Results {...board} cards={cards} drop={reorder} remove={h=>void run("delete",{ids:[h.id]})}/>:<p>清单为空。可从查询结果选择行或单元格，再点「收集」。</p>}</div>

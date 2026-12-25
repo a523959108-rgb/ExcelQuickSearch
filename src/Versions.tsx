@@ -3,7 +3,7 @@ import {listen} from "@tauri-apps/api/event"
 import {useState,useRef,useMemo,useEffect} from "react"
 import {ArrowDown,ArrowUp,ArrowLeft,ChevronLeft,ChevronRight,GitCompareArrows,Copy,FileSpreadsheet,Clock3,X,Search,RefreshCw,ChevronDown,LockKeyhole} from "lucide-react"
 import {useVirtualizer} from "@tanstack/react-virtual"
-import {engine,num,distinct,copyTable,type SheetRef} from "./data"
+import {isSplitSource,engine,num,distinct,copyTable,type SheetRef} from "./data"
 import {VersionGrid,VersionTimelineButton,type VersionSource as Source,type VersionPage,type Coverage} from "./VersionGrid"
 import "./Versions.css"
 
@@ -487,8 +487,9 @@ export function Versions({dbId,revision,scope,close,sync,syncing}:Props){
   let live=true
   load(undefined);fail("")
   active.current=session
-  engine<Source[]>("version_catalog",{dbId,revision,session,includeHidden:true}).then(data=>{
+  engine<Source[]>("version_catalog",{dbId,revision,session,includeHidden:true}).then(entries=>{
    if(!live)return
+   const data=entries.filter(s=>!isSplitSource(s))
    const byId=new Map(data.map(s=>[id(s),s]))
    if(plan){
     const sources=ordered(plan.sources.flatMap(s=>byId.get(id(s))??[]),plan.order)

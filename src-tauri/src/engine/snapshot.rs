@@ -96,9 +96,22 @@ fn add(c: &Connection, a: &Value) -> Fallible<Value> {
     for h in hits {
         check(task)?;
         let mut d = dedup(c, &h)?;
-        let old=c.query_row("SELECT id,projection_json,row_digest,schema_hash FROM snapshots
-           WHERE kind=?1 AND group_name=?2 AND path_key=?3 AND sheet_name=?4 AND block_key=?5 AND dedup_key=?6",
-           params![kind,group,key(&h.path),h.sheet,h.block,d],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?))).optional()?;
+        let old = c
+            .query_row(
+                "SELECT id,projection_json,row_digest,schema_hash FROM snapshots
+           WHERE kind=?1 AND group_name=?2 AND path_key=(SELECT path_key FROM files WHERE id=?3)
+           AND sheet_name=?4 AND block_key=?5 AND dedup_key=?6",
+                params![kind, group, h.file_id, h.sheet, h.block, d],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
         if let Some((id, proj, digest, schema)) = old {
             if kind == "collection" && conflict == "saveCopy" {
                 let random: String = c.query_row("SELECT hex(randomblob(12))", [], |r| r.get(0))?;
@@ -156,10 +169,38 @@ fn compare(c: &Connection, h: &Hit) -> Fallible<Value> {
     if state != "ok" || signature(Path::new(&h.path)).ok() != Some((stamp, size)) {
         out["reason"] = if state == "protected" {
             "来源已加密"
+        } else if yes(&h.meta["splitSource"]) {
+            "拆分库已变化或不可用，请先刷新只读快照"
         } else {
             "来源未同步，请先重试同步"
         }
         .into();
+        return Ok(out);
+    }
+    if yes(&h.meta["splitSource"]) {
+        // A split row number is its ordinal within a snapshot, never an Excel
+        // row address or a durable record ID. Only identical content is safe.
+        let candidates = result::fetch(
+            c,
+            "a.file_id=?1 AND a.sheet_name=?2 AND a.block_key=?3 AND a.row_digest=?4
+             AND a.schema_hash=?5 ORDER BY a.excel_row_num LIMIT 2",
+            params![
+                h.file_id,
+                h.sheet,
+                h.block,
+                hash(&json!(h.values).to_string()),
+                h.schema
+            ],
+        )?;
+        if let [next] = candidates.as_slice() {
+            let moved = next.row != h.row;
+            out["moved"] = moved.into();
+            out["status"] = if moved { "moved" } else { "unchanged" }.into();
+            out["reason"] = "".into();
+            out["candidates"] = json!(candidates);
+        } else {
+            out["reason"] = "当前拆分库快照中没有唯一相同的明细，请重新查询核对".into();
+        }
         return Ok(out);
     }
     let schema=c.query_row("SELECT s.key_columns_json FROM files f JOIN sheets s ON f.active_version_id=s.version_id WHERE f.id=?1 AND s.sheet_name=?2 AND s.block_key=?3",params![h.file_id,h.sheet,h.block],|r|r.get::<_,String>(0)).optional()?;
@@ -226,7 +267,9 @@ fn refresh(c: &Connection, a: &Value) -> Fallible<()> {
     let candidate = number(&a["candidateId"])?;
     let h = read(c, "p.id=?1", [id])?.pop().ok_or("快照不存在")?;
     let report = compare(c, &h)?;
-    let manual = yes(&a["manual"]);
+    // An explicit mapping can resolve an Excel ambiguity, but a snapshot
+    // ordinal must never authorize replacing a split pin with another detail.
+    let manual = yes(&a["manual"]) && !yes(&h.meta["splitSource"]);
     if text(&report["status"]) == "unverified"
         || (!manual
             && (text(&report["status"]) == "ambiguous"

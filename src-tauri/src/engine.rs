@@ -5,6 +5,7 @@ mod query;
 pub(crate) mod redis_cache;
 mod result;
 mod snapshot;
+mod split_source;
 pub mod versions;
 use crate::parser;
 pub use manage::{exclude, load_rules, save_rules};
@@ -14,6 +15,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+pub use split_source::index_split_source;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
@@ -35,6 +37,10 @@ fn err(e: impl std::fmt::Display) -> String {
 pub struct Root {
     pub id: i64,
     pub path: String,
+    #[serde(default)]
+    pub split_source: bool,
+    #[serde(default)]
+    pub last_scan_ms: i64,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -128,11 +134,16 @@ pub fn init(db: &Path) -> Res<()> {
 }
 
 fn roots(c: &Connection) -> rusqlite::Result<Vec<Root>> {
-    let mut list = c.prepare("SELECT id,root_path FROM workspaces WHERE enabled=1 ORDER BY id")?;
+    let mut list = c.prepare(
+        "SELECT id,root_path,path_key GLOB 'eqs:split:*',ifnull(last_scan_ms,0)
+         FROM workspaces WHERE enabled=1 ORDER BY id",
+    )?;
     let items = list.query_map([], |r| {
         Ok(Root {
             id: r.get(0)?,
             path: r.get(1)?,
+            split_source: r.get(2)?,
+            last_scan_ms: r.get(3)?,
         })
     })?;
     items.collect()
@@ -211,7 +222,8 @@ fn register(c: &Connection, root: &Path) -> Fallible<()> {
         return Err("请选择本机存在的文件夹".into());
     }
     let k = key(raw);
-    let mut q = c.prepare("SELECT root_path FROM workspaces")?;
+    let mut q =
+        c.prepare("SELECT root_path FROM workspaces WHERE path_key NOT GLOB 'eqs:split:*'")?;
     for path in q.query_map([], |r| r.get::<_, String>(0))? {
         let existing = key(&path?);
         if existing == k {
@@ -417,17 +429,7 @@ fn ingest(
             if written != count || signature(path)? != (mtime, size) {
                 return Err("同步期间文件发生变动，请重试".into());
             }
-            if tx.execute("UPDATE file_versions SET state='ready',built_ms=?2 WHERE id=?1 AND state='staging'",params![v,now()])?!=1||
-        tx.execute("UPDATE files SET active_version_id=?1,state='ok',error_msg=NULL,missing_since_ms=NULL,last_attempt_ms=?2 WHERE id=?3 AND active_version_id IS ?4",params![v,now(),id,old])?!=1{return Err("来源已更新，请重试".into())}
-            if let Some(prev) = old {
-                if tx.execute(
-                    "UPDATE file_versions SET state='retired' WHERE id=?1 AND state='ready'",
-                    [prev],
-                )? != 1
-                {
-                    return Err("原版本已失效".into());
-                }
-            }
+            publish_version(&tx, id, old, v, now())?;
             if let Some(config) = rules {
                 manage::persist_rules(&tx, &k, config)?;
             }
@@ -442,8 +444,39 @@ fn ingest(
     )
 }
 
+fn publish_version(
+    tx: &rusqlite::Transaction<'_>,
+    file: i64,
+    old: Option<i64>,
+    version: i64,
+    built: i64,
+) -> Fallible<()> {
+    if tx.execute(
+        "UPDATE file_versions SET state='ready',built_ms=?2 WHERE id=?1 AND state='staging'",
+        params![version, built],
+    )? != 1
+        || tx.execute(
+            "UPDATE files SET active_version_id=?1,state='ok',error_msg=NULL,missing_since_ms=NULL,last_attempt_ms=?2
+             WHERE id=?3 AND active_version_id IS ?4",
+            params![version, built, file, old],
+        )? != 1
+    {
+        return Err("来源已更新，请重试".into());
+    }
+    if let Some(prev) = old {
+        if tx.execute(
+            "UPDATE file_versions SET state='retired' WHERE id=?1 AND state='ready'",
+            [prev],
+        )? != 1
+        {
+            return Err("原版本已失效".into());
+        }
+    }
+    Ok(())
+}
+
 fn write_chunk(
-    c: &mut Connection,
+    c: &Connection,
     sheet: i64,
     keys: &[usize],
     buffer: &mut Vec<(u32, Vec<String>, Value)>,
@@ -487,13 +520,18 @@ fn write_chunk(
             .collect::<Result<Vec<_>, _>>()?,
     };
     check(task)?;
-    let tx = c.transaction()?;
+    // Workbooks commit chunks independently. A streamed split source already
+    // owns a transaction covering its workspace, version, rows and FTS entries.
+    let tx = c
+        .is_autocommit()
+        .then(|| c.unchecked_transaction())
+        .transpose()?;
     {
-        let mut insert=tx.prepare("INSERT INTO rows(sheet_id,excel_row_num,values_json,cell_meta_json,row_digest,tokens,business_key) VALUES(?1,?2,?3,?4,?5,?6,?7)")?;
+        let mut insert=c.prepare("INSERT INTO rows(sheet_id,excel_row_num,values_json,cell_meta_json,row_digest,tokens,business_key) VALUES(?1,?2,?3,?4,?5,?6,?7)")?;
         // Legacy libraries let rows_ai index the stored token string. In the
         // compact format insert it only into FTS, in this same transaction.
-        let mut fts = crate::database::compact_index(&tx)?
-            .then(|| tx.prepare("INSERT INTO rows_fts(rowid,tokens) VALUES(?1,?2)"))
+        let mut fts = crate::database::compact_index(c)?
+            .then(|| c.prepare("INSERT INTO rows_fts(rowid,tokens) VALUES(?1,?2)"))
             .transpose()?;
         for (row, data, meta, digest, tokens, key) in ready {
             let stored = if fts.is_some() { "" } else { tokens.as_str() };
@@ -503,7 +541,9 @@ fn write_chunk(
             }
         }
     }
-    tx.commit()?;
+    if let Some(tx) = tx {
+        tx.commit()?;
+    }
     Ok(len)
 }
 
@@ -562,6 +602,9 @@ fn scan_inner(
     }
     let mut files = Vec::new();
     for w in roots(&c)? {
+        if w.split_source {
+            continue;
+        }
         let mut seen = HashSet::new();
         let mut failure = None;
         let root = Path::new(&w.path);

@@ -147,8 +147,8 @@ export function SplitDesk() {
       log(migrate?'正在迁移旧拆分库':'正在导入 '+files.length+' 份原始工作簿')
       const data=await split<Info>(migrate?'migrate':'import',migrate?{db,path:legacy}:{db,files})
       setFiles([]);setLegacy('');populate(data,true)
-      window.dispatchEvent(new Event('split-db-changed'))
-      log((migrate?'迁移':'导入')+'完成，库内共 '+num(data.rows)+' 行')
+      window.dispatchEvent(new CustomEvent('split-db-changed',{detail:db}))
+      log((migrate?'迁移':'导入')+'完成，库内共 '+num(data.rows)+' 行。快速查询中的快照需单独手动刷新。')
     })
   }
   function pickConfig(key:keyof Rules,reset=false) {

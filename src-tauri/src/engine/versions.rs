@@ -15,7 +15,8 @@ const TOO_LARGE: &str = "版本对比最多读取 50 万行、128 MiB 单元格�
 const PUBLISHED: &str = "FROM files f JOIN workspaces w ON w.id=f.workspace_id
     JOIN file_versions v ON v.id=f.active_version_id AND v.file_id=f.id
     JOIN sheets s ON s.version_id=v.id
-    WHERE w.enabled=1 AND w.state='online' AND f.state='ok' AND v.state='ready'";
+    WHERE w.enabled=1 AND w.state='online' AND f.state='ok' AND v.state='ready'
+    AND w.path_key NOT GLOB 'eqs:split:*'";
 
 fn block_range(left: u32, top: u32, right: u32, bottom: u32) -> String {
     format!(

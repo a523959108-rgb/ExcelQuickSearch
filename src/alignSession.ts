@@ -51,7 +51,7 @@ export class AlignmentSession{
   if(mode==="plain")return plain()
   const page=async(plan:Cached,reused:boolean,ranges?:string):Promise<Report>=>{
    live()
-   progress(reused?"正在读取已比对的结果…":ranges?"正在核对显卡结果…":"正在按主表行号对齐…")
+   progress(reused?"正在读取已比对的结果…":ranges?"正在核对显卡结果…":"正在按主表顺序对齐…")
    const result=await engine<Computed>("align_page",{...args,planId:plan.id,...(ranges?{ranges}:{})})
    live()
    const reason=plan.reason||result.reason||(mode==="gpu"&&result.backend!=="gpu"?"显卡结果未通过核验":undefined)

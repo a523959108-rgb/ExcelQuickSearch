@@ -274,6 +274,14 @@ pub fn locate(
         })
         .map_err(|_| "原记录已变更、离线或位置不符，请先刷新并核对快照")?;
     let path = Path::new(&file);
+    if path
+        .extension()
+        .is_some_and(|s| s.eq_ignore_ascii_case("duckdb"))
+    {
+        return Err(
+            "这是拆分库的只读快照，记录序号不对应 Excel 行号。请用「只读查拆分库」核对。".into(),
+        );
+    }
     let mt = path.metadata().map_err(|_| "找不到原表，请检查文件位置")?;
     if !path.is_absolute()
         || !mt.is_file()

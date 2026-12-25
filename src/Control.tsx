@@ -2,7 +2,7 @@ import {useState,useMemo,useRef} from "react"
 import {parseBatch,encodeBatch,inspectBatchColumns,foldBatch} from "./batchInput"
 import {Copy, Trash2, X, SquarePen, Save, Check, ListFilter, Search, ChevronDown} from "lucide-react"
 import {Modal} from "./Chrome"
-import {words,distinct,engine,copyText,copyTable,getValue,type Source,type Hit,type Scope,type Patch,type UI,type Batch,type Page,type Saved,type View,type Stats,type TableData,type CopySpec,type Alias} from "./data"
+import {isSplitSource,words,distinct,engine,copyText,copyTable,getValue,type Source,type Hit,type Scope,type Patch,type UI,type Batch,type Page,type Saved,type View,type Stats,type TableData,type CopySpec,type Alias} from "./data"
 
 export function Text({value,onChange,placeholder="",title=""}:{value:string;onChange:(s:string)=>void;placeholder?:string;title?:string}){
  return <input className="txt grow" value={value} title={title} placeholder={placeholder} onChange={e=>onChange(e.target.value)}/>
@@ -22,13 +22,13 @@ export function ScopeInput({catalog,stats,scope,apply}:Catalog&{scope:Scope;appl
  const sources=files.filter(c=>c.fileId===scope.fileId)
  return <div className="stack">
   <select aria-label="工作区" value={scope.workspaceId||""} onChange={e=>apply({workspaceId:+e.target.value||undefined})}>
-   <option value="">全部工作区</option>{stats.roots.map(r=><option key={r.id} value={r.id}>{r.path}</option>)}
+   <option value="">全部工作区</option>{stats.roots.map(r=><option key={r.id} value={r.id} disabled={r.enabled===false}>{isSplitSource(r)&&"拆分库（只读） · "}{r.path}</option>)}
   </select>
   <select aria-label="来源文件" value={scope.fileId||""} onChange={e=>apply({...scope,fileId:+e.target.value||undefined,sheet:undefined,block:undefined,sheetScope:undefined})}>
    <option value="">全部文件</option>{[...new Map(files.map(x=>[x.fileId,x.path]))].map(([id,path])=><option value={id} key={id}>{path}</option>)}
   </select>
   <Pick label="全部工作表" values={distinct(sources.map(s=>s.sheet))} value={scope.sheet} set={s=>apply({...scope,sheet:s||undefined,block:undefined})}/>
-  <Pick label="全部表块" values={distinct(sources.filter(s=>scope.sheet===s.sheet).map(c=>c.block))} value={scope.block} set={b=>apply({...scope,block:b||undefined})}/>
+  {!sources.some(isSplitSource)&&<Pick label="全部表块" values={distinct(sources.filter(s=>scope.sheet===s.sheet).map(c=>c.block))} value={scope.block} set={b=>apply({...scope,block:b||undefined})}/>}
  </div>
 }
 export const scopes=(q:Scope)=>({workspaceId:q.workspaceId,fileId:q.fileId,sheet:q.sheet,block:q.block})

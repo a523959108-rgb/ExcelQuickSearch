@@ -7,10 +7,11 @@ import {split,splitPick,type SplitLookup} from './splitApi'
 import {useEvent} from './useDesk'
 import './Desktops.css'
 import {BetaUpdates} from './BetaUpdates'
+import type {OpenSplitSource} from './SplitSource'
 
 const SplitDesk=lazy(()=>import('./SplitDesk').then(m=>({default:m.SplitDesk})))
 const modeKey='eqs.lastDesk'
-export function Desktops({children}:{children:ReactNode}){
+export function Desktops({children,addSource}:{children:ReactNode;addSource?:OpenSplitSource}){
  const [splitting,setMode]=useState(()=>localStorage.getItem(modeKey)==='split')
  const [started,start]=useState({query:!splitting,split:splitting})
  const [lookup,show]=useState(false)
@@ -35,18 +36,18 @@ export function Desktops({children}:{children:ReactNode}){
    <div className="grow"/>
    {!splitting&&working&&<small className="clip" role="status">拆分工作台 · {working}</small>}
    {splitting?<small className="line"><ShieldCheck/>仅处理本工作台正式导入的数据</small>:
-    <button className="warehouse-link" title="临时查询当前或其他拆分库，不加入索引" onClick={()=>show(true)}><FileSearch/>只读查拆分库</button>}
+    <button className="warehouse-link" title="临时查阅，或将只读快照加入快速查询" onClick={()=>show(true)}><FileSearch/>只读查拆分库</button>}
    <BetaUpdates working={!!working}/>
   </nav>
   <div ref={query} hidden={splitting} className="query-host">{started.query&&children}</div>
   <div hidden={!splitting} className="split-host">{started.split&&<Suspense fallback={<div className="center"><LoaderCircle className="spin"/>正在加载拆分工作台</div>}><SplitDesk/></Suspense>}</div>
-  {lookup&&<ReadWarehouse close={()=>show(false)} initial={query.current?.querySelector<HTMLInputElement>('input[aria-label="搜索表格"]')?.value||''}/>}
+  {lookup&&<ReadWarehouse addSource={addSource} close={()=>show(false)} initial={query.current?.querySelector<HTMLInputElement>('input[aria-label="搜索表格"]')?.value||''}/>}
  </>
 }
 
 // A temporary, read-only view. Never use the split desk's writable "info"
 // mount to preview another database. No results or keywords enter either store.
-function ReadWarehouse({close,initial}:{close:()=>void,initial:string}){
+function ReadWarehouse({close,initial,addSource}:{close:()=>void,initial:string,addSource?:OpenSplitSource}){
  const active=localStorage.getItem('split.db')||''
  const [db,setDb]=useState(active),[term,type]=useState(initial),[field,select]=useState('')
  const [data,set]=useState<SplitLookup>(),[busy,wait]=useState(false)
@@ -96,8 +97,9 @@ function ReadWarehouse({close,initial}:{close:()=>void,initial:string}){
     <Database/><strong className="clip grow" title={db}>{db||'选择原拆分工具的 .duckdb 文件'}</strong>
     {db!==active&&active&&<button disabled={busy} onClick={()=>changeDb(active)}>用当前拆分库</button>}
     <button disabled={busy} onClick={browse}><FolderOpen/>临时选择库</button>
+    {addSource&&<button disabled={busy||!db} title="确认后将全部明细的快照存入当前查询资料库" onClick={()=>addSource(db,close)}><Database/>加入查询来源</button>}
    </div>
-   <p>只查这个库的正式明细。临时选库不会切换拆分目标，关闭即清除本页。关键词按原文包含匹配。</p>
+   <p>仅临时查阅正式明细，关闭即清除本页。{addSource?'需要和其他表联查或批量比对时，可另行确认加入只读快照。':'打开查询资料库后，可加入只读快照进行联查。'}</p>
    <form className="line" onSubmit={e=>{e.preventDefault();void run()}}>
     <select aria-label="拆分库查询字段" value={field} disabled={busy} onChange={e=>select(e.target.value)}>
      <option value="">全部字段</option>

@@ -8,13 +8,16 @@ import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from threading import Event
 import unittest
 from unittest.mock import patch
+from xml.etree import ElementTree
+from zipfile import ZipFile
 
-from core import ImportStore
+from core import ExportCancelled, ImportStore
 from test_integrity import read_excel, write_excel
 from warehouse import Warehouse
-from worker import dispatch, self_test
+from worker import SOURCE_BYTES, dispatch, self_test
 
 BASE = Path(__file__).resolve().parent
 
@@ -40,6 +43,18 @@ class SplitWorkerTests(unittest.TestCase):
         dispatch("create", dict(db=self.db))
         dispatch("import", dict(db=self.db, files=[str(self.source)]))
 
+    def read_source(self):
+        frames = []
+        result = dispatch("query_source", {"db": self.db}, emit=frames.append)
+        self.assertTrue(all(line.endswith(b"\n") and len(line) <= SOURCE_BYTES for line in frames))
+        header, *chunks = map(json.loads, frames)
+        self.assertTrue(all(0 < len(c["chunk"]) <= 256 for c in chunks))
+        rows = [row for c in chunks for row in c["chunk"]]
+        self.assertEqual(result, {"rows": len(rows)})
+        self.assertEqual(header["source"]["total"], len(rows))
+        self.assertTrue(all(isinstance(value, str) for row in rows for value in row))
+        return header["source"]["headers"], rows
+
     def test_original_duckdb_readonly_and_no_search_data_in_split(self):
         # Prepare both stores in the same folder with the same customer and day.
         with closing(Warehouse(self.db)) as old:
@@ -56,6 +71,8 @@ class SplitWorkerTests(unittest.TestCase):
         before = [f.read_bytes() for f in tracked]
         self.assertEqual(dispatch("info", {"db": self.db})["rows"], 3)
         self.assertEqual(dispatch("lookup", dict(self.query, q="查询专用"))["total"], 0)
+        lookup = dispatch("lookup", self.query)
+        self.assertEqual(self.read_source(), (lookup["fields"], lookup["rows"]))
         with self.assertRaises(ValueError):
             dispatch("lookup", dict(self.query, db=str(search_db)))
         with self.assertRaises(ValueError):
@@ -72,6 +89,122 @@ class SplitWorkerTests(unittest.TestCase):
         self.assertEqual(before, [f.read_bytes() for f in tracked])
         with closing(Warehouse(self.db)) as old:
             self.assertEqual(old.dates(), ["2026-01-01", "2026-01-02"])
+
+    def test_query_source_latest_committed_days_and_readonly_pipe(self):
+        self.populate()
+        replacement = write_excel(self.root / "更正.xlsx", [
+            ["编码", "客户", "年", "月", "日", "备注"],
+            ["新002", "星河", 2026, 1, 2, "更正"],
+            ["新003", "远航", None, None, None, "无日期"],
+        ])
+        dispatch("import", {"db": self.db, "files": [str(replacement)]})
+        lookup = dispatch("lookup", self.query)
+        self.assertEqual([row[1] for row in lookup["rows"]], ["AbC-001", "新002", "新003"])
+        path = Path(self.db)
+        before = path.read_bytes(), path.stat().st_mtime_ns, set(self.root.iterdir())
+        request = {"op": "query_source", "args": {"db": self.db}}
+        with subprocess.Popen([sys.executable, str(BASE / "worker.py")],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+            child.stdin.write((json.dumps(request) + "\n").encode())
+            child.stdin.flush()
+            frames = list(map(json.loads, child.stdout))
+            self.assertEqual(child.wait(timeout=30), 0)
+        self.assertEqual(frames, [
+            {"source": {"headers": lookup["fields"], "total": 3}},
+            {"chunk": lookup["rows"]},
+            {"result": {"rows": 3}},
+        ])
+        self.assertEqual(before, (path.read_bytes(), path.stat().st_mtime_ns, set(self.root.iterdir())))
+
+    def test_query_source_money_formula_cache_and_duplicate_headers(self):
+        book = write_excel(self.root / "公式.xlsx", [
+            ["编码", "金额", "金额", "备注"],
+            ["0001", "=60+60", 1000, "首行\n下一行"],
+            ["0002", "=1-1", 0, None],
+            ["0003", "=500*2", 120.03, "1000.00"],
+        ])
+        # openpyxl does not calculate formulas. Add results just as Excel would.
+        with ZipFile(book) as src:
+            entries = {name: src.read(name) for name in src.namelist()}
+        sheet = "xl/worksheets/sheet1.xml"
+        doc = ElementTree.fromstring(entries[sheet])
+        for n, value in enumerate(["120.00", "0.00", "1000.00"], start=2):
+            doc.find(f".//{{*}}c[@r='B{n}']/{{*}}v").text = value
+        entries[sheet] = ElementTree.tostring(doc)
+        with ZipFile(book, "w") as dst:
+            for name, blob in entries.items():
+                dst.writestr(name, blob)
+        with closing(Warehouse(self.db)) as old:
+            old.import_files([book])
+        headers, rows = self.read_source()
+        self.assertEqual(headers, ["编码", "金额", "金额（同名2）", "备注"])
+        self.assertEqual(rows, [
+            ["0001", "120", "1000", "首行\n下一行"],
+            ["0002", "0", "0", ""],
+            ["0003", "1000", "120.03", "1000.00"],
+        ])
+        self.assertEqual(dispatch("lookup", self.query)["rows"], rows)
+
+    def test_query_source_chunk_limits_cancellation_and_scratch_cleanup(self):
+        rows = [[f"{i:06}", "星河" * 10] for i in range(610)]
+        book = write_excel(self.root / "分页.xlsx", [["编号", "客户"], *rows])
+        with closing(Warehouse(self.db)) as old:
+            old.import_files([book])
+        self.assertEqual(self.read_source()[1], rows)
+        before = Path(self.db).read_bytes()
+        frames = []
+        with patch("worker.SOURCE_BYTES", 512):
+            dispatch("query_source", {"db": self.db}, emit=frames.append)
+        self.assertGreater(len(frames), 4)
+        self.assertTrue(all(len(frame) <= 512 for frame in frames))
+        self.assertEqual([row for frame in frames[1:] for row in json.loads(frame)["chunk"]], rows)
+        with patch("worker.SOURCE_BYTES", 70), self.assertRaisesRegex(ValueError, "明细过长"):
+            dispatch("query_source", {"db": self.db}, emit=frames.append)
+
+        event = Event()
+        received = []
+        scratch = []
+
+        def receive(line):
+            frame = json.loads(line)
+            if "source" in frame:
+                mode, external, tmp = event.store.db.execute(
+                    "SELECT current_setting('access_mode'),current_setting('enable_external_access'),"
+                    "current_setting('temp_directory')"
+                ).fetchone()
+                self.assertEqual(mode.lower(), "read_only")
+                self.assertFalse(external)
+                scratch.append(Path(tmp).parent)
+                self.assertTrue(scratch[0].is_dir())
+                self.assertNotIn(self.root, scratch[0].parents)
+            else:
+                received.append(frame["chunk"])
+                event.set()
+
+        with self.assertRaises(ExportCancelled):
+            dispatch("query_source", {"db": self.db}, event=event, emit=receive)
+        self.assertEqual(received, [rows[:256]])
+        self.assertFalse(scratch[0].exists())
+        self.assertIsNone(event.store)
+        self.assertEqual(Path(self.db).read_bytes(), before)
+
+    def test_query_source_rejects_invalid_empty_missing_and_extra_arguments(self):
+        db = Path(self.db)
+        frames = []
+        with self.assertRaisesRegex(ValueError, "不存在"):
+            dispatch("query_source", {"db": self.db}, emit=frames.append)
+        self.assertFalse(db.exists())
+        invalid = self.root / "无效库.duckdb"
+        invalid.write_bytes(b"not a DuckDB")
+        with self.assertRaisesRegex(ValueError, "无法识别"):
+            dispatch("query_source", {"db": str(invalid)}, emit=frames.append)
+        dispatch("create", {"db": self.db})
+        with self.assertRaisesRegex(ValueError, "暂无"):
+            dispatch("query_source", {"db": self.db}, emit=frames.append)
+        for extra in ({"sql": "SELECT 1"}, {"output": str(self.root)}, {"offset": 0}, {"rows": []}):
+            with self.assertRaisesRegex(ValueError, "参数"):
+                dispatch("query_source", dict(db=self.db, **extra), emit=frames.append)
+        self.assertEqual(frames, [])
 
     def test_lookup_boundaries_and_pagination(self):
         self.populate()

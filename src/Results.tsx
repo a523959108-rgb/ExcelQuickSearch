@@ -1,7 +1,7 @@
 import {useState,useEffect,useLayoutEffect,useRef,useMemo} from "react"
 import {useVirtualizer} from "@tanstack/react-virtual"
 import {ArrowLeftToLine,ChevronLeft,ChevronRight,KeyRound,ArrowUpDown,ArrowDown,ArrowUp,ChevronDown,Columns3,FileSpreadsheet,ListFilter,Pin,PanelRightOpen,GripVertical,PanelBottom,Trash2,FolderPlus} from "lucide-react"
-import {address,limit,groups,visible,resultColumns,schema,num,distinct,getValue,type Group,type Page,type Query,type Hit,type Patch,type UI,type Choice,type Area,type Sort,type Rule} from "./data"
+import {sheetLabel,isSplitSource,address,limit,groups,visible,resultColumns,schema,num,distinct,getValue,type Group,type Page,type Query,type Hit,type Patch,type UI,type Choice,type Area,type Sort,type Rule} from "./data"
 import {Modal} from "./Chrome"
 import {Tick,Text} from "./Control"
 import {SourceHint,type Origin} from "./ResultSource"
@@ -371,7 +371,7 @@ function ResultGroup(p:WithAnchors&{pager?:Pager}){
   if(!to)toStart()
  }
  const grip=useColumnDrag(scroller,columns,reorder,name=>exec(()=>whole(false,name)))
- const source=(h:Hit)=>h.file+" / "+h.sheet+" · "+h.block+" · "+address(h)
+ const source=(h:Hit)=>h.file+" / "+sheetLabel(h)+" · "+address(h)
  function controls(hit:Hit){
   return <div className="line">
    {p.drop&&<span draggable title="拖动调整顺序" onDragStart={e=>e.dataTransfer.setData("text/eqs-row",String(hit.id))}><GripVertical/></span>}
@@ -450,8 +450,8 @@ function ResultGroup(p:WithAnchors&{pager?:Pager}){
   if(p.area==="result")actions.push(
    {label:hit.pinned?"已固定":"固定此行",icon:Pin,disabled:hit.pinned,run:()=>p.pin(hit)},
    {label:"加入收集",icon:FolderPlus,run:()=>p.collect(hit)})
-  menu.open(e,(name?name+" · ":"")+"第 "+hit.row+" 行",clipboard,filters,actions,[
-   {label:"打开原表",icon:FileUp,run:()=>p.open(hit)},
+  menu.open(e,(name?name+" · ":"")+(isSplitSource(hit)?address(hit):"第 "+hit.row+" 行"),clipboard,filters,actions,[
+   {label:"打开原表",icon:FileUp,disabled:isSplitSource(hit),run:()=>p.open(hit)},
    {label:"复制来源路径",icon:FolderOpen,run:()=>copy(hit.path,"已复制来源路径")}
   ])
  }
@@ -526,11 +526,11 @@ function ResultGroup(p:WithAnchors&{pager?:Pager}){
        {compare&&<td className="compare-cell" onClick={()=>p.detail(hit)}>
         <span className={hit.meta?.primaryMatch} title={hit.meta?.differentColumns?.join("、")||"查看记录详情"}>{status[hit.meta?.primaryMatch]??"—"}</span>
        </td>}
-       {sourceCol&&<td className="origin"><SourceHint item={hit}>{hit.file} / {hit.sheet} · {hit.block}</SourceHint></td>}
+       {sourceCol&&<td className="origin"><SourceHint item={hit}>{hit.file} / {sheetLabel(hit)}</SourceHint></td>}
        {batch&&<td data-keywords="" title={hit.matchedKeywords.join("、")}>{hit.matchedKeywords.join("、")}</td>}
        {p.remove&&<td onClick={()=>p.detail(hit)} title="编辑备注">{hit.note||"添加备注"}</td>}
        {leftGap>0&&<td aria-hidden className="rc-gap"/>}
-       {compact?<><td onClick={()=>p.detail(hit)}><SourceHint item={hit}>{hit.file}</SourceHint></td><td onClick={()=>p.detail(hit)}><SourceHint item={hit}>{hit.sheet} · {hit.block}</SourceHint></td><td onClick={e=>{if(p.area!=="result"||!(e.target as HTMLElement).closest("[data-field]"))p.detail(hit)}} className="digest">{digest(hit)}</td></>:
+       {compact?<><td onClick={()=>p.detail(hit)}><SourceHint item={hit}>{hit.file}</SourceHint></td><td onClick={()=>p.detail(hit)}><SourceHint item={hit}>{sheetLabel(hit)}</SourceHint></td><td onClick={e=>{if(p.area!=="result"||!(e.target as HTMLElement).closest("[data-field]"))p.detail(hit)}} className="digest">{digest(hit)}</td></>:
        displayed.map(name=>{
         const different=compare&&hit.meta?.differentColumns?.includes(name)
         const i=cellIndex(hit,name)

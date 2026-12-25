@@ -18,3 +18,9 @@ dialog:has(.warehouse-reader){width:min(94vw,1260px)}
 .reader-grid td button{display:block;width:100%;text-overflow:ellipsis;text-align:left;overflow:hidden;background:transparent;border:none;border-radius:0}
 .reader-grid tr:hover td{background:var(--hover)}
 .reader-grid p{padding:24px;text-align:center}
+.split-source .path{max-height:16vh;overflow:auto;font-size:12px;user-select:text}
+.split-source p{margin:0;font-size:13px;line-height:1.6}
+.split-source progress{width:100%;accent-color:var(--green)}
+.split-source .buttons{margin-top:8px}
+.desk footer>button:first-child{min-width:55px}
+@media(max-width:1190px){.desk footer>button:first-child{max-width:140px}}

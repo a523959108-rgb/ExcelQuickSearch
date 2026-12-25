@@ -158,6 +158,11 @@ impl Groups {
                 self.index.insert(h.group.clone(), i);
                 let title = if h.group == "union" {
                     "全部合并".into()
+                } else if source
+                    && h.sheet == "拆分明细（只读）"
+                    && h.file.to_ascii_lowercase().ends_with(".duckdb")
+                {
+                    format!("{} · {}", h.file, h.sheet)
                 } else if source {
                     format!("{} · {} · {}", h.file, h.sheet, h.block)
                 } else {

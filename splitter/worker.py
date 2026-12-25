@@ -8,7 +8,7 @@ import sqlite3
 import sys
 import tempfile
 import threading
-from contextlib import closing
+from contextlib import closing, nullcontext
 from datetime import date
 from pathlib import Path
 
@@ -17,6 +17,7 @@ import core
 from warehouse import Warehouse, cancelled
 
 PLAN = {"db", "selected", "customer", "region", "regionConfig", "start", "end", "names", "output"}
+SOURCE_BYTES = 2 * 1024 * 1024
 REQUESTS = {
     "config": {"customerConfig", "regionConfig"},
     "create": {"db"},
@@ -27,6 +28,7 @@ REQUESTS = {
     "preview": PLAN,
     "export": PLAN | {"stamp"},
     "lookup": {"db", "q", "field", "offset", "limit"},
+    "query_source": {"db"},
 }
 
 
@@ -84,23 +86,31 @@ def info(store, message):
                 bytes=store.path.stat().st_size, batches=batches, message=message)
 
 
-def lookup(store, args):
+def display_columns(store):
     fields = store.fields()
-    if not fields:
-        return dict(fields=[], rows=[], total=0)
-    field = args["field"]
-    if field and field not in fields:
-        raise ValueError("所选字段已变化，请刷新拆分库。")
     # Never splice a user-provided field name into SQL. The physical column
     # numbers come from the original splitter's columns_catalog INTEGER keys.
     ids = dict(store.db.execute("SELECT field_key,id FROM columns_catalog").fetchall())
     def display(col):
         # Render stored amounts at full precision, omitting only the fixed
         # DECIMAL scale padding. Search the same spelling that users can copy.
-        return (f"CASE WHEN union_tag({col})='m' THEN "
+        return (f"CASE WHEN union_tag({col})='m' AND contains({col}::VARCHAR,'.') THEN "
                 f"rtrim(rtrim({col}::VARCHAR,'0'),'.') ELSE {col}::VARCHAR END")
 
-    columns = {label: display(f"f{int(ids[key])}") for label, (_, key) in fields.items()}
+    return {label: display(f"f{int(ids[key])}") for label, (_, key) in fields.items()}
+
+
+def display_row(row):
+    return ["" if v is None else str(v) for v in row]
+
+
+def lookup(store, args):
+    columns = display_columns(store)
+    if not columns:
+        return dict(fields=[], rows=[], total=0)
+    field = args["field"]
+    if field and field not in columns:
+        raise ValueError("所选字段已变化，请刷新拆分库。")
     conditions = ""
     params = []
     if args["q"]:
@@ -115,8 +125,52 @@ def lookup(store, args):
         query = f"""SELECT {cols} FROM details {conditions}
                     ORDER BY source_id,source_row LIMIT {args['limit']} OFFSET {args['offset']}"""
         records = store.db.execute(query, params).fetchall()
-        rows = [["" if v is None else str(v) for v in row] for row in records]
-    return dict(fields=list(fields), rows=rows, total=total)
+        rows = [display_row(row) for row in records]
+    return dict(fields=list(columns), rows=rows, total=total)
+
+
+def query_source(store, event, emit):
+    """Stream the current committed detail rows to the parent over its private pipe."""
+    columns = display_columns(store)
+    total = store.db.execute("SELECT count(*) FROM details").fetchone()[0]
+    if not columns or not total:
+        raise ValueError("拆分库暂无可查询的明细，请先在拆分工作台导入数据。")
+    header = encode({"source": {"headers": list(columns), "total": total}}) + b"\n"
+    if len(header) > SOURCE_BYTES:
+        raise ValueError("拆分库表头过长，无法加载为查询数据源。")
+    emit(header)
+    cancelled(event)
+
+    # A streaming relation avoids materialising an entire result in Python.
+    # Bound both the number of rows and the encoded UTF-8 size of each frame.
+    cols = ",".join(columns.values())
+    records = store.db.sql(f"SELECT {cols} FROM details ORDER BY source_id,source_row")
+    prefix, suffix = b'{"chunk":[', b']}\n'
+    budget = SOURCE_BYTES - len(prefix) - len(suffix)
+    chunk = []
+    size = count = 0
+    while True:
+        cancelled(event)
+        row = records.fetchone()
+        if row is None:
+            break
+        data = encode(display_row(row))
+        if len(data) > budget:
+            raise ValueError(f"拆分库第 {count + 1} 条明细过长，无法加载为查询数据源。")
+        if chunk and (len(chunk) == 256 or size + 1 + len(data) > budget):
+            emit(prefix + b",".join(chunk) + suffix)
+            cancelled(event)
+            chunk = []
+            size = 0
+        size += len(data) + bool(chunk)
+        chunk.append(data)
+        count += 1
+    if chunk:
+        emit(prefix + b",".join(chunk) + suffix)
+    cancelled(event)
+    if count != total:
+        raise ValueError("拆分库明细数量发生变化，请重新加载。")
+    return {"rows": count}
 
 
 def revision(store, args, rules, today):
@@ -160,7 +214,7 @@ def plan(store, op, args, progress, event):
                 stamp=stamp)
 
 
-def dispatch(op, args, progress=lambda message: None, event=None):
+def dispatch(op, args, progress=lambda message: None, event=None, *, emit=None):
     validate(op, args)
     cancelled(event)
     if op == "config":
@@ -174,7 +228,8 @@ def dispatch(op, args, progress=lambda message: None, event=None):
     if op == "create":
         create(db)
     readonly = op not in {"import", "migrate", "checkpoint"}
-    with closing(Warehouse(db, read_only=readonly, must_exist=True)) as store:
+    scratch = tempfile.TemporaryDirectory(prefix="eqs-source-") if op == "query_source" else nullcontext()
+    with scratch as tmp, closing(Warehouse(db, read_only=readonly, must_exist=True, read_temp=tmp)) as store:
         store.db.execute("SET memory_limit='1GiB'")
         if event is not None:
             event.store = store
@@ -182,6 +237,8 @@ def dispatch(op, args, progress=lambda message: None, event=None):
             cancelled(event)
             if op == "lookup":
                 return lookup(store, args)
+            if op == "query_source":
+                return query_source(store, event, emit or write_line)
             if op in {"preview", "export"}:
                 return plan(store, op, args, progress, event)
             message = ""
@@ -214,10 +271,17 @@ def dispatch(op, args, progress=lambda message: None, event=None):
         return info(store, message)
 
 
-def send(value):
-    line = json.dumps(value, ensure_ascii=False, allow_nan=False)
-    sys.stdout.buffer.write(line.encode("utf-8") + b"\n")
+def encode(value):
+    return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+
+
+def write_line(line):
+    sys.stdout.buffer.write(line)
     sys.stdout.buffer.flush()
+
+
+def send(value):
+    write_line(encode(value) + b"\n")
 
 
 def receive(event):
@@ -252,13 +316,16 @@ def receive(event):
 
 def main():
     event = threading.Event()
+    request = {}
     try:
         request = receive(event)
         result = dispatch(request["op"], request["args"], lambda text: send({"progress": text}), event)
         send({"result": result})
     except Exception as exc:
         if event.is_set():
-            error = "任务已停止。已生成的工作簿可能仍在输出目录中。"
+            error = "任务已停止。"
+            if isinstance(request, dict) and request.get("op") == "export":
+                error += "已生成的工作簿可能仍在输出目录中。"
         elif isinstance(exc, duckdb.IOException) and "lock" in str(exc).lower():
             error = "拆分库正被占用，请先关闭原拆分工具或其他使用此库的程序再重试。"
         else:
@@ -286,6 +353,12 @@ def self_test():
         found = dispatch("lookup", dict(db=db, q="甲", field="", offset=0, limit=10))
         if count != 1 or found["rows"] != [["甲", "001", "2026", "1", "2"]]:
             raise AssertionError("拆分库重启或只读查询结果不正确")
+        frames = []
+        streamed = dispatch("query_source", dict(db=db), emit=frames.append)
+        if streamed != {"rows": 1} or list(map(json.loads, frames)) != [
+            {"source": {"headers": rows[0], "total": count}}, {"chunk": found["rows"]},
+        ]:
+            raise AssertionError("拆分库只读数据源错误")
         args = dict(db=db, selected=rows[0], customer="客户", region="", regionConfig="",
                     start="", end="", names=[], output=str(root / "交付"))
         preview = dispatch("preview", args)

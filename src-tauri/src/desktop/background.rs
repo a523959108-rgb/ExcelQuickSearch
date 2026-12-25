@@ -5,7 +5,7 @@ use std::sync::mpsc;
 pub(super) fn roots(db: &Path) -> Res<Vec<PathBuf>> {
     let c = database::connect(db)?;
     let mut q = c
-        .prepare("SELECT root_path FROM workspaces WHERE enabled=1 ORDER BY id")
+        .prepare("SELECT root_path FROM workspaces WHERE enabled=1 AND path_key NOT GLOB 'eqs:split:*' ORDER BY id")
         .map_err(err)?;
     let paths = q
         .query_map([], |r| r.get::<_, String>(0).map(PathBuf::from))

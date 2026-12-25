@@ -177,6 +177,9 @@ fn rebuild_file(c: &mut Connection, id: i64, path: &str, rules: Option<&Value>) 
     Ok(())
 }
 pub fn save_rules(db: &Path, path_key: &str, args: &Value) -> Res<()> {
+    if path_key.starts_with(split_source::PREFIX) {
+        return Err(split_source::READ_ONLY.into());
+    }
     let mut c = open(db).map_err(err)?;
     let (id, path): (i64, String) = c
         .query_row(
@@ -233,7 +236,7 @@ fn workspaces(c: &Connection, catalog: bool) -> Fallible<Value> {
     let mut roots = vec![];
     let mut files = vec![];
     let mut flat = vec![];
-    let mut wr=c.prepare("SELECT id,root_path,enabled,state,ifnull(last_scan_ms,0),ifnull(error_msg,'') FROM workspaces ORDER BY id")?;
+    let mut wr=c.prepare("SELECT id,root_path,enabled,state,ifnull(last_scan_ms,0),ifnull(error_msg,''),path_key GLOB 'eqs:split:*' FROM workspaces ORDER BY id")?;
     let mut rows = wr.query([])?;
     let mut fq=c.prepare("SELECT f.id,f.file_name,f.file_path,f.path_key,f.state,ifnull(f.error_msg,''),ifnull(v.built_ms,0),
         coalesce(f.active_version_id,0) FROM files f LEFT JOIN file_versions v ON f.active_version_id=v.id WHERE workspace_id=?1 ORDER BY f.file_path")?;
@@ -241,6 +244,8 @@ fn workspaces(c: &Connection, catalog: bool) -> Fallible<Value> {
     while let Some(w) = rows.next()? {
         let wid = w.get::<_, i64>(0)?;
         let enabled = w.get::<_, bool>(2)?;
+        let last_scan = w.get::<_, i64>(4)?;
+        let split = w.get::<_, bool>(6)?;
         let mut fr = fq.query([wid])?;
         let mut wc = 0;
         let mut row_count = 0;
@@ -261,7 +266,7 @@ fn workspaces(c: &Connection, catalog: bool) -> Fallible<Value> {
                 let count = s.get::<_, usize>(10)?;
                 n += count;
                 if catalog && enabled && state != "missing" {
-                    flat.push(json!({"fileId":id,"workspaceId":wid,"file":name,"sheet":sheet,"block":block,"headers":headers,"rows":count,"path":path,"keyColumns":keys}));
+                    flat.push(json!({"fileId":id,"workspaceId":wid,"file":name,"sheet":sheet,"block":block,"headers":headers,"rows":count,"path":path,"keyColumns":keys,"splitSource":split,"lastScanMs":last_scan}));
                 }
                 blocks.push(json!({"sheet":sheet,"block":block,"headers":headers,"firstCol":s.get::<_,u32>(3)?,"lastCol":s.get::<_,u32>(4)?,"lastRow":s.get::<_,u32>(5)?,"headerRow":s.get::<_,u32>(6)?,"depth":s.get::<_,u32>(7)?,"keyColumns":keys,"warnings":strings(&meta["warnings"]),"rows":count}));
             }
@@ -271,10 +276,10 @@ fn workspaces(c: &Connection, catalog: bool) -> Fallible<Value> {
             }
             if !catalog {
                 let rules = load_rules(c, &f.get::<_, String>(3)?)?;
-                files.push(json!({"id":id,"workspaceId":wid,"file":name,"path":path,"state":state,"rows":n,"error":f.get::<_,String>(5)?,"lastGoodMs":f.get::<_,i64>(6)?,"blocks":blocks,"rules":rules}));
+                files.push(json!({"id":id,"workspaceId":wid,"file":name,"path":path,"state":state,"rows":n,"error":f.get::<_,String>(5)?,"lastGoodMs":f.get::<_,i64>(6)?,"blocks":blocks,"rules":rules,"splitSource":split,"lastScanMs":last_scan}));
             }
         }
-        roots.push(json!({"id":wid,"path":w.get::<_,String>(1)?,"enabled":enabled,"state":w.get::<_,String>(3)?,"lastScanMs":w.get::<_,i64>(4)?,"error":w.get::<_,String>(5)?,"files":wc,"rows":row_count}));
+        roots.push(json!({"id":wid,"path":w.get::<_,String>(1)?,"enabled":enabled,"state":w.get::<_,String>(3)?,"lastScanMs":last_scan,"error":w.get::<_,String>(5)?,"files":wc,"rows":row_count,"splitSource":split}));
     }
     if catalog {
         return Ok(Value::Array(flat));
@@ -328,9 +333,14 @@ fn same_content(c: &Connection, version: i64, was: &str, path: &Path, task: u64)
 fn relocate(c: &mut Connection, args: &Value) -> Fallible<()> {
     let id = number(&args["id"])?;
     let tx = c.transaction()?;
-    let old: String = tx.query_row("SELECT root_path FROM workspaces WHERE id=?1", [id], |r| {
-        r.get(0)
-    })?;
+    let (old, split): (String, bool) = tx.query_row(
+        "SELECT root_path,path_key GLOB 'eqs:split:*' FROM workspaces WHERE id=?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if split {
+        return Err(split_source::READ_ONLY.into());
+    }
 
     let max: i64 = tx.query_row("SELECT max(id) FROM workspaces", [], |r| r.get(0))?;
     register(&tx, Path::new(text(&args["path"])))?;
@@ -437,6 +447,9 @@ pub(super) fn dispatch(c: &mut Connection, op: &str, a: &Value) -> Fallible<Valu
         _ => {
             let id = number(&a["fileId"])?;
             let (path,k):(String,String)=c.query_row("SELECT f.file_path,f.path_key FROM files f JOIN workspaces w ON f.workspace_id=w.id WHERE w.enabled=1 AND f.id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?)))?;
+            if k.starts_with(split_source::PREFIX) {
+                return Err(split_source::READ_ONLY.into());
+            }
             match op {
                 "retry" => rebuild_file(c, id, &path, None)?,
                 "rules" => rebuild_file(c, id, &path, Some(&a["rules"]))?,

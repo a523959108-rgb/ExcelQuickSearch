@@ -494,11 +494,16 @@ impl Sheet {
                 }
             })
             .collect();
+        let split = !self.extras.is_empty()
+            && r.sheet == "拆分明细（只读）"
+            && r.file.to_ascii_lowercase().ends_with(".duckdb");
         for h in &self.extras {
             let text = match h.as_str() {
                 "来源文件" => r.file.clone(),
                 "工作表" => r.sheet.clone(),
+                "表块" if split => String::new(),
                 "表块" => r.block.clone(),
+                "原始坐标" if split && r.row > 0 => format!("序号 {}", r.row),
                 "原始坐标" if r.row > 0 => format!("{}{}", letters(r.first_col), r.row),
                 "命中关键词" => r.matched_keywords.join("、"),
                 "备注" => r.note.clone(),
@@ -771,7 +776,7 @@ fn publish(
     if let Some(db) = db.filter(|_| files.len() > 1) {
         let c = database::connect(db)?;
         let mut stmt = c
-            .prepare("SELECT root_path FROM workspaces WHERE enabled=1")
+            .prepare("SELECT root_path FROM workspaces WHERE enabled=1 AND path_key NOT GLOB 'eqs:split:*'")
             .map_err(err)?;
         let roots = stmt
             .query_map([], |r| r.get::<_, String>(0))

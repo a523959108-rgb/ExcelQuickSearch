@@ -430,6 +430,8 @@ pub fn run() {
             split::split_op,
             split::split_pick,
             split::split_cancel,
+            split::index_split_source,
+            split::cancel_split_source,
             stats,
             scan,
             remove_root,

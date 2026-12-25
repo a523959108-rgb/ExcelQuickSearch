@@ -1,6 +1,12 @@
 import {invoke} from "@tauri-apps/api/core"
 export const engine=<T=unknown>(op:string,args:object={})=>invoke<T>("engine_cmd",{op,args})
-export type Root={id:number,path:string,enabled?:boolean}
+export type Root={id:number,path:string,enabled?:boolean,splitSource?:boolean,lastScanMs?:number}
+// Older pin/collection snapshots have a source path but no live catalog metadata.
+export const isSplitSource=(s:{path:string;splitSource?:boolean;meta?:{splitSource?:boolean}})=>s.splitSource??s.meta?.splitSource??/\.duckdb$/i.test(s.path)
+export const splitOrdinal="拆分库快照内的明细序号，刷新后可能变化，不对应 Excel 原表行号。"
+export const rowLabel=(s:Source)=>isSplitSource(s)?"序号":"行号"
+export const sheetLabel=(s:Pick<Source,"sheet"|"block"|"path"|"splitSource">)=>isSplitSource(s)?s.sheet:s.sheet+" · "+s.block
+export const splitStamp=(ms?:number)=>ms?new Date(ms).toLocaleString("zh-CN",{hour12:false}):"暂无记录"
 export interface Stats { roots:Root[];files:number;rows:number;issues:string[];skipped:number;updated:number;lastSync?:number }
 export interface Progress {done:number;total:number;file:string}
 export type Kind="pin"|"collection"
@@ -13,7 +19,7 @@ export type Lookup={
  source:BlockRef;blocks?:BlockRef[];filter:string;sourceFilters?:SourceFilter[];preferredFields:string[];matchMode:LinkedCell["matchMode"]
  mappings:Record<string,string[]>;selected?:{id:number;row:number;column:string;revision:number}
 }
-export interface Source extends SheetRef {workspaceId:number;file:string;block:string;headers:string[];path:string;keyColumns:string[];rows?:number}
+export interface Source extends SheetRef {splitSource?:boolean;lastScanMs?:number;workspaceId:number;file:string;block:string;headers:string[];path:string;keyColumns:string[];rows?:number}
 export interface Hit extends Source {
   id:number;row:number;firstCol:number;values:string[];pinned:boolean;pinId?:number|null;stale:boolean
   group:string;schema:string;types:string[];meta:any;matchedKeywords:string[];reasons:string[];matchedColumns:string[];inputRow?:number
@@ -65,6 +71,7 @@ export const num=(n:number)=>n.toLocaleString("zh-CN")
 export const words=(s:string)=>s.split(/[,，;；\n]/).map(x=>x.trim()).filter(Boolean)
 export const distinct=<T,>(a:T[])=>[...new Set(a)]
 export function address(row:Hit){
+ if(isSplitSource(row))return "序号 "+row.row
  let letters=""
  for(let c=row.firstCol;c>0;c=Math.floor((c-1)/26)) letters=String.fromCharCode(65+((c-1)%26))+letters
  return letters+row.row
@@ -123,7 +130,7 @@ export function project(items:Hit[],source=false,extra=false){
   while(names.has(title))title+="_来源"
   names.add(title)
  }
- const rows=items.map(h=>[...labels.map(c=>getValue(h,c)),...(source?[h.file,h.sheet,h.block,address(h)]:[]),...(extra&&keywords?[h.matchedKeywords.join("、")]:[])])
+ const rows=items.map(h=>[...labels.map(c=>getValue(h,c)),...(source?[h.file,h.sheet,isSplitSource(h)?"":h.block,address(h)]:[]),...(extra&&keywords?[h.matchedKeywords.join("、")]:[])])
  return {headers:[...names],rows}
 }
 export type TableData={headers:string[];rows:string[][]}
