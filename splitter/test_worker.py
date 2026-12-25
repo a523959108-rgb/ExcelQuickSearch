@@ -14,10 +14,12 @@ from unittest.mock import patch
 from xml.etree import ElementTree
 from zipfile import ZipFile
 
+import duckdb
 from core import ExportCancelled, ImportStore
 from test_integrity import read_excel, write_excel
 from warehouse import Warehouse
-from worker import SOURCE_BYTES, dispatch, self_test
+from worker import (SOURCE_BYTES, available_memory_mib, dispatch, failure_message,
+                    import_budget_mib, self_test)
 
 BASE = Path(__file__).resolve().parent
 
@@ -42,6 +44,71 @@ class SplitWorkerTests(unittest.TestCase):
     def populate(self):
         dispatch("create", dict(db=self.db))
         dispatch("import", dict(db=self.db, files=[str(self.source)]))
+
+    def test_import_buffer_budget_and_worker_settings(self):
+        if sys.platform == "win32":
+            self.assertIsInstance(available_memory_mib(), int)
+        for available, expected in ((None, 1024), (1024, 512), (4608, 1536), (64000, 2048)):
+            self.assertEqual(import_budget_mib(available), expected)
+        dispatch("create", {"db": self.db})
+        legacy = self.root / "旧库.sqlite3"
+        with closing(ImportStore(legacy)) as old:
+            old.import_files([self.source])
+        for op, options, method in (("import", {"files": [str(self.source)]}, "import_files"),
+                                    ("migrate", {"path": str(legacy)}, "migrate_sqlite")):
+            settings, progress = [], []
+
+            def inspect(store, *args):
+                settings.append(store.db.execute(
+                    "SELECT current_setting('memory_limit'), current_setting('threads'),"
+                    "current_setting('write_buffer_row_group_count'), current_setting('preserve_insertion_order')"
+                ).fetchone())
+
+            with patch("worker.available_memory_mib", return_value=4608), patch.object(Warehouse, method, inspect):
+                dispatch(op, dict(db=self.db, **options), progress.append)
+            self.assertEqual(settings, [("1.5 GiB", 1, 1, False)])
+            self.assertIn("1536 MiB", progress[0])
+
+    def test_memory_diagnostics_keep_numbers_separate_from_disk_and_lock(self):
+        line = "Out of Memory Error: could not allocate block of size 256.0 KiB (1023.8 MiB/1.0 GiB used)"
+        detail = failure_message(duckdb.OutOfMemoryException(line + "\n\nPossible solutions:\nSET threads=X"), "import")
+        self.assertIn("内存不足", detail)
+        self.assertIn("同一业务日", detail)
+        self.assertIn(line, detail)
+        self.assertNotIn("SET threads", detail)
+        self.assertNotIn("同一业务日", failure_message(duckdb.OutOfMemoryException(line), "lookup"))
+        self.assertIn("内存不足", failure_message(MemoryError(), "import"))
+        self.assertIn("空间不足", failure_message(OSError(28, "No space left on device"), "migrate"))
+        self.assertIn("空间不足", failure_message(duckdb.OutOfMemoryException("max_temp_directory_size"), "import"))
+        self.assertIn("占用", failure_message(duckdb.IOException("could not lock database"), "import"))
+        self.assertEqual(failure_message(ValueError("无效的表头"), "import"), "无效的表头")
+
+    def test_injected_oom_before_commit_keeps_original_batch(self):
+        self.populate()
+        before = dispatch("lookup", self.query)
+        new = write_excel(self.root / "替换.xlsx", [
+            ["客户", "年", "月", "日", "新增列"], ["新客户", 2026, 1, 1, 1],
+        ])
+        with patch.object(Warehouse, "refresh_analysis_view", side_effect=duckdb.OutOfMemoryException("OOM")):
+            with self.assertRaises(duckdb.OutOfMemoryException):
+                dispatch("import", dict(db=self.db, files=[str(new)]))
+        self.assertEqual(dispatch("lookup", self.query), before)
+        self.assertEqual(dispatch("info", {"db": self.db})["batches"], 1)
+        self.assertFalse(list(self.root.glob(".split-import-*")))
+
+    def test_worker_memory_report_includes_stage_without_source_or_data(self):
+        from worker import main
+        dispatch("create", {"db": self.db})
+        request = dict(op="import", args=dict(db=self.db, files=[str(self.source)]))
+        failure = duckdb.OutOfMemoryException("Out of Memory Error: 1023.8 MiB/1.0 GiB used")
+        with (patch("worker.receive", return_value=request), patch("worker.send") as send,
+              patch.object(Warehouse, "load_file", side_effect=failure)):
+            main()
+        message = send.call_args.args[0]["error"]
+        for text in ("1023.8 MiB/1.0 GiB", "DuckDB 缓冲预算", "正在写入 3 行、7 列"):
+            self.assertIn(text, message)
+        for text in ("星河", self.source.name, self.db):
+            self.assertNotIn(text, message)
 
     def read_source(self):
         frames = []

@@ -4,7 +4,8 @@ import {
   FileSpreadsheet, FolderOpen, History, LoaderCircle, Settings2, UsersRound, X
 } from 'lucide-react'
 import {Modal} from './Chrome'
-import {basename, num} from './data'
+import {basename, copyText, num} from './data'
+import {version} from '../package.json'
 import {split, cancelSplit, watchSplit, splitPick, type Info, type Plan, type Preview, type SplitResult} from './splitApi'
 import {SplitCalendar, SplitChecks, periodText, type Period} from './SplitControls'
 import './SplitDesk.css'
@@ -46,6 +47,7 @@ export function SplitDesk() {
   const [history,setHistory]=useState<Delivery[]>([])
   const [result,setResult]=useState<Delivery>()
   const [error,fail]=useState('')
+  const [copyStatus,setCopyStatus]=useState('')
   const [logs,setLogs]=useState<string[]>([])
   const [busy,working]=useState('')
   const [stopping,stop]=useState(false)
@@ -59,7 +61,16 @@ export function SplitDesk() {
   }
   const report=(e:unknown)=>{
     const msg=String(e)
+    setCopyStatus('')
     fail(msg);log(msg)
+  }
+  const copyProblem=async()=>{
+    try {
+      await copyText('ExcelQuickSearch '+version+' · 数据拆分\n'+error)
+      setCopyStatus('已复制')
+    } catch {
+      setCopyStatus('复制失败，请选中文字复制')
+    }
   }
   async function run(action:string,work:()=>Promise<void>) {
     if(lock.current)return
@@ -229,6 +240,7 @@ export function SplitDesk() {
         </>}
       </div>
       {error&&<div className="line sd-alert"><div className="grow">{message}</div>
+        <button onClick={copyProblem} title="只复制版本及当前错误，分享前请检查文件路径等信息">{copyStatus||'复制报错'}</button>
         <button className="icon" aria-label="关闭错误提示" onClick={()=>fail('')}><X/></button>
       </div>}
       {!db||!info.rows?<div className="sd-empty">

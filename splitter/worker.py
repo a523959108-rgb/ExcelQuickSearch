@@ -214,6 +214,46 @@ def plan(store, op, args, progress, event):
                 stamp=stamp)
 
 
+def available_memory_mib():
+    """Physical memory available to Windows when this job starts, not RAM installed."""
+    if os.name != "nt":
+        return None
+    import ctypes
+
+    class MemoryStatus(ctypes.Structure):
+        _fields_ = [("length", ctypes.c_uint32), ("load", ctypes.c_uint32),
+                    ("total_phys", ctypes.c_uint64), ("avail_phys", ctypes.c_uint64),
+                    ("total_page", ctypes.c_uint64), ("avail_page", ctypes.c_uint64),
+                    ("total_virtual", ctypes.c_uint64), ("avail_virtual", ctypes.c_uint64),
+                    ("avail_extended", ctypes.c_uint64)]
+
+    status = MemoryStatus()
+    status.length = ctypes.sizeof(status)
+    try:
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            return status.avail_phys // (1024 * 1024)
+    except (AttributeError, OSError):
+        pass
+    return None
+
+
+def import_budget_mib(available):
+    # DuckDB controls its buffer manager only. Keep headroom for the Excel
+    # parser, non-buffer allocations, query workbench and other applications.
+    return 1024 if available is None else max(512, min(2048, available // 3))
+
+
+def configure_job(db, op, progress):
+    if op not in {"import", "migrate"}:
+        db.execute("SET memory_limit='1GiB'")
+        return
+    budget = import_budget_mib(available_memory_mib())
+    db.execute("SET threads=1")
+    db.execute("SET write_buffer_row_group_count=1")
+    db.execute(f"SET memory_limit='{budget}MiB'")
+    progress(f"逐份处理 · 单线程写入 · DuckDB 缓冲预算 {budget} MiB")
+
+
 def dispatch(op, args, progress=lambda message: None, event=None, *, emit=None):
     validate(op, args)
     cancelled(event)
@@ -230,7 +270,7 @@ def dispatch(op, args, progress=lambda message: None, event=None, *, emit=None):
     readonly = op not in {"import", "migrate", "checkpoint"}
     scratch = tempfile.TemporaryDirectory(prefix="eqs-source-") if op == "query_source" else nullcontext()
     with scratch as tmp, closing(Warehouse(db, read_only=readonly, must_exist=True, read_temp=tmp)) as store:
-        store.db.execute("SET memory_limit='1GiB'")
+        configure_job(store.db, op, progress)
         if event is not None:
             event.store = store
         try:
@@ -314,22 +354,51 @@ def receive(event):
     return json.loads(request)
 
 
+def failure_message(exc, op):
+    message = str(exc) or type(exc).__name__
+    lower = message.lower()
+    if (isinstance(exc, OSError) and (exc.errno == 28 or getattr(exc, "winerror", None) == 112)
+            or "no space left" in lower or "not enough space on the disk" in lower
+            or "max_temp_directory_size" in lower or "database or disk is full" in lower):
+        return "临时空间不足。请检查拆分库和系统临时目录所在磁盘的可用空间。"
+    if isinstance(exc, (MemoryError, duckdb.OutOfMemoryException)) or "out of memory" in lower:
+        # Keep the allocation and used/limit figures but omit generic SQL tips.
+        hint = "重试前请核对库内行数，同一业务日的文件仍需一次选齐。" if op == "import" else ""
+        return ("内存不足。请关闭占用内存较多的应用，并检查临时磁盘空间。"
+                + hint + "\n" + message.splitlines()[0][:300])
+    if isinstance(exc, duckdb.IOException) and "lock" in lower:
+        return "拆分库正被占用，请先关闭原拆分工具或其他使用此库的程序再重试。"
+    return message
+
+
 def main():
     event = threading.Event()
     request = {}
+    budget = phase = ""
+
+    def report(text):
+        nonlocal budget, phase
+        # Only include these fixed-format messages in a memory report. Other
+        # progress messages may contain a file path or a customer name.
+        if text.startswith("逐份处理 · "):
+            budget = text
+        elif text.startswith(("正在读取文件 ", "正在读取旧批次文件 ", "文件 ", "旧批次文件 ")):
+            phase = text
+        send({"progress": text})
+
     try:
         request = receive(event)
-        result = dispatch(request["op"], request["args"], lambda text: send({"progress": text}), event)
+        result = dispatch(request["op"], request["args"], report, event)
         send({"result": result})
     except Exception as exc:
         if event.is_set():
             error = "任务已停止。"
             if isinstance(request, dict) and request.get("op") == "export":
                 error += "已生成的工作簿可能仍在输出目录中。"
-        elif isinstance(exc, duckdb.IOException) and "lock" in str(exc).lower():
-            error = "拆分库正被占用，请先关闭原拆分工具或其他使用此库的程序再重试。"
         else:
-            error = str(exc) or type(exc).__name__
+            error = failure_message(exc, request.get("op") if isinstance(request, dict) else None)
+            if budget and error.startswith("内存不足"):
+                error = "\n".join(filter(None, (error, budget, phase)))
         send({"error": error})
 
 

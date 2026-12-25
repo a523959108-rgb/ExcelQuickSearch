@@ -10,19 +10,18 @@ import sqlite3
 import tempfile
 import threading
 import uuid
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from datetime import date, datetime
 from decimal import Decimal, localcontext
 from itertools import chain, groupby
 from pathlib import Path
 
 import duckdb
-from openpyxl import Workbook, load_workbook
+from openpyxl import Workbook
 from openpyxl.cell import WriteOnlyCell
-from openpyxl.worksheet._reader import FORMULA_TAG, WorkSheetParser
 
 import core
+from xlsx_input import open_input, worksheet_rows
 from core import ExportCancelled, field_choices, json_value, normalize_field, parse_date_parts, sheet_columns
 
 # All five members are native, compressed columns. Mixed Excel columns can
@@ -75,38 +74,6 @@ def decode_sql(col):
     return f"CASE left({col},1) {cases} END"
 
 
-class CachedValueParser(WorkSheetParser):
-    """Read a cached result and its formula marker in the same XML pass."""
-
-    def parse_cell(self, element):
-        cell = super().parse_cell(element)
-        if cell["value"] is None and element.find(FORMULA_TAG) is not None:
-            if element.get("t") == "str":
-                cell["value"] = ""
-            else:
-                raise ValueError(
-                    f"第 {cell['row']} 行第 {cell['column']} 列的公式缺少缓存结果，请用 Excel 重算并保存。"
-                )
-        return cell
-
-
-def worksheet_rows(ws, xml):
-    wb = ws.parent
-    parser = CachedValueParser(
-        xml,
-        ws._shared_strings,
-        data_only=True,
-        epoch=wb.epoch,
-        date_formats=wb._date_formats,
-        timedelta_formats=wb._timedelta_formats,
-    )
-    for pos, cells in parser.parse():
-        values = [None] * max((c["column"] for c in cells), default=0)
-        for cell in cells:
-            values[cell["column"] - 1] = cell["value"]
-        yield pos, values
-
-
 def excel_cells(sheet, values):
     for value in values:
         if isinstance(value, str) and value.startswith("="):
@@ -121,9 +88,19 @@ def excel_cells(sheet, values):
 def interruptible(event):
     try:
         yield
-    except duckdb.InterruptException:
+    except (duckdb.InterruptException, sqlite3.OperationalError):
         cancelled(event)
         raise
+
+
+class Utf8CsvOutput:
+    """Return the actual encoded record size, including CSV quoting and line endings."""
+
+    def __init__(self, binary):
+        self.binary = binary
+
+    def write(self, record):
+        return self.binary.write(record.encode("utf-8"))
 
 
 def spool_rows(path, columns, rows, event, audit=False):
@@ -131,10 +108,10 @@ def spool_rows(path, columns, rows, event, audit=False):
     date_positions = [keys.index(k) if k in columns else None for k in ("年", "月", "日")]
     dated = None not in date_positions
     money = [monetary(name) for name in columns.values()]
-    total = 0
+    total = longest = 0
     audit_totals = {}
-    with gzip.open(path, "wt", newline="", encoding="utf-8", compresslevel=1) as file:
-        writer = csv.writer(file, lineterminator="\r\n")
+    with gzip.open(path, "wb", compresslevel=1) as file:
+        writer = csv.writer(Utf8CsvOutput(file), lineterminator="\r\n")
         for row_number, values in rows:
             if total % 1024 == 0:
                 cancelled(event)
@@ -149,7 +126,7 @@ def spool_rows(path, columns, rows, event, audit=False):
                 continue
             day = parse_date_parts(*(values[i] for i in date_positions)) if dated else None
             cells = [wire(v, m) for v, m in zip(values, money)]
-            writer.writerow([row_number, day, *cells])
+            longest = max(longest, writer.writerow([row_number, day, *cells]))
             if audit:
                 month = day.strftime("%Y-%m") if day else ""
                 count, sums = audit_totals.setdefault(month, [0, [Decimal(0) for _ in keys]])
@@ -158,7 +135,7 @@ def spool_rows(path, columns, rows, event, audit=False):
                     if money[i] and token[:1] in ("i", "m", "n"):
                         sums[i] += Decimal(token[1:])
             total += 1
-    return total, audit_totals
+    return total, audit_totals, longest
 
 
 def spool_excel(item, workdir, event):
@@ -170,33 +147,31 @@ def spool_excel(item, workdir, event):
             cancelled(event)
             digest.update(block)
         handle.seek(0)
-        wb = load_workbook(handle, read_only=True, data_only=True)
         try:
-            ws = wb.worksheets[0]
-            # Read physical cells so incorrect worksheet dimensions or unlabelled
-            # trailing columns cannot truncate an otherwise valid snapshot.
-            with ws._get_source() as xml:
-                rows = worksheet_rows(ws, xml)
-                prefix = []
-                header = 1
-                labels = []
-                for pos, values in rows:
-                    if pos == 1:
-                        labels = values
-                    if pos <= 30 and sum(v is not None and bool(str(v).strip()) for v in values) >= 2:
-                        header, labels = pos, values
-                        break
-                    prefix.append((pos, values))
-                    if pos >= 30:
-                        break
-                columns = sheet_columns(labels)
-                remaining = chain(((p, v) for p, v in prefix if p > header), rows)
-                total, _ = spool_rows(output, columns, remaining, event)
-            return output, str(path), ws.title, digest.hexdigest(), columns, total
+            with open_input(handle, workdir, event) as wb:
+                ws = wb.worksheets[0]
+                # Read physical cells so incorrect worksheet dimensions or unlabelled
+                # trailing columns cannot truncate an otherwise valid snapshot.
+                with ws._get_source() as xml:
+                    rows = worksheet_rows(ws, xml, event)
+                    prefix = []
+                    header = 1
+                    labels = []
+                    for pos, values in rows:
+                        if pos == 1:
+                            labels = values
+                        if pos <= 30 and sum(v is not None and bool(str(v).strip()) for v in values) >= 2:
+                            header, labels = pos, values
+                            break
+                        prefix.append((pos, values))
+                        if pos >= 30:
+                            break
+                    columns = sheet_columns(labels)
+                    remaining = chain(((p, v) for p, v in prefix if p > header), rows)
+                    total, _, longest = spool_rows(output, columns, remaining, event)
+                return output, str(path), ws.title, digest.hexdigest(), columns, total, longest
         except ValueError as exc:
             raise ValueError(f"{path}：{exc}") from exc
-        finally:
-            wb.close()
 
 
 class Warehouse:
@@ -218,10 +193,24 @@ class Warehouse:
         if read_only and read_temp is not None:
             # DuckDB otherwise spills large sorts alongside the source database.
             config["temp_directory"] = str(Path(read_temp) / "sort")
-        self.db = duckdb.connect(str(self.path), read_only=read_only, config=config)
+        if read_only:
+            self.db = duckdb.connect(str(self.path), read_only=True, config=config)
+        else:
+            # ATTACH accepts a row group size for this connection, including
+            # existing databases. Only new files use smaller storage blocks:
+            # each typed Excel column has multiple UNION member buffers.
+            # The attached file is the sole writable persistent catalog.
+            self.db = duckdb.connect(":memory:", config={"temp_directory": str(self.path) + ".tmp"})
         try:
             self.db.execute("SET threads=4")
             self.db.execute("SET preserve_insertion_order=false")
+            if not read_only:
+                # ATTACH requires a literal. Let DuckDB quote it, including
+                # apostrophes and backslashes in Windows paths.
+                name = duckdb.ConstantExpression(str(self.path))
+                block_size = ", BLOCK_SIZE 65536" if new else ""
+                self.db.execute(f"ATTACH {name} AS eqs_split (ROW_GROUP_SIZE 8192{block_size})")
+                self.db.execute("USE eqs_split")
             if new:
                 with self.transaction():
                     self.db.execute(DDL)
@@ -239,7 +228,9 @@ class Warehouse:
             yield
             self.db.execute("COMMIT")
         except BaseException:
-            self.db.execute("ROLLBACK")
+            # An interrupted query or failed COMMIT may have already aborted it.
+            with suppress(duckdb.Error):
+                self.db.execute("ROLLBACK")
             raise
 
     def interrupt(self):
@@ -269,20 +260,15 @@ class Warehouse:
                 str(day) for (day,) in self.db.execute("SELECT day FROM calendar ORDER BY day").fetchall()
             ]
 
-    def start_batch(self):
-        self.db.execute("CREATE TEMP TABLE incoming AS SELECT * FROM details LIMIT 0")
-        return uuid.uuid4().hex
-
     def load_file(self, batch, file):
-        csv_path, source, sheet, fingerprint, columns, total = file
+        csv_path, source, sheet, fingerprint, columns, total, longest = file
         catalog = dict(self.db.execute("SELECT field_key,id FROM columns_catalog").fetchall())
         physical = []
         for key, display in columns.items():
             if key not in catalog:
                 i = len(catalog)
                 self.db.execute("INSERT INTO columns_catalog VALUES (?,?,?)", [i, key, display])
-                for table in ("details", "incoming"):
-                    self.db.execute(f"ALTER TABLE {table} ADD COLUMN f{i} {CELL}")
+                self.db.execute(f"ALTER TABLE details ADD COLUMN f{i} {CELL}")
                 catalog[key] = i
             physical.append(f"f{catalog[key]}")
         fid = self.db.execute("SELECT coalesce(max(id),0)+1 FROM sources").fetchone()[0]
@@ -290,6 +276,10 @@ class Warehouse:
             "INSERT INTO sources VALUES (?,?,?,?,?,?)", [fid, batch, source, sheet, fingerprint, total]
         )
         if total:
+            # Allocate for the widest *encoded* record, not 128 MiB per scanner
+            # buffer. Round up to a 256 KiB boundary with room for a terminator.
+            block = 256 * 1024
+            buffer = (longest // block + 1) * block
             csv_schema = ",".join(
                 ["'rownum':'BIGINT'", "'day':'DATE'"] + [f"'{c}':'VARCHAR'" for c in physical]
             )
@@ -297,9 +287,10 @@ class Warehouse:
             projection = ",".join(["?", "rownum", "day", *(decode_sql(c) for c in physical)])
             count = self.db.execute(
                 f"""
-                INSERT INTO incoming ({names}) SELECT {projection}
+                INSERT INTO details ({names}) SELECT {projection}
                 FROM read_csv(?,columns={{{csv_schema}}},header=false,auto_detect=false,
-                              delim=',',quote='"',escape='"',new_line='\\r\\n',nullstr='',null_padding=true,parallel=false,max_line_size=134217728,buffer_size=134217728)
+                              delim=',',quote='"',escape='"',new_line='\\r\\n',nullstr='',null_padding=true,
+                              parallel=false,max_line_size={buffer},buffer_size={buffer})
             """,
                 [fid, str(csv_path)],
             ).fetchone()[0]
@@ -309,15 +300,27 @@ class Warehouse:
 
     def publish(self, batch, event):
         cancelled(event)
+        # load_file appends directly inside this transaction. Monotonic source IDs
+        # delimit its uncommitted rows, so replacement never needs a second copy
+        # of every UNION column or a global sort of the new details.
+        first_id, total = self.db.execute(
+            "SELECT min(id),coalesce(sum(input_rows),0) FROM sources WHERE batch=?", [batch]
+        ).fetchone()
+        inserted = self.db.execute("SELECT count(*) FROM details WHERE source_id>=?", [first_id]).fetchone()[0]
+        if inserted != total:
+            raise ValueError(f"批次行数不一致：{inserted} / {total}")
         self.db.execute(
-            "CREATE TEMP TABLE batch_days AS SELECT business_date AS day,count(*) AS n FROM incoming WHERE business_date IS NOT NULL GROUP BY 1"
+            """CREATE TEMP TABLE batch_days AS SELECT business_date AS day,count(*) AS n
+               FROM details WHERE source_id>=? AND business_date IS NOT NULL GROUP BY 1""",
+            [first_id],
         )
         overlap, replaced = self.db.execute(
             "SELECT count(*),coalesce(sum(row_count),0) FROM calendar JOIN batch_days USING(day)"
         ).fetchone()
         if overlap:
             deleted = self.db.execute(
-                "DELETE FROM details WHERE business_date IN (SELECT day FROM batch_days)"
+                "DELETE FROM details WHERE source_id<? AND business_date IN (SELECT day FROM batch_days)",
+                [first_id],
             ).fetchone()[0]
             if deleted != replaced:
                 raise ValueError(f"覆盖前旧明细与日历行数不符：{deleted} / {replaced}")
@@ -332,18 +335,9 @@ class Warehouse:
             [batch, batch],
         ).fetchone()[0]
         self.db.execute("INSERT OR REPLACE INTO calendar SELECT day,n FROM batch_days")
-        inserted = self.db.execute(
-            "INSERT INTO details SELECT * FROM incoming ORDER BY business_date,source_id,source_row"
-        ).fetchone()[0]
-        total = self.db.execute(
-            "SELECT coalesce(sum(input_rows),0) FROM sources WHERE batch=?", [batch]
-        ).fetchone()[0]
-        if inserted != total:
-            raise ValueError(f"批次行数不一致：{inserted} / {total}")
         self.db.execute(
             "INSERT INTO batches VALUES (?,current_timestamp,?,?,?)", [batch, total, replaced, overlap]
         )
-        self.db.execute("DROP TABLE incoming")
         dated = self.db.execute("SELECT coalesce(sum(n),0) FROM batch_days").fetchone()[0]
         self.db.execute("DROP TABLE batch_days")
         self.refresh_analysis_view()
@@ -372,14 +366,23 @@ class Warehouse:
             interruptible(cancel_event),
             tempfile.TemporaryDirectory(prefix=".split-import-", dir=self.path.parent) as tmp,
         ):
-            with self.transaction(), ThreadPoolExecutor(max_workers=min(4, len(paths))) as pool:
-                batch = self.start_batch()
-                for file in pool.map(lambda item: spool_excel(item, tmp, cancel_event), enumerate(paths)):
+            with self.transaction():
+                batch = uuid.uuid4().hex
+                for index, path in enumerate(paths):
+                    cancelled(cancel_event)
+                    label = f"文件 {index + 1}/{len(paths)}"
+                    if progress:
+                        progress(f"正在读取{label}")
+                    file = spool_excel((index, path), tmp, cancel_event)
+                    cancelled(cancel_event)
+                    shape = f"{file[5]:,} 行、{len(file[4]):,} 列"
+                    if progress:
+                        progress(f"{label} 解析完成，正在写入 {shape}")
                     cancelled(cancel_event)
                     self.load_file(batch, file)
                     file[0].unlink()
                     if progress:
-                        progress(f"已读取 {Path(file[1]).name}，{file[-1]:,} 行")
+                        progress(f"已读取{label}，{shape} 已写入，等待提交")
                 message = self.publish(batch, cancel_event)
             if progress:
                 progress(message)
@@ -396,6 +399,8 @@ class Warehouse:
             localcontext() as ctx,
         ):
             ctx.prec = 60
+            if cancel_event is not None:
+                old.set_progress_handler(cancel_event.is_set, 10000)
             old.execute("BEGIN")
             tasks = old.execute(
                 "SELECT task_id FROM import_task WHERE status='READY' ORDER BY created_at,rowid"
@@ -406,7 +411,7 @@ class Warehouse:
                 raise ValueError("请将旧 SQLite 迁入新建空库，以免旧快照覆盖已有日期。")
             for task in pending:
                 cancelled(cancel_event)
-                batch = self.start_batch()
+                batch = uuid.uuid4().hex
                 columns = dict(
                     old.execute(
                         "SELECT normalized_name,display_name FROM source_column WHERE task_id=? ORDER BY rowid",
@@ -422,13 +427,23 @@ class Warehouse:
                         "SELECT file_id,file_path,sheet_name FROM source_file WHERE task_id=?", (task,)
                     )
                 }
+                # Sort just the narrow legacy keys. LIMIT -1 prevents SQLite
+                # flattening this into a sort carrying every raw JSON payload.
                 rows = old.execute(
-                    "SELECT file_id,source_row,raw_json FROM staging_row WHERE task_id=? ORDER BY file_id,source_row,row_id",
+                    """SELECT src.file_id,src.source_row,body.raw_json
+                       FROM (SELECT file_id,source_row,row_id FROM staging_row WHERE task_id=?
+                             ORDER BY file_id,source_row,row_id LIMIT -1) AS src
+                       CROSS JOIN staging_row AS body ON src.row_id=body.row_id
+                       ORDER BY src.file_id,src.source_row,src.row_id""",
                     (task,),
                 )
                 verified = 0
-                for fid, group in groupby(rows, lambda row: row[0]):
+                for index, (fid, group) in enumerate(groupby(rows, lambda row: row[0]), 1):
+                    cancelled(cancel_event)
                     source, sheet = files[fid]
+                    label = f"旧批次文件 {index}/{len(files)}"
+                    if progress:
+                        progress(f"正在读取{label}")
                     spool = Path(tmp) / "migration.csv.gz"
 
                     def values():
@@ -439,12 +454,15 @@ class Warehouse:
                                 raise ValueError(f"{source} 第 {pos} 行包含旧字段目录中不存在的列：{sorted(unknown)}")
                             yield pos, [row.get(k) for k in keys]
 
-                    total, audit = spool_rows(spool, converted, values(), cancel_event, audit=True)
+                    total, audit, longest = spool_rows(spool, converted, values(), cancel_event, audit=True)
+                    if progress:
+                        progress(f"{label} 解析完成，正在写入 {total:,} 行、{len(converted):,} 列")
+                    cancelled(cancel_event)
                     # Old caches do not contain an Excel file hash. Keep undated
                     # rows from each legacy source independently; migrated_tasks guards replays.
                     fingerprint = f"sqlite:{task}:{fid}"
                     file_id, physical = self.load_file(
-                        batch, (spool, source, sheet, fingerprint, converted, total)
+                        batch, (spool, source, sheet, fingerprint, converted, total, longest)
                     )
                     metrics = [
                         (i, c)
@@ -457,7 +475,7 @@ class Warehouse:
                     ]
                     select = ",".join(["coalesce(strftime(business_date,'%Y-%m'),'')", "count(*)", *sums])
                     actual = self.db.execute(
-                        f"SELECT {select} FROM incoming WHERE source_id=? GROUP BY 1", [file_id]
+                        f"SELECT {select} FROM details WHERE source_id=? GROUP BY 1", [file_id]
                     ).fetchall()
                     for month, count, *amounts in actual:
                         expected_n, expected_sums = audit.pop(month)
@@ -475,6 +493,7 @@ class Warehouse:
                 self.db.execute("INSERT INTO migrated_tasks VALUES (?)", [task])
                 if progress:
                     progress(f"旧批次 {task} 行数与分月金额核对通过。{message}")
+                cancelled(cancel_event)
             return self.restore()
 
     def export_query(self, selected, customer, region, rules, start, end, names, today, *, grouped=False):

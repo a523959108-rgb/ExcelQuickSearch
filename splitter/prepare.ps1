@@ -23,6 +23,8 @@ try {
     Copy-Item (Join-Path $pythonHome 'LICENSE.txt') "$package/PYTHON-LICENSE.txt"
     & "$package/eqs-split.exe" --self-test
     if ($LASTEXITCODE) { throw 'Bundled splitter self-test failed' }
+    & $py "$PSScriptRoot/verify_wide.py" "$package/eqs-split.exe"
+    if ($LASTEXITCODE) { throw 'Bundled splitter wide XLSX regression failed' }
     if (Test-Path $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
     Copy-Item $package $stage -Recurse
 } finally {
