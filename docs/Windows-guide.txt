@@ -3,7 +3,11 @@
 一、与稳定版分开使用
 · 请解压便携包到新的可写目录，保留 portable.flag、npu 和 splitter 子目录，打开 ExcelQuickSearchBeta.exe。安装版可与稳定版并存，配置目录为 %APPDATA%\ExcelQuickSearch Beta。升级时仅更新自己的 Beta 安装。不要覆盖稳定版目录。
 · 请新建测试资料库，或使用备份的独立副本。不要让两个版本同时使用同一个库。正常使用可以不安装 Redis，也无需独显或 NPU。便携版需 WebView2，安装版可联网补装。
-· 版本未签名。请从 GitHub Releases 下载并核对 SHA256SUMS.txt，遵守单位数据管理要求。Windows NVIDIA、Intel NPU 与 Excel/WPS 组合尚需对应设备验证。
+· 程序无 Windows Authenticode 签名。请从 GitHub Releases 下载并核对 SHA256SUMS.txt，遵守单位数据管理要求。Windows NVIDIA、Intel NPU 与 Excel/WPS 组合尚需对应设备验证。
+
+GitHub 自动更新
+· 从本版起，两个工作台右上角「Beta 更新」可手动检查或关闭自动检查。启动后和常驻每 24 小时会查询本仓库 Windows Beta 版本，不发送表格、查询内容和数据库。无法连接时工作台仍可用。
+· 看到「有更新」后保存工作，等同步、导入、拆分和导出结束。点「更新并重启」后自动下载、核对签名和文件摘要并安装。如下载失败请重试，或在 GitHub Release 手动下载。便携版只下载完整 ZIP 并定位文件，退出后请解压至新目录。
 
 双工作台使用与升级
 · 上一版 Beta 安装用户运行新版安装包，点击「更新」。首次进入数据拆分时会创建独立的空拆分库。安装版默认位置为 %LOCALAPPDATA%\com.a523959108.eqs.beta\splitter，便携版为程序目录下 data\splitter。请自行备份工作库。不要单独复制主 EXE 运行。

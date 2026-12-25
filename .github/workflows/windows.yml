@@ -6,11 +6,13 @@ on:
     paths-ignore:
       - '**/*.md'
       - 'docs/**'
+      - 'updates/windows-x64.json'
   pull_request:
     branches: [main, beta]
     paths-ignore:
       - '**/*.md'
       - 'docs/**'
+      - 'updates/windows-x64.json'
 
 permissions:
   contents: read

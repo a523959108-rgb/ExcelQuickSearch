@@ -5,6 +5,8 @@ mod background;
 mod npu;
 mod office;
 mod split;
+mod update_lock;
+mod updater;
 use admin::Settings;
 use eqs_core::{
     database, diagnostics,
@@ -54,11 +56,24 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 async fn worker<T: Send + 'static>(action: impl FnOnce() -> Res<T> + Send + 'static) -> Res<T> {
-    tauri::async_runtime::spawn_blocking(action)
-        .await
-        .map_err(err)?
+    tauri::async_runtime::spawn_blocking(move || {
+        let _task = update_lock::TASKS.enter()?;
+        action()
+    })
+    .await
+    .map_err(err)?
+}
+pub(super) fn with_update_lock<T>(app: &AppHandle, action: impl FnOnce() -> Res<T>) -> Res<T> {
+    update_lock::TASKS.install(|| {
+        if app.state::<Library>().locking.load(SeqCst) {
+            return Err("资料库正在锁定，请稍后再安装更新".into());
+        }
+        action()
+    })
 }
 fn with_db<T>(app: &AppHandle, write: bool, op: impl FnOnce(&Path) -> Res<T>) -> Res<T> {
+    // Watcher sync and scheduled backup run outside worker().
+    let _task = update_lock::TASKS.enter()?;
     let lib = app.state::<Library>();
     let _write = if write {
         Some(lib.writing.try_lock().map_err(|_| BUSY)?)
@@ -411,6 +426,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             admin::admin,
             npu::field_advice,
+            updater::beta_update,
             split::split_op,
             split::split_pick,
             split::split_cancel,

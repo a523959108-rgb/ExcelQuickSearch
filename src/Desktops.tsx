@@ -6,6 +6,7 @@ import {ColumnSizer,fitWidth,useColumnWidths} from './ColumnSizer'
 import {split,splitPick,type SplitLookup} from './splitApi'
 import {useEvent} from './useDesk'
 import './Desktops.css'
+import {BetaUpdates} from './BetaUpdates'
 
 const SplitDesk=lazy(()=>import('./SplitDesk').then(m=>({default:m.SplitDesk})))
 const modeKey='eqs.lastDesk'
@@ -35,6 +36,7 @@ export function Desktops({children}:{children:ReactNode}){
    {!splitting&&working&&<small className="clip" role="status">拆分工作台 · {working}</small>}
    {splitting?<small className="line"><ShieldCheck/>仅处理本工作台正式导入的数据</small>:
     <button className="warehouse-link" title="临时查询当前或其他拆分库，不加入索引" onClick={()=>show(true)}><FileSearch/>只读查拆分库</button>}
+   <BetaUpdates working={!!working}/>
   </nav>
   <div ref={query} hidden={splitting} className="query-host">{started.query&&children}</div>
   <div hidden={!splitting} className="split-host">{started.split&&<Suspense fallback={<div className="center"><LoaderCircle className="spin"/>正在加载拆分工作台</div>}><SplitDesk/></Suspense>}</div>
@@ -87,7 +89,7 @@ function ReadWarehouse({close,initial}:{close:()=>void,initial:string}){
    }
   }catch(e){fail(String(e))}
  }
- const size=(h:string)=>preview?.name===h?preview.w:widths[h]??160
+ const size=(h:string)=>preview?.name===h?preview.w:widths[h]??(/^(年|月|日)$/.test(h)?80:150)
  return <Modal title="只读查拆分库" wide close={close}>
   <div className="warehouse-reader stack">
    <div className="line">

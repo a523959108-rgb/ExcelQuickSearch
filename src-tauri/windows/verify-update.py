@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import sqlite3
 import subprocess
+from tempfile import TemporaryFile
 import time
 import winreg
 
@@ -25,6 +26,33 @@ def registered(name):
 def simulate_version(version):
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, KEY, 0, winreg.KEY_SET_VALUE) as key:
         winreg.SetValueEx(key, "DisplayVersion", 0, winreg.REG_SZ, version)
+
+
+def split_request(worker, op, db, **args):
+    # Only the frozen worker has DuckDB installed. Keep stdin open until exit:
+    # the worker treats an early EOF as a request to cancel the transaction.
+    request = {"op": op, "args": {"db": str(db), **args}}
+    with TemporaryFile() as output, subprocess.Popen(
+        [worker], stdin=subprocess.PIPE, stdout=output
+    ) as process:
+        try:
+            process.stdin.write(json.dumps(request).encode("utf-8") + b"\n")
+            process.stdin.flush()
+            assert process.wait(timeout=45) == 0, f"Splitter {op} failed"
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+        output.seek(0)
+        reply = json.loads(output.readlines()[-1])
+        assert "result" in reply, f"Splitter {op}: {reply}"
+        return reply["result"]
+
+
+def check_preserved(originals, stage):
+    for path, data in originals.items():
+        assert path.read_bytes() == data, f"{stage} modified {path}"
+    print(f"{stage}: both SQLite indexes, standalone and Beta DuckDBs, and settings preserved byte for byte")
 
 
 def install_previous(folder):
@@ -94,7 +122,8 @@ def main():
     else:
         raise RuntimeError("Refusing to update an existing installation on this machine")
 
-    version = json.loads((ROOT / "tauri.conf.json").read_text(encoding="utf-8"))["version"]
+    tauri = json.loads((ROOT / "tauri.conf.json").read_text(encoding="utf-8"))
+    version = tauri["version"]
     release = ROOT / "target/release"
     setup, = (release / "bundle/nsis").glob("*-setup.exe")
     fixture = Path(os.environ["RUNNER_TEMP"]) / "EQS upgrade"
@@ -105,10 +134,12 @@ def main():
     # Tauri stamps NSIS payloads, then restores the unstamped portable EXE.
     binary = (release / installed.name).read_bytes()
     expected = sha256(binary.replace(b"__TAURI_BUNDLE_TYPE_VAR_UNK", b"__TAURI_BUNDLE_TYPE_VAR_NSS", 1)).digest()
-    assert sha256(installed.read_bytes()).digest() != expected
+    previous_binary = installed.read_bytes()
+    assert sha256(previous_binary).digest() != expected
 
     custom = fixture / "业务库.db"
-    default = Path(os.environ["LOCALAPPDATA"]) / "ExcelQuickSearch Beta/data/eqs_index.db"
+    local = Path(os.environ["LOCALAPPDATA"])
+    default = local / "ExcelQuickSearch Beta/data/eqs_index.db"
     config = Path(os.environ["APPDATA"]) / "ExcelQuickSearch Beta/bootstrap.json"
     config.parent.mkdir(parents=True, exist_ok=True)
     config.write_text(json.dumps({"db_path": str(custom), "settings": {"tray": True}}), encoding="utf-8")
@@ -122,7 +153,17 @@ def main():
     stable.parent.mkdir(parents=True, exist_ok=True)
     with stable.open("xb") as f:
         f.write(b"stable config must remain untouched")
-    originals = {path: path.read_bytes() for path in (custom, default, config, stable)}
+    # Seed different contents at the two real default locations. The former
+    # standalone splitter's existing library must not replace the Beta library.
+    standalone = local / "ExcelCustomerSplitter/splitter.duckdb"
+    integrated = local / tauri["identifier"] / "splitter/splitter.duckdb"
+    staged_worker = ROOT / "splitter-runtime/eqs-split.exe"
+    sample = ROOT.parent / "splitter/test_samples/客户拆分测试数据_1.xlsx"
+    split_request(staged_worker, "create", standalone)
+    seeded = split_request(staged_worker, "import", standalone, files=[str(sample)])
+    assert seeded["rows"] == 32
+    split_request(staged_worker, "create", integrated)
+    originals = {path: path.read_bytes() for path in (custom, default, config, stable, standalone, integrated)}
 
     # No switches: exercise the exact UI a user sees by opening the installer.
     process = subprocess.Popen([setup])
@@ -136,6 +177,7 @@ def main():
     assert registered("DisplayVersion") == version
     assert Path(registered("InstallLocation")) == folder
     assert sha256(installed.read_bytes()).digest() == expected
+    check_preserved(originals, "Interactive upgrade")
     runtime = ROOT / "npu-runtime"
     for item in runtime.rglob("*"):
         if item.is_file():
@@ -152,13 +194,28 @@ def main():
     subprocess.run([installed, "--self-test"], check=True, timeout=30)
     print(f"Upgraded to {version} in {folder}")
 
+    # Exercise the updater's passive path too. Restore the old binary so a
+    # registry-only change cannot pass. Tauri NSIS forwards /ARGS to the /R
+    # relaunch, running the isolated self-test instead of opening the WebView.
+    simulate_version(PREVIOUS_VERSION)
+    installed.write_bytes(previous_binary)
+    subprocess.run([setup, "/P", "/UPDATE", "/R", "/ARGS", "--self-test"], check=True, timeout=90)
+    assert registered("DisplayVersion") == version
+    assert Path(registered("InstallLocation")) == folder
+    assert sha256(installed.read_bytes()).digest() == expected
+    check_preserved(originals, "Passive upgrade /P /UPDATE /R /ARGS --self-test")
+    subprocess.run([installed, "--self-test"], check=True, timeout=30)
+    worker = folder / "splitter/eqs-split.exe"
+    for db, count in ((standalone, 32), (integrated, 0)):
+        page = split_request(worker, "lookup", db, q="", field="", offset=0, limit=1)
+        assert page["total"] == count, f"Unexpected split records after update in {db}"
+    print("Installed worker reopened standalone (32 rows) and Beta (0 rows) DuckDBs independently")
+
     simulate_version("999.0.0")
     downgrade = subprocess.run([setup, "/S", "/UPDATE"], timeout=30)
     assert downgrade.returncode != 0 and registered("DisplayVersion") == "999.0.0"
     assert sha256(installed.read_bytes()).digest() == expected
-    for path, data in originals.items():
-        assert path.read_bytes() == data, f"Upgrade modified {path}"
-    print("Downgrade blocked. Both databases and settings preserved byte for byte.")
+    check_preserved(originals, "Downgrade blocked")
 
 
 if __name__ == "__main__":

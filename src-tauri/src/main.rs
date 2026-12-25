@@ -8,6 +8,8 @@ mod desktop;
 mod desktop {
     mod npu;
     mod split;
+    mod update_lock;
+    mod updater;
 }
 
 #[cfg(windows)]

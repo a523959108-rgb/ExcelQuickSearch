@@ -1,0 +1,11 @@
+.desk-switch .beta-entry{padding:0 8px;gap:5px}
+.desk-switch .beta-entry.beta-new{background:var(--soft);color:var(--green);border-color:var(--line);font-weight:600}
+.beta-dialog .beta-state{padding:12px 14px;gap:12px;background:var(--wash);color:var(--muted);border-radius:8px;font-size:12px}
+.beta-dialog .beta-state strong{font-size:14px;color:var(--green)}
+.beta-dialog .beta-state svg{width:22px;height:22px;color:var(--green)}
+.beta-dialog .beta-notes{max-height:22vh;overflow:auto;margin:14px 0 8px;white-space:pre-wrap;line-height:1.7;user-select:text}
+.beta-dialog .beta-policy{margin-top:16px;border-top:1px solid var(--line);padding-top:16px}
+.beta-dialog .beta-policy p{font-size:12px;margin:6px 0 0 22px}
+.beta-dialog .beta-progress{margin-top:16px;color:var(--muted)}
+.beta-dialog progress{width:100%;display:block;accent-color:var(--green)}
+.beta-dialog .path{user-select:text}

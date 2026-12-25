@@ -9,7 +9,7 @@
 .query-host>.desk,.query-host>.boot,.query-host>.welcome{height:100%}
 dialog:has(.warehouse-reader){width:min(94vw,1260px)}
 .warehouse-reader{padding-top:10px}
-.warehouse-reader .reader-grid{overflow:auto;height:min(50vh,510px);border:1px solid var(--line);border-radius:6px;isolation:isolate}
+.warehouse-reader .reader-grid{overflow:auto;height:clamp(150px,calc(85vh - 345px),510px);border:1px solid var(--line);border-radius:6px;isolation:isolate}
 .reader-grid table{table-layout:fixed;border-collapse:separate;border-spacing:0}
 .reader-grid th,.reader-grid td{white-space:nowrap;border-bottom:1px solid var(--line);border-right:1px solid var(--line);text-align:left;overflow:hidden;text-overflow:ellipsis;padding:0}
 .reader-grid th{position:sticky;top:0;z-index:1;background:var(--wash);padding:7px 12px}
