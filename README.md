@@ -6,6 +6,8 @@ Windows 本地表格检索、批量对账、图钉对照和带列头导出。数
 
 [下载 Windows x64 安装包](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.1/ExcelQuickSearch-0.6.0-beta.1-x64-setup.exe) · [下载便携版](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.1/ExcelQuickSearch-0.6.0-beta.1-x64-portable.zip) · [双工作台样表](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.1/ExcelQuickSearch-0.6.0-beta.1-samples.zip) · [发布说明和校验值](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.6.0-beta.1) · [稳定版 0.4.0](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.4.0)
 
+[双工作台图解](docs/beta6/workbenches.md) · [构建与测试](https://github.com/a523959108-rgb/ExcelQuickSearch/actions/runs/51759855423) · [Windows 测试报告](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.1/Windows-tests.md) · [百万行压测数据](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.1/Windows-benchmark.csv) · [构建提交](https://github.com/a523959108-rgb/ExcelQuickSearch/commit/fa1ac2041385f5ef88aa34acb5d34a877e80f7d6)
+
 同一个窗口顶部切换工作台，切换时保留各自的进度，重启后回到上次的工作台。已有 Beta 用户打开安装包点「更新」。便携版解压到新目录，保留 `npu`、`splitter` 和 `portable.flag`，启动 `ExcelQuickSearchBeta.exe`。无需安装 Python、DuckDB 或 Office。Windows 程序未使用 Authenticode 签名，需要 WebView2。稳定版和 Beta 可并装，避免同时打开同一数据库。
 
 | 要做的事 | 从哪里开始 | 哪些数据会参与 |
