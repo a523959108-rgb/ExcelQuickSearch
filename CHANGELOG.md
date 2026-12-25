@@ -1,6 +1,8 @@
 # ExcelQuickSearch 变更记录
 
-## 0.6.0-beta.2 · 拆分库与临时表双向联查
+## 0.6.0-beta.2 · 修复宽表导入内存不足，支持拆分库与临时表双向联查
+
+[Windows 下载](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.6.0-beta.2) · [双工作台图解](docs/beta6/workbenches.md) · [构建与测试](https://github.com/a523959108-rgb/ExcelQuickSearch/actions/runs/51769170297) · [Windows 测试报告](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.2/Windows-tests.md) · [百万行压测数据](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.2/Windows-benchmark.csv) · [构建提交](https://github.com/a523959108-rgb/ExcelQuickSearch/commit/924d1e640dc20cd24fee5833bb7af971783a81e3)
 
 - 快速查询可选用一个或多个拆分库的只读快照。临时表和拆分明细可以互换主表、目标表，支持搜索、点选联查、整列批量比对、图钉和导出。保留原来的临时只读预览。
 - 只有确认加入才将全部正式明细存入当前查询资料库。正式导入或旧库迁移后，在本次运行中提醒手动刷新。普通同步、重建和重启均保留原快照。停用、移除和刷新只作用于快速查询。
