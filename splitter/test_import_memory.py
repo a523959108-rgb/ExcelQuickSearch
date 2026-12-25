@@ -31,6 +31,35 @@ class ImportMemoryTests(unittest.TestCase):
         self.store.db.execute("SET memory_limit='96MiB'")
         self.store.db.execute("SET write_buffer_row_group_count=1")
 
+    def changing_headers(self):
+        # Cross an 8192-row group before introducing the next file's new
+        # column. Interleaving INSERT / ALTER / INSERT breaks DuckDB 1.5.4.
+        def rows(name):
+            yield ["客户", name]
+            for i in range(8193):
+                yield [name, i]
+
+        return [write_excel(self.root / f"{name}.xlsx", rows(name)) for name in ("合同号", "订单号")]
+
+    def check_changing_headers(self):
+        self.assertEqual(list(self.store.fields()), ["客户", "合同号", "订单号"])
+        self.assertEqual(self.store.db.execute(
+            "SELECT f0, count(*), count(f1), count(f2), count(DISTINCT coalesce(f1,f2)) "
+            "FROM details GROUP BY source_id,f0 ORDER BY source_id"
+        ).fetchall(), [("合同号", 8193, 8193, 0, 8193), ("订单号", 8193, 0, 8193, 8193)])
+
+    def test_new_columns_after_large_excel_file(self):
+        self.store.import_files(self.changing_headers())
+        self.check_changing_headers()
+
+    def test_new_columns_after_large_legacy_batch(self):
+        legacy = self.root / "历史.sqlite3"
+        with closing(ImportStore(legacy)) as source:
+            for path in self.changing_headers():
+                source.import_files([path])
+        self.store.migrate_sqlite(legacy)
+        self.check_changing_headers()
+
     def test_new_library_reopens_in_original_tool(self):
         path = self.root / "新库.duckdb"
         source = write_excel(self.root / "甲客户.xlsx", [["客户", "合同号"], ["甲", "000120"]])

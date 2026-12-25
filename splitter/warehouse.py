@@ -260,17 +260,25 @@ class Warehouse:
                 str(day) for (day,) in self.db.execute("SELECT day FROM calendar ORDER BY day").fetchall()
             ]
 
-    def load_file(self, batch, file):
-        csv_path, source, sheet, fingerprint, columns, total, longest = file
+    def prepare_columns(self, schemas, event):
+        # DuckDB cannot reliably ALTER a table with transaction-local row
+        # groups and then append more data. Finish all DDL before the first
+        # insert, in first-seen order, including across legacy migration tasks.
         catalog = dict(self.db.execute("SELECT field_key,id FROM columns_catalog").fetchall())
-        physical = []
-        for key, display in columns.items():
-            if key not in catalog:
+        for columns in schemas:
+            for key, display in columns.items():
+                if key in catalog:
+                    continue
+                cancelled(event)
                 i = len(catalog)
                 self.db.execute("INSERT INTO columns_catalog VALUES (?,?,?)", [i, key, display])
                 self.db.execute(f"ALTER TABLE details ADD COLUMN f{i} {CELL}")
                 catalog[key] = i
-            physical.append(f"f{catalog[key]}")
+        return catalog
+
+    def load_file(self, batch, file, catalog):
+        csv_path, source, sheet, fingerprint, columns, total, longest = file
+        physical = [f"f{catalog[key]}" for key in columns]
         fid = self.db.execute("SELECT coalesce(max(id),0)+1 FROM sources").fetchone()[0]
         self.db.execute(
             "INSERT INTO sources VALUES (?,?,?,?,?,?)", [fid, batch, source, sheet, fingerprint, total]
@@ -366,20 +374,27 @@ class Warehouse:
             interruptible(cancel_event),
             tempfile.TemporaryDirectory(prefix=".split-import-", dir=self.path.parent) as tmp,
         ):
+            files = []
+            for index, path in enumerate(paths):
+                cancelled(cancel_event)
+                label = f"文件 {index + 1}/{len(paths)}"
+                if progress:
+                    progress(f"正在读取{label}")
+                file = spool_excel((index, path), tmp, cancel_event)
+                shape = f"{file[5]:,} 行、{len(file[4]):,} 列"
+                files.append((file, label, shape))
+                if progress:
+                    progress(f"{label} 解析完成，{shape}")
+            cancelled(cancel_event)
             with self.transaction():
                 batch = uuid.uuid4().hex
-                for index, path in enumerate(paths):
+                catalog = self.prepare_columns((item[0][4] for item in files), cancel_event)
+                for file, label, shape in files:
                     cancelled(cancel_event)
-                    label = f"文件 {index + 1}/{len(paths)}"
                     if progress:
-                        progress(f"正在读取{label}")
-                    file = spool_excel((index, path), tmp, cancel_event)
+                        progress(f"{label} 正在写入 {shape}")
                     cancelled(cancel_event)
-                    shape = f"{file[5]:,} 行、{len(file[4]):,} 列"
-                    if progress:
-                        progress(f"{label} 解析完成，正在写入 {shape}")
-                    cancelled(cancel_event)
-                    self.load_file(batch, file)
+                    self.load_file(batch, file, catalog)
                     file[0].unlink()
                     if progress:
                         progress(f"已读取{label}，{shape} 已写入，等待提交")
@@ -409,15 +424,26 @@ class Warehouse:
             pending = [t for (t,) in tasks if t not in migrated]
             if pending and self.db.execute("SELECT count(*) FROM batches").fetchone()[0]:
                 raise ValueError("请将旧 SQLite 迁入新建空库，以免旧快照覆盖已有日期。")
-            for task in pending:
-                cancelled(cancel_event)
-                batch = uuid.uuid4().hex
-                columns = dict(
+
+            def legacy_columns(task):
+                return dict(
                     old.execute(
                         "SELECT normalized_name,display_name FROM source_column WHERE task_id=? ORDER BY rowid",
                         (task,),
                     )
                 )
+
+            def legacy_schemas():
+                for task in pending:
+                    cancelled(cancel_event)
+                    if old.execute("SELECT 1 FROM staging_row WHERE task_id=? LIMIT 1", (task,)).fetchone():
+                        yield sheet_columns(legacy_columns(task).values())
+
+            catalog = self.prepare_columns(legacy_schemas(), cancel_event)
+            for task in pending:
+                cancelled(cancel_event)
+                batch = uuid.uuid4().hex
+                columns = legacy_columns(task)
                 keys = list(columns)
                 # Legacy duplicate keys used physical positions; new Excel imports use occurrence.
                 converted = sheet_columns(columns.values())
@@ -462,7 +488,7 @@ class Warehouse:
                     # rows from each legacy source independently; migrated_tasks guards replays.
                     fingerprint = f"sqlite:{task}:{fid}"
                     file_id, physical = self.load_file(
-                        batch, (spool, source, sheet, fingerprint, converted, total, longest)
+                        batch, (spool, source, sheet, fingerprint, converted, total, longest), catalog
                     )
                     metrics = [
                         (i, c)
