@@ -1,5 +1,6 @@
 //! Local, read-only source indexing. A file is published by a single SQLite transaction.
 mod batch;
+pub(crate) mod coverage;
 mod manage;
 mod query;
 pub(crate) mod redis_cache;
@@ -821,7 +822,7 @@ pub fn visit_selected(
     }
     let mut c = open(db).map_err(err)?;
     let tx = c.transaction().map_err(err)?;
-    let (_, hits) = result::run_with(&tx, args, "select", Some(visit)).map_err(err)?;
+    let (_, hits) = result::run_with(&tx, args, "select", Some(visit), None).map_err(err)?;
     for hit in hits {
         visit(hit)?;
     }
@@ -896,11 +897,19 @@ fn exec(db: &Path, op: &str, args: &Value) -> Fallible<Value> {
             let generation = (op == "search")
                 .then(|| redis_cache::generation(db, args))
                 .flatten();
+            let coverage = if op == "search"
+                && !yes(&args["memoryOnly"])
+                && list(&args["readSessionIds"]).is_empty()
+            {
+                c.coverage()
+            } else {
+                None
+            };
             let tx = c.transaction()?;
             if let Some(token) = generation {
-                return redis_cache::search(&tx, args, token);
+                return redis_cache::search(&tx, args, token, coverage.as_deref());
             }
-            let (reply, hits) = result::run(&tx, args, op)?;
+            let (reply, hits) = result::run_with(&tx, args, op, None, coverage.as_deref())?;
             if op == "select" {
                 Ok(json!(hits))
             } else {

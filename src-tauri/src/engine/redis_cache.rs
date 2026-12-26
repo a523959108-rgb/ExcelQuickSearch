@@ -337,7 +337,12 @@ pub(super) fn generation(db: &Path, a: &Value) -> Option<u64> {
         .filter(|s| s.db == db)
         .map(|_| c.generation)
 }
-pub(super) fn search(tx: &Connection, a: &Value, generation: u64) -> Fallible<Value> {
+pub(super) fn search(
+    tx: &Connection,
+    a: &Value,
+    generation: u64,
+    coverage: Option<&coverage::Cache>,
+) -> Fallible<Value> {
     let started = Instant::now();
     let task = ticket();
     let screen = a["screenId"].as_u64().unwrap_or(0);
@@ -376,7 +381,7 @@ pub(super) fn search(tx: &Connection, a: &Value, generation: u64) -> Fallible<Va
             }
         }
     }
-    let mut page = result::run(tx, a, "search")?.0;
+    let mut page = result::run_with(tx, a, "search", None, coverage)?.0;
     if let Some(name) = pending {
         if let Ok(mut c) = CACHE.try_lock() {
             if c.generation == generation {

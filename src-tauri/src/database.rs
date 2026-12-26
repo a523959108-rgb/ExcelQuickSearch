@@ -16,6 +16,7 @@ fn err(e: impl std::fmt::Display) -> String {
 struct Pool {
     key: Zeroizing<String>,
     idle: Mutex<Vec<Connection>>,
+    coverage: Arc<crate::engine::coverage::Cache>,
 }
 static SESSIONS: LazyLock<Mutex<HashMap<PathBuf, Arc<Pool>>>> = LazyLock::new(Default::default);
 pub fn unlock(path: &Path, password: String) {
@@ -26,6 +27,7 @@ pub fn unlock(path: &Path, password: String) {
         Arc::new(Pool {
             key: Zeroizing::new(password),
             idle: Mutex::default(),
+            coverage: Arc::default(),
         }),
     );
 }
@@ -52,6 +54,11 @@ fn password(path: &Path) -> Zeroizing<String> {
 pub struct Pooled {
     con: Option<Connection>,
     pool: Weak<Pool>,
+}
+impl Pooled {
+    pub(crate) fn coverage(&self) -> Option<Arc<crate::engine::coverage::Cache>> {
+        self.pool.upgrade().map(|p| Arc::clone(&p.coverage))
+    }
 }
 impl Deref for Pooled {
     type Target = Connection;

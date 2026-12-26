@@ -550,7 +550,7 @@ impl Summary {
 }
 
 pub(super) fn run(c: &Connection, a: &Value, op: &str) -> Fallible<(Value, Vec<Hit>)> {
-    run_with(c, a, op, None)
+    run_with(c, a, op, None, None)
 }
 
 // Only an unqualified positive substring can be verified from cell values
@@ -618,6 +618,7 @@ pub(super) fn run_with(
     a: &Value,
     op: &str,
     mut visitor: Option<&mut dyn FnMut(Hit) -> Res<()>>,
+    coverage: Option<&coverage::Cache>,
 ) -> Fallible<(Value, Vec<Hit>)> {
     let started = Instant::now();
     let task = ticket();
@@ -851,7 +852,7 @@ pub(super) fn run_with(
         && !quick
         && !restrictions.is_empty()
         && group.is_empty())
-    .then(|| browse::Reader::new(c, view, a, offset, limit))
+    .then(|| browse::Reader::new(c, view, a, offset, limit, rev, coverage))
     .transpose()?;
     let sql = if blocks.is_some() {
         browse::block_sql(&restrictions)

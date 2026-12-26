@@ -133,6 +133,7 @@ fn scoped_browse_matches_full_scan_across_blocks_pins_and_schemas() -> Fallible<
         book.save(root.join(format!("{i}.xlsx")))?;
     }
     let db = dir.path().join("sample.db");
+    crate::database::unlock(&db, String::new());
     init(&db)?;
     assert_eq!(sync(&db, Some(&root), |_, _, _| {})?.rows, 15);
     command(&db, "add", json!({"query":"OP11","kind":"pin"}))?;
@@ -161,6 +162,69 @@ fn scoped_browse_matches_full_scan_across_blocks_pins_and_schemas() -> Fallible<
             assert_eq!(fast, run(a)?, "{mode} offset={offset}");
         }
     }
+    assert!(
+        open(&db)?
+            .coverage()
+            .unwrap()
+            .hits
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > 0
+    );
+    crate::database::lock(&db);
+    Ok(())
+}
+
+#[test]
+fn column_coverage_follows_revision_scope_and_library_session() -> Fallible<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("inputs");
+    fs::create_dir(&root)?;
+    let file = root.join("机会.csv");
+    fs::write(&file, "编码,区域,负责人,复核人\n10,东,,\n20,西,小王,\n")?;
+    let db = dir.path().join("sample.db");
+    crate::database::unlock(&db, String::new());
+    init(&db)?;
+    sync(&db, Some(&root), |_, _, _| {})?;
+    let args = || -> Fallible<Value> {
+        let catalog = command(&db, "catalog", json!({}))?;
+        let first = &catalog[0];
+        Ok(
+            json!({"sheetScope":[{"fileId":first["fileId"],"sheet":first["sheet"]}],
+            "limit":1,"groupBy":"sheet","readSessionIds":[]}),
+        )
+    };
+    let check = |a: Value, expected: Value| -> Fallible<()> {
+        let result = command(&db, "search", a)?;
+        assert_eq!(result["groups"][0]["empty"], expected);
+        Ok(())
+    };
+    let previous = open(&db)?;
+    let cache = previous.coverage().unwrap();
+    check(args()?, json!(["复核人"]))?;
+    let mut page = args()?;
+    page["offset"] = 1.into();
+    check(page, json!(["复核人"]))?;
+    assert_eq!(cache.hits.load(Relaxed), 1);
+    let mut filtered = args()?;
+    filtered["query"] = "东".into();
+    check(filtered, json!(["负责人", "复核人"]))?;
+    let mut visible = args()?;
+    visible["visibleOnly"] = true.into();
+    check(visible, json!(["复核人"]))?;
+    assert_eq!(cache.hits.load(Relaxed), 1);
+    fs::write(&file, "编码,区域,负责人,复核人\n10,东,,\n20,西,,新复核人\n")?;
+    sync(&db, Some(&root), |_, _, _| {})?;
+    check(args()?, json!(["负责人"]))?;
+    assert_eq!(cache.hits.load(Relaxed), 1);
+    crate::database::lock(&db);
+    crate::database::unlock(&db, String::new());
+    assert!(previous.coverage().is_none());
+    check(args()?, json!(["负责人"]))?;
+    let current = open(&db)?.coverage().unwrap();
+    assert_eq!(current.hits.load(Relaxed), 0);
+    assert!(!std::sync::Arc::ptr_eq(&cache, &current));
+    crate::database::lock(&db);
     Ok(())
 }
 

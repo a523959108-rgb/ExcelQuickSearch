@@ -2,6 +2,7 @@
 //! cursor and every lookup use the same version-bound read transaction.
 use super::*;
 use rusqlite::{Row, Statement};
+use std::sync::Arc;
 
 pub(super) fn block_sql(restrictions: &[String]) -> String {
     format!(
@@ -23,6 +24,8 @@ pub(super) struct Reader<'db, 'a> {
     limit: usize,
     by_source: bool,
     union: bool,
+    revision: i64,
+    coverage: Option<&'a coverage::Cache>,
 }
 
 impl<'db, 'a> Reader<'db, 'a> {
@@ -32,6 +35,8 @@ impl<'db, 'a> Reader<'db, 'a> {
         args: &'a Value,
         offset: usize,
         limit: usize,
+        revision: i64,
+        coverage: Option<&'a coverage::Cache>,
     ) -> Fallible<Self> {
         Ok(Self {
             by_id: c.prepare(&format!("SELECT {FIELDS} FROM {view} a WHERE a.row_id=?1"))?,
@@ -40,6 +45,8 @@ impl<'db, 'a> Reader<'db, 'a> {
             args,
             offset,
             limit,
+            revision,
+            coverage,
             by_source: text(&args["groupBy"]) == "sheet",
             union: text(&args["groupBy"]) == "union",
         })
@@ -91,13 +98,49 @@ impl<'db, 'a> Reader<'db, 'a> {
             }
         };
         if count > 1 && unresolved(groups, &sample.schema) {
-            let mut rows = self.values.query([sheet, first])?;
-            while let Some(row) = rows.next()? {
+            // Cache a whole block in source-column order, never a group's
+            // aggregate. Other sheets, column order and unionBase can change.
+            let key = coverage::Key {
+                revision: self.revision,
+                sheet,
+                first,
+                count,
+                width: sample.headers.len(),
+            };
+            let mut scan = || -> Fallible<Arc<[bool]>> {
+                let mut filled = vec![false; key.width];
+                let mut pending: Vec<_> = (0..key.width).collect();
+                let mut rows = self.values.query([sheet, first])?;
+                loop {
+                    check()?;
+                    pending.retain(|&i| {
+                        filled[i] = sample.values.get(i).is_some_and(|s| !s.trim().is_empty());
+                        !filled[i]
+                    });
+                    if pending.is_empty() {
+                        break;
+                    }
+                    let Some(row) = rows.next()? else { break };
+                    replace_values(row.get_ref(0)?.as_bytes()?, &mut sample)?;
+                }
                 check()?;
-                replace_values(row.get_ref(0)?.as_bytes()?, &mut sample)?;
-                groups.observe(&sample, self.by_source, 0);
-                if !unresolved(groups, &sample.schema) {
-                    break;
+                Ok(filled.into())
+            };
+            let filled = match self.coverage {
+                Some(cache) => cache.resolve(key, scan)?,
+                None => scan()?,
+            };
+            let empty = &mut groups.groups[group].1;
+            if self.union {
+                for (&idx, &has_value) in groups.union_indices[&sample.schema]
+                    .iter()
+                    .zip(filled.iter())
+                {
+                    empty[idx] &= !has_value;
+                }
+            } else {
+                for (flag, &has_value) in empty.iter_mut().zip(filled.iter()) {
+                    *flag &= !has_value;
                 }
             }
         }
