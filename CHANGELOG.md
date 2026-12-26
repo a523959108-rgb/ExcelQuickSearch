@@ -1,5 +1,28 @@
 # ExcelQuickSearch 变更记录
 
+## 0.6.0-beta.3 · 批量查漏、字段差异与拆分交付
+
+[Windows 下载](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.6.0-beta.3) · [六个场景与复审图解](https://github.com/a523959108-rgb/ExcelQuickSearch/blob/beta/docs/beta6/review-063.md) · [双工作台图解](https://github.com/a523959108-rgb/ExcelQuickSearch/blob/beta/docs/beta6/workbenches.md) · [构建与测试](https://github.com/a523959108-rgb/ExcelQuickSearch/actions/runs/51945317522) · [Windows 测试报告](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.3/Windows-tests.md) · [百万行压测数据](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.3/Windows-benchmark.csv) · [构建提交](https://github.com/a523959108-rgb/ExcelQuickSearch/commit/7145000d8d538b9e2c1e31f30c000d61f0f2fc9b)
+
+### 快速查询
+
+- 左侧选择多张工作表后，无筛选浏览用索引统计各来源并直接取当页。三种视图均保留原行序、图钉与空列判断，统计不会把末页才有值的列当成空列。再次浏览同一版本时复用每个表块的空列标记。标记只在当前打开的查询库中有效，没有单元格内容，不写入磁盘。
+- 批量粘贴支持从多列 Excel 中选目标列、识别两端空白和带引号的换行、跳过表头。可保留原搜索条件和列筛选，按页签保留输入草稿，退出后回到原查询。回填按原序追踪空行、重复、多条命中、缺字段和未命中，可按状态或一个原序号查看和下载。
+- 左右联查按键对齐后可再指定多对核对字段，按明细统计差异、一致和双方全空，保留同键多条记录。核对只忽略首尾空白，支持跨页筛选和导出差异。新增 [10 签约与收款样表](https://github.com/a523959108-rgb/ExcelQuickSearch/blob/beta/samples/10_签约收款核对/说明.txt)。
+- 列筛选增加按值勾选、频次、空值和缺列统计，超出枚举上限会提示。筛掉整个分组仍能编辑和撤销。修复快速切换展示方式、来源或页签时未提交关键词丢失的问题。
+- 合并表先选行再筛选时保留筛掉来源的列，按页签隔离勾选范围。下载可切换到「已选且通过筛选」。「只查可见」的隐藏内容在检索、联查、复制、快照和导出中保持遮蔽，明细遵循列显隐和顺序。
+- 工作表树可单独重新读取文件，保留表头设置。图钉和暂存更新时可对应改名列，避免悄悄丢掉已选字段。导出到监听目录会提醒文件可能被再次收录。
+- 多版本增加首尾值不同、曾还原、整行增删、待核对及按字段查看。支持复制本页变化和跨页导出筛选明细。保留完整报告，临时解锁对比仍限制复制和导出。
+- 按需加载对比、表头和下载窗口。批量分页不再反复传完整回填内容。优化宽表冻结边缘、键盘定位、暗色热力图、双侧逐列移动及小窗口下载按钮。
+
+### 数据拆分
+
+- 旧库导入宽表遇到内存不足时，可以另存 32 KiB 数据块的拆分库。按表核对行数和内容摘要，重新打开校验后再让用户选择是否切换。保留原库、既有查询快照和源文件。取消或校验失败不交付副本。
+- 正式导入前只读预检，按日期显示旧行数和新行数，提示缩减与无日期明细。同日整日替换须明确确认。确认前复核来源和库状态，拦截同批内容相同的文件和空首表，布尔值不再误作日期。
+- 默认每批单独交付，写完后校验清单、文件和行数，失败或中断不发布该批。仍可选旧目录方式，避免覆盖已导入的源路径。快速查询只读快照仍由用户手动刷新。
+- 导出宽表减少排序时的内存开销，逐行写出。保留不同单元格类型，区分真实空值与文字 `NULL`。拆分工作台增加已用时间，预检、解析和写入交付表按处理行数更新进度。
+- 优化宽表导入的预检与写入开销，补齐旧库、重复导入、预检后文件变化和取消交付测试。GitHub Actions 增加前端逻辑回归。
+
 ## 0.6.0-beta.2 · 修复宽表导入内存不足，支持拆分库与临时表双向联查
 
 [Windows 下载](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.6.0-beta.2) · [双工作台图解](https://github.com/a523959108-rgb/ExcelQuickSearch/blob/beta/docs/beta6/workbenches.md) · [构建与测试](https://github.com/a523959108-rgb/ExcelQuickSearch/actions/runs/51769170297) · [Windows 测试报告](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.2/Windows-tests.md) · [百万行压测数据](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.2/Windows-benchmark.csv) · [构建提交](https://github.com/a523959108-rgb/ExcelQuickSearch/commit/924d1e640dc20cd24fee5833bb7af971783a81e3)

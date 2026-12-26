@@ -2,13 +2,19 @@
 
 Windows 本地表格检索、批量对账、图钉对照和带列头导出。数据保存在本机，日常搜索和导出无需安装办公软件。以 Windows 11 x64 为主，支持调用 Excel 和 WPS 表格。
 
-## 0.6.0-beta.2 · 修复宽表导入内存不足，支持拆分库与临时表双向联查
+## 0.6.0-beta.3 · 核对签约与收款，导入前先看影响范围
 
-此页为稳定版源码。拆分库联查、双工作台与 GitHub 自动更新在 [Beta 分支](https://github.com/a523959108-rgb/ExcelQuickSearch/tree/beta) 提供，下载请按下方版本选择。
+[下载 Windows x64 安装包](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.3/ExcelQuickSearch-0.6.0-beta.3-x64-setup.exe) · [下载便携版](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.3/ExcelQuickSearch-0.6.0-beta.3-x64-portable.zip) · [样表 05–10](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.3/ExcelQuickSearch-0.6.0-beta.3-samples.zip) · [发布说明和校验值](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.6.0-beta.3) · [稳定版 0.4.0](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.4.0)
 
-[下载 Windows x64 安装包](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.2/ExcelQuickSearch-0.6.0-beta.2-x64-setup.exe) · [下载便携版](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.2/ExcelQuickSearch-0.6.0-beta.2-x64-portable.zip) · [双工作台样表](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.2/ExcelQuickSearch-0.6.0-beta.2-samples.zip) · [发布说明和校验值](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.6.0-beta.2) · [稳定版 0.4.0](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.4.0)
+[六个场景与复审图解](https://github.com/a523959108-rgb/ExcelQuickSearch/blob/beta/docs/beta6/review-063.md) · [双工作台图解](https://github.com/a523959108-rgb/ExcelQuickSearch/blob/beta/docs/beta6/workbenches.md) · [构建与测试](https://github.com/a523959108-rgb/ExcelQuickSearch/actions/runs/51945317522) · [Windows 测试报告](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.3/Windows-tests.md) · [百万行压测数据](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.3/Windows-benchmark.csv) · [构建提交](https://github.com/a523959108-rgb/ExcelQuickSearch/commit/7145000d8d538b9e2c1e31f30c000d61f0f2fc9b)
 
-[双工作台图解](https://github.com/a523959108-rgb/ExcelQuickSearch/blob/beta/docs/beta6/workbenches.md) · [构建与测试](https://github.com/a523959108-rgb/ExcelQuickSearch/actions/runs/51769170297) · [Windows 测试报告](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.2/Windows-tests.md) · [百万行压测数据](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.2/Windows-benchmark.csv) · [构建提交](https://github.com/a523959108-rgb/ExcelQuickSearch/commit/924d1e640dc20cd24fee5833bb7af971783a81e3)
+这里保留稳定版源码。双工作台、逐字段比对、预检与 GitHub 更新请使用 [Beta 分支](https://github.com/a523959108-rgb/ExcelQuickSearch/tree/beta)。
+
+- 签约与收款逐笔对照，多笔收款不会覆盖。第 10 组样表中 6 条收款能查出 3 条差异。[试用步骤](https://github.com/a523959108-rgb/ExcelQuickSearch/blob/beta/samples/10_签约收款核对/说明.txt)
+- 从左侧切换宽表时加快无条件浏览的统计和跳页，保留跨页空列判断。
+- 批量查找保留原序和重复项，筛选可按值勾选，下载可只保留通过筛选的已选行。多版本可以查找曾还原的值。
+- 旧库导入宽表提示内存不足时，在「数据拆分 → 配置维护」另存低内存副本，核对行数与批次后切换，再重新选择同日全部文件预检。原库和查询快照不变。
+- 数据拆分先预检日期和行数，再确认同日整日替换。默认每批单独输出。已有库继续使用，临时查询表不会送去拆分。
 
 同一个窗口顶部切换工作台，切换时保留各自的进度，重启后回到上次的工作台。已有 Beta 用户打开安装包点「更新」。便携版解压到新目录，保留 `npu`、`splitter` 和 `portable.flag`，启动 `ExcelQuickSearchBeta.exe`。无需安装 Python、DuckDB 或 Office。Windows 程序未使用 Authenticode 签名，需要 WebView2。稳定版和 Beta 可并装，避免同时打开同一数据库。
 
@@ -17,13 +23,31 @@ Windows 本地表格检索、批量对账、图钉对照和带列头导出。数
 | 临时查表、联查、对账、固定对照 | 快速查询 | 原查询资料库及自己添加的来源。勾选、图钉、暂存和结果均不会送入拆分 |
 | 查正式业务明细 | 快速查询 → 只读查拆分库 | 查看当前或临时选定的 DuckDB，支持字段筛选、分页和复制。关闭即清除页面，不改变正式拆分目标 |
 | 临时表和正式明细对照 | 快速查询 → 拆分库 → 加入查询来源 | 只读快照可作主表或目标表，支持左右联查、批量比对和导出 |
-| 按日期、分区、客户交付文件 | 数据拆分 → 导入 Excel → 预览拆分 | 仅当前拆分库内已经提交的正式批次。导入需在此单独选文件并确认，没有自动扫描或反向同步 |
+| 按日期、分区、客户交付文件 | 数据拆分 → 导入 Excel → 预检导入 → 确认导入 → 预览拆分 | 仅当前拆分库内已经提交的正式批次。导入需在此单独选文件并确认，没有自动扫描或反向同步 |
+
+### 同样是 9.8 万行，查询库会占多少空间？
+
+库里要存可检索的列值和索引。估算磁盘空间时，请同时看列数、填满了多少格和文本长度。这是快速查询的 SQLite 库，与数据拆分的 DuckDB 库分开。磁盘和内存单位为 MiB，WAL 是 SQLite 的预写日志，表中单独列出实测大小。
+
+| 每表列数 | 4 份 XLSX 合计 | 查询库主文件 | WAL | 建库峰值 | 重开后浏览峰值 | 切换中位数 / P95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 160 列，稀疏 | 22.08 | 413.66 | 11.52 | 213.47 | 25.33 | 8.69 / 11.38 ms |
+| 320 列，密集 | 158.76 | 1093.99 | 21.52 | 445.59 | 31.16 | 27.22 / 33.84 ms |
+
+每组 4 份合成文件，每份 24,500 行，工作表同名。macOS 本机运行发布模式 Rust 核心，首次建库分别用时 12.6 秒和 133.33 秒。重开后两组各跳过 4 份未变文件，核对最后一行的合同号和数字 0，原文件内容与修改时间均未改变。内存按建库、浏览两个独立进程分别取峰值，不包括桌面窗口和 Office。
+
+切换数据来自无关键字、无筛选浏览。预热 5 次后交替选一张表和全部 4 张表，轮换三种视图，共 240 次。每次包含首屏 62 行与完整计数、空列核对，不含界面绘制。两组的列数、内容和填充率都不同，不能据此推算所有 9.8 万行的库都应有多大。
 
 ### 导入一份 Excel 也报内存不足时
 
-若旧版显示 `1023.8 MiB/1.0 GiB used`，表示拆分组件已用完 DuckDB 的缓冲预算。请备份已有库后升级，直接打开原拆分库，确认库内行数，重新选择原文件导入。**不要把同一个业务日拆成多次导入**，后一次会整日替换前一次的明细。
+若旧版显示 `1023.8 MiB/1.0 GiB used`，表示拆分组件已用完 DuckDB 的缓冲预算。请先备份并升级，打开原拆分库核对行数。**不要把同一个业务日拆成多次导入**，后一次会整日替换前一次的明细。
+
+1. 在「数据拆分 → 配置维护」点「另存低内存副本」。也可以在导入内存不足时直接点报错旁的同名按钮。已是低内存格式时不再提供此操作。
+2. 选择一个新的本地 `.duckdb` 文件名，确保磁盘有存放副本和临时文件的空间。软件只读原库，用更小的数据块重写副本，重新打开并校验。此时仍在使用原库。
+3. 确认路径、行数和批次数，再点「切换到副本」。重新选择同一业务日的**全部文件**并预检，确认日期和替换范围后导入。切换后两份库独立变化，原库不自动跟随。快速查询里的原库快照也不会改指副本，需要时请单独加入副本。
 
 - 新版逐份读取、单线程写入，按实际行宽分配缓冲，多份表先统一列头并保留各自明细。批次导入和处理长文本会使用临时文件，请为拆分库和系统临时目录留出空间。已有库可继续用，无需重建。
+- 操作期间可以看到计时，预检、解析和写入交付表时会更新已处理行数。导出 64 列及以上时自动使用单线程低内存排序，保留编号、金额、布尔值和空格。排序期间行数可能暂时不动。
 - 在「任务与记录」查看当前文件序号、阶段、行列数和 DuckDB 预算。仍有错误时点「复制报错」，检查路径等敏感信息后再分享。实际进程内存还包括 Excel 解析等开销，可能高于显示的缓冲预算。
 
 ### 让拆分库和临时 Excel 一起查
