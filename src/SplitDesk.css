@@ -31,6 +31,7 @@
 .sd-label {padding:8px 14px;min-height:46px;gap:9px;border-bottom:1px solid var(--line)}
 .sd-label strong{font-size:14px}
 .sd-label>.lucide,.sd-status>.lucide{color:var(--green)}
+.sd-elapsed{font-variant-numeric:tabular-nums;white-space:nowrap}
 .sd-check-tools {padding:10px 14px 6px}
 .sd-check-tools .txt{width:100%}
 .sd-check-tools>.line{gap:5px}

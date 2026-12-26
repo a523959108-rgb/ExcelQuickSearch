@@ -26,6 +26,17 @@ const allDays:Period = ['','']
 const keys = (db:string)=>'split.settings.'+db
 const defaultField=(fields:string[],names:string[])=>names.map(n=>fields.find(f=>f.replace(/\s/g,'')===n)).find(Boolean)||''
 const time=()=>new Date().toLocaleTimeString('zh-CN')
+function TaskElapsed() {
+  const [seconds,setSeconds]=useState(0)
+  useEffect(()=>{
+    const start=performance.now()
+    const timer=window.setInterval(()=>setSeconds(Math.floor((performance.now()-start)/1000)),1000)
+    return ()=>window.clearInterval(timer)
+  },[])
+  const clock=[Math.floor(seconds/60),seconds%60].map(x=>String(x).padStart(2,'0')).join(':')
+  return <span className="sd-elapsed" aria-hidden="true" title="本次操作已用时间"> {clock}</span>
+}
+
 const readSettings = (db:string)=>{
   try {return JSON.parse(localStorage.getItem(keys(db))||'{}')||{}}
   catch {return {}}
@@ -270,7 +281,7 @@ export function SplitDesk({folders}:{folders:string[]}) {
   const cancellable=['迁移','导入','预检导入','预览','拆分导出','另存低内存副本'].includes(busy)
   const stopButton=cancellable&&<button disabled={stopping} onClick={cancel}>{stopping?'正在停止…':'停止任务'}</button>
   const status=<div className="line sd-status" role="status">
-    {busy&&<><LoaderCircle className="spin"/><strong>正在{busy}…</strong></>}
+    {busy&&<><LoaderCircle className="spin"/><strong>正在{busy}…<TaskElapsed key={busy}/></strong></>}
     <span className={'grow clip '+(error?'error':'')} title={error||logs[0]}>{error||logs[0]||'准备就绪'}</span>
     {stopButton}
     <button className="bare" onClick={()=>show('log')}><History/>任务与记录</button>
@@ -400,8 +411,8 @@ export function SplitDesk({folders}:{folders:string[]}) {
       <p className="warn">本批次涉及的业务日期会整日替换原有明细，包括未再次提供的客户。当天分在多份表时，请同时选中全部文件。导入失败或提交前停止将回滚本批数据。</p>
       {message}
       {busy==='预检导入'?<div className="line" role="status">
-        <LoaderCircle className="spin"/><strong>正在只读预检…</strong>
-        <span className="grow clip">{logs[0]}</span>{stopButton}
+        <LoaderCircle className="spin"/><strong>正在只读预检…<TaskElapsed/></strong>
+        <span className="grow clip" title={logs[0]}>{logs[0]}</span>{stopButton}
       </div>:<div className="buttons">
         <small className="grow">先核对各日期的原有行数和本批行数，确认后才会写入。</small>
         {memoryHelp}
@@ -433,7 +444,7 @@ export function SplitDesk({folders}:{folders:string[]}) {
         </>}
         {message}
         {busy?<div className="line" role="status"><LoaderCircle className="spin"/>
-          <div className="grow"><strong>正在{busy}…</strong>
+          <div className="grow"><strong>正在{busy}…<TaskElapsed key={busy}/></strong>
             {busy==='另存低内存副本'&&<div>{logs[0]}</div>}
           </div>{stopButton}
         </div>:<div className="buttons">
@@ -495,7 +506,7 @@ export function SplitDesk({folders}:{folders:string[]}) {
       </div>
     </Modal>}
     {panel==='preview'&&<Modal title="核对拆分范围" close={close} wide>
-      {busy&&<div className="line"><LoaderCircle className="spin"/>正在统计每个客户的明细…<div className="grow"/>{stopButton}</div>}
+      {busy&&<div className="line"><LoaderCircle className="spin"/>正在统计每个客户的明细…<TaskElapsed/><div className="grow"/>{stopButton}</div>}
       {draft&&<>
         <div className="sd-note">
           <strong>来源 · {draft.plan.db}</strong>

@@ -17,7 +17,7 @@ from pathlib import Path
 
 import duckdb
 import core
-from warehouse import Warehouse, cancelled, file_revision
+from warehouse import WIDE_EXPORT_COLUMNS, Warehouse, cancelled, file_revision
 from compact import copy_to_compact, verify_compact
 
 PLAN = {"db", "selected", "customer", "region", "regionConfig", "start", "end", "names", "output"}
@@ -286,7 +286,7 @@ def deliver_batch(store, output, options, progress, event):
     # glob the chosen output directory, even on cancellation or a failed rename.
     with tempfile.TemporaryDirectory(prefix=".未完成-请勿交付-", dir=root) as tmp:
         staging = Path(tmp)
-        result = store.export(staging, *options, event=event, on_saved=record)
+        result = store.export(staging, *options, progress=progress, event=event, on_saved=record)
         verify_delivery(staging, result, saved, event)
         folder = root / f"交付-{datetime.now():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:8]}"
         if folder.exists():
@@ -315,6 +315,9 @@ def plan(store, op, args, progress, event):
     if op == "export":
         if args["stamp"] != stamp:
             raise ValueError("拆分库、导出条件或分区规则已变化，请重新预览。")
+        if len(selected) >= WIDE_EXPORT_COLUMNS:
+            store.db.execute("SET threads=1")
+            progress(f"正在整理 {len(selected):,} 列待交付数据 · 单线程低内存排序")
         if args.get("separate"):
             return deliver_batch(store, args["output"], options, progress, event)
         result = store.export(args["output"], *options, progress=progress, event=event)
@@ -413,7 +416,7 @@ def dispatch(op, args, progress=lambda message: None, event=None, *, emit=None):
         create(db)
     readonly = op not in {"import", "import_checked", "migrate", "checkpoint"}
     scratch = (tempfile.TemporaryDirectory(prefix="eqs-source-")
-               if op in {"query_source", "import_preview"} else nullcontext())
+               if op in {"query_source", "import_preview", "export"} else nullcontext())
     with scratch as tmp, closing(Warehouse(db, read_only=readonly, must_exist=True, read_temp=tmp)) as store:
         configure_job(store.db, op, progress)
         if event is not None:

@@ -17,6 +17,7 @@ from datetime import date, datetime
 from decimal import Decimal, localcontext
 from itertools import chain, groupby
 from pathlib import Path
+from time import monotonic
 
 import duckdb
 from openpyxl import Workbook
@@ -29,6 +30,7 @@ from core import ExportCancelled, field_choices, json_value, normalize_field, pa
 # All five members are native, compressed columns. Mixed Excel columns can
 # retain text codes, booleans and numbers without guessing from the first rows.
 CELL = "UNION(s VARCHAR, i BIGINT, m DECIMAL(38,12), n DOUBLE, b BOOLEAN)"
+WIDE_EXPORT_COLUMNS = 64
 FORMAT = "excel-customer-splitter/1"
 STALE_IMPORT = "Excel 文件或拆分库已变化，请重新预检后再导入。"
 PREVIEW_DAYS = 366
@@ -46,6 +48,21 @@ CREATE TABLE migrated_tasks(task VARCHAR PRIMARY KEY);
 def cancelled(event):
     if event is not None and event.is_set():
         raise ExportCancelled("任务已停止")
+
+
+def row_progress(progress, label):
+    """Throttle IPC by elapsed time even when one very wide row is expensive."""
+    last = monotonic()
+
+    def tick(total):
+        nonlocal last
+        if progress and total % 64 == 0:
+            now = monotonic()
+            if now - last >= 1:
+                last = now
+                progress(f"{label} {total:,} 行")
+
+    return tick
 
 
 def monetary(name):
@@ -76,6 +93,31 @@ def decode_sql(col):
         f"WHEN '{tag}' THEN union_value({tag} := substr({col},2)::{kind})::{CELL}" for tag, kind in members
     )
     return f"CASE left({col},1) {cases} END"
+
+
+def pack_sql(col):
+    # A UNION with a typed NULL casts to the four characters NULL. Extract
+    # strings first so literal "NULL" survives, then drop NULL casts of any tag.
+    return (f"union_tag({col})::VARCHAR || "
+            f"coalesce(union_extract({col},'s'), nullif({col}::VARCHAR, 'NULL'))")
+
+
+def unpack_cell(value):
+    """Reverse the tagged projection used for wide sorts, without guessing from the value."""
+    if value is None:
+        return None
+    tag, payload = value[:1], value[1:]
+    if tag == "s":
+        return payload
+    if tag == "i":
+        return int(payload)
+    if tag == "m":
+        return Decimal(payload)
+    if tag == "n":
+        return float(payload)
+    if tag == "b" and payload in ("true", "false"):
+        return payload == "true"
+    raise ValueError("导出的单元格类型异常，请检查拆分库版本。")
 
 
 def excel_cells(sheet, values):
@@ -127,8 +169,9 @@ def snapshot_rows(columns, rows, event):
         yield row_number, values, day
 
 
-def spool_rows(path, columns, rows, event, audit=False):
+def spool_rows(path, columns, rows, event, audit=False, *, progress=None, label=""):
     money = [monetary(name) for name in columns.values()]
+    tick = row_progress(progress, f"{label} 已解析")
     total = longest = 0
     audit_totals = {}
     with gzip.open(path, "wb", compresslevel=1) as file:
@@ -146,6 +189,7 @@ def spool_rows(path, columns, rows, event, audit=False):
                     if money[i] and token[:1] in ("i", "m", "n"):
                         sums[i] += Decimal(token[1:])
             total += 1
+            tick(total)
     return total, audit_totals, longest
 
 
@@ -207,11 +251,11 @@ def excel_rows(path, workdir, event):
             raise ValueError(STALE_IMPORT)
 
 
-def spool_excel(item, workdir, event):
+def spool_excel(item, workdir, event, *, progress=None, label=""):
     index, path = item
     output = Path(workdir) / f"source-{index}.csv.gz"
     with excel_rows(path, workdir, event) as (sheet, _, _, fingerprint, columns, rows):
-        total, _, longest = spool_rows(output, columns, rows, event)
+        total, _, longest = spool_rows(output, columns, rows, event, progress=progress, label=label)
     return output, str(Path(path).resolve()), sheet, fingerprint, columns, total, longest
 
 
@@ -437,12 +481,12 @@ class Warehouse:
                 cancelled(event)
                 label = f"文件 {index}/{len(paths)}"
                 progress(f"正在读取{label} · 只读预检")
+                tick = row_progress(progress, f"{label} 已预检")
                 total = undated = 0
                 with excel_rows(path, workdir, event) as (sheet, sheet_count, header, fingerprint, columns, rows):
                     for _, _, day in snapshot_rows(columns, rows, event):
                         total += 1
-                        if total % 10000 == 0:
-                            progress(f"{label} 已预检 {total:,} 行")
+                        tick(total)
                         if day is None:
                             undated += 1
                         else:
@@ -503,7 +547,7 @@ class Warehouse:
                 label = f"文件 {index + 1}/{len(paths)}"
                 if progress:
                     progress(f"正在读取{label}")
-                file = spool_excel((index, path), tmp, cancel_event)
+                file = spool_excel((index, path), tmp, cancel_event, progress=progress, label=label)
                 check_batch_file(seen, index + 1, file[3], file[5])
                 shape = f"{file[5]:,} 行、{len(file[4]):,} 列"
                 files.append((file, label, shape))
@@ -610,7 +654,8 @@ class Warehouse:
                                 raise ValueError(f"{source} 第 {pos} 行包含旧字段目录中不存在的列：{sorted(unknown)}")
                             yield pos, [row.get(k) for k in keys]
 
-                    total, audit, longest = spool_rows(spool, converted, values(), cancel_event, audit=True)
+                    total, audit, longest = spool_rows(spool, converted, values(), cancel_event, audit=True,
+                                                       progress=progress, label=label)
                     if progress:
                         progress(f"{label} 解析完成，正在写入 {total:,} 行、{len(converted):,} 列")
                     cancelled(cancel_event)
@@ -652,7 +697,8 @@ class Warehouse:
                 cancelled(cancel_event)
             return self.restore()
 
-    def export_query(self, selected, customer, region, rules, start, end, names, today, *, grouped=False):
+    def export_query(self, selected, customer, region, rules, start, end, names, today, *, grouped=False,
+                     packed=False):
         columns = dict(self.db.execute("SELECT field_key,id FROM columns_catalog").fetchall())
         choices = self.fields()
 
@@ -712,7 +758,13 @@ class Warehouse:
         where = " WHERE " + " AND ".join(filters) if filters else ""
         # Preview uses the exact export predicates and grouping expressions,
         # without sorting the full projected detail rows or reading unused fields.
-        projection = "count(*) AS n" if grouped else ", ".join(column(label) for label in selected)
+        # A wide sort otherwise carries five physical child vectors for every
+        # UNION column. Sort only the active member plus its tag. NULL remains
+        # NULL and e.g. 's001' cannot be mistaken for the integer 1.
+        def project(col):
+            return pack_sql(col) if packed else col
+
+        projection = "count(*) AS n" if grouped else ", ".join(project(column(label)) for label in selected)
         tail = "GROUP BY 1,2,3" if grouped else "ORDER BY folder,area,customer_name,source_id,source_row"
         query = f"""
             SELECT {("?" if folder else "coalesce(business_date::VARCHAR,?)")} AS folder,
@@ -727,18 +779,22 @@ class Warehouse:
         with self.lock, interruptible(event):
             cancelled(event)
             today = date.today().isoformat()
+            packed = len(selected) >= WIDE_EXPORT_COLUMNS
             query, params, headers = self.export_query(
-                selected, customer, region, rules, start, end, names, today
+                selected, customer, region, rules, start, end, names, today, packed=packed
             )
             # Grab paths before opening the streaming detail cursor. Include
             # earlier imports even after a newer batch replaced their rows.
             sources = core.source_paths(self.db.execute("SELECT DISTINCT path FROM sources").fetchall())
             cursor = self.db.execute(query, params)
+            tick = row_progress(progress, "已写入待交付工作簿")
 
             def records():
-                while batch := cursor.fetchmany(8192):
+                # The driver buffers vectors internally. Never hold two 8192-row
+                # Python batches (over five million objects for 320 columns).
+                for row in iter(cursor.fetchone, None):
                     cancelled(event)
-                    yield from batch
+                    yield row
 
             root = Path(output)
             root.mkdir(parents=True, exist_ok=True)
@@ -767,7 +823,7 @@ class Warehouse:
                             on_saved(path, count)
                         writer.writerow([str(path.relative_to(root)), count])
                         files += 1
-                        if progress:
+                        if progress and not on_saved:
                             progress(f"已生成 {path}")
 
                     for row in rows:
@@ -781,9 +837,11 @@ class Warehouse:
                             sheet = workbook.create_sheet("数据")
                             sheet.freeze_panes = "A2"
                             sheet.append(excel_cells(sheet, headers))
-                        sheet.append(excel_cells(sheet, row[3:]))
+                        cells = map(unpack_cell, row[3:]) if packed else row[3:]
+                        sheet.append(excel_cells(sheet, cells))
                         count += 1
                         total += 1
+                        tick(total)
                     save()
                     workbook = None
                 cancelled(event)
