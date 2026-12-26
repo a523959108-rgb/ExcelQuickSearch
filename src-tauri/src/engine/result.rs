@@ -1,6 +1,7 @@
 //! Version-bound results. Indexes select candidate rows. Cell-level checks precede pagination.
 pub(super) mod accelerated;
 mod alignment;
+mod browse;
 mod column_filter;
 mod layout;
 mod linked;
@@ -177,7 +178,11 @@ impl Rank {
 type GroupInfo = (Vec<String>, Vec<bool>, usize, String, String);
 
 fn read_values(row: &rusqlite::Row<'_>, hit: &mut Hit) -> Fallible<()> {
-    let mut data = serde_json::Deserializer::from_slice(row.get_ref(8)?.as_bytes()?);
+    replace_values(row.get_ref(8)?.as_bytes()?, hit)
+}
+
+fn replace_values(bytes: &[u8], hit: &mut Hit) -> Fallible<()> {
+    let mut data = serde_json::Deserializer::from_slice(bytes);
     Deserialize::deserialize_in_place(&mut data, &mut hit.values)?;
     data.end()?;
     Ok(())
@@ -192,6 +197,9 @@ struct Groups {
 }
 impl Groups {
     fn push(&mut self, h: &Hit, source: bool) {
+        self.observe(h, source, 1);
+    }
+    fn observe(&mut self, h: &Hit, source: bool, rows: usize) {
         let i = match self.index.get(&h.group) {
             Some(i) => *i,
             None => {
@@ -247,7 +255,7 @@ impl Groups {
                 *flag &= v.trim().is_empty()
             }
         }
-        *n += 1;
+        *n += rows;
     }
     // The first accepted row established the schema and any union mapping.
     // For adjacent off-page rows only the still-empty columns can change.
@@ -801,20 +809,17 @@ pub(super) fn run_with(
     if display && !planned && !sort {
         c.execute_batch("PRAGMA cache_size=-8192")?;
     }
-    let sql = scan_sql(view, &restrictions, fts, by_id);
-    let mut stmt = c.prepare(&sql)?;
-    let mut rows = stmt.query(rusqlite::params_from_iter(&params))?;
     let mut groups = Groups::default();
     if simple_union {
         groups.union_base = layout.take_union_base();
     }
     let mut sheet_counts = BTreeMap::<i64, BTreeMap<String, usize>>::new();
-    let mut count_sheet = |h: &Hit| {
+    let mut count_sheet = |h: &Hit, rows: usize| {
         let counts = sheet_counts.entry(h.file_id).or_default();
         if let Some(n) = counts.get_mut(&h.sheet) {
-            *n += 1;
+            *n += rows;
         } else {
-            counts.insert(h.sheet.clone(), 1);
+            counts.insert(h.sheet.clone(), rows);
         }
     };
     // Reuse the schema for off-page rows in the same block. A nonempty
@@ -838,6 +843,23 @@ pub(super) fn run_with(
         && filters.is_empty()
         && (profile.is_some() || rules.is_empty())
         && !yes(&a["visibleOnly"]);
+    // Scoped scans are block-ordered. Unscoped requests retain global row-id
+    // order, and a quick first page must not wait for exact counts.
+    let mut blocks = (browsing
+        && op == "search"
+        && matches!(q, Query::All)
+        && !quick
+        && !restrictions.is_empty()
+        && group.is_empty())
+    .then(|| browse::Reader::new(c, view, a, offset, limit))
+    .transpose()?;
+    let sql = if blocks.is_some() {
+        browse::block_sql(&restrictions)
+    } else {
+        scan_sql(view, &restrictions, fts, by_id)
+    };
+    let mut stmt = c.prepare(&sql)?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(&params))?;
     let mut adjacent: Option<(i64, Hit)> = None;
     let mut hits = vec![];
     let mut suggestions = vec![];
@@ -855,6 +877,16 @@ pub(super) fn run_with(
         .transpose()?;
     loop {
         ensure_current()?;
+        if let Some(reader) = &mut blocks {
+            let Some(block) = rows.next()? else { break };
+            if let Some((sample, len)) =
+                reader.collect(block, count, &mut groups, &mut hits, &ensure_current)?
+            {
+                count_sheet(&sample, len);
+                count += len;
+            }
+            continue;
+        }
         let mut original_digest = None;
         let (mut h, sheet_id): (Hit, i64) =
             if let Some(ref mut ids) = ordered {
@@ -899,7 +931,7 @@ pub(super) fn run_with(
                         } else {
                             groups.count_adjacent(h, row)?;
                         }
-                        count_sheet(h);
+                        count_sheet(h, 1);
                         count += 1;
                         continue;
                     }
@@ -1023,7 +1055,7 @@ pub(super) fn run_with(
             layout.align(&mut h, op)?;
         }
         if display {
-            count_sheet(&h);
+            count_sheet(&h, 1);
         }
         if rank_only {
             if display {

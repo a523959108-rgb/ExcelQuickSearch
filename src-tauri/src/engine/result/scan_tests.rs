@@ -92,16 +92,114 @@ fn indexed_formula_after_plain_hits_keeps_its_match() -> Fallible<()> {
 fn sheet_scope_reads_in_index_order_without_buffering_projected_rows() -> Fallible<()> {
     let c = Connection::open_in_memory()?;
     c.execute_batch(include_str!("../../schema.sql"))?;
-    let restriction = sheet_scope_sql("seq.sheet_id");
-    let sql = scan_sql("active_rows", &[restriction], false, false);
-    let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+    let restrictions = [sheet_scope_sql("seq.sheet_id")];
     let scope = json!([{"fileId":1,"sheet":"机会"},{"fileId":3,"sheet":"机会"}]);
-    let plan = stmt
-        .query_map([scope.to_string()], |r| r.get::<_, String>(3))?
+    for sql in [
+        scan_sql("active_rows", &restrictions, false, false),
+        browse::block_sql(&restrictions),
+    ] {
+        let plan = c
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+            .query_map([scope.to_string()], |r| r.get::<_, String>(3))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .join("\n");
+        assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+        assert!(plan.contains("SEARCH seq USING COVERING INDEX"), "{plan}");
+    }
+    let plan = c
+        .prepare(&format!("EXPLAIN QUERY PLAN {}", browse::IDS))?
+        .query_map([1, 200, 90_000], |r| r.get::<_, String>(3))?
         .collect::<rusqlite::Result<Vec<_>>>()?
         .join("\n");
     assert!(!plan.contains("TEMP B-TREE"), "{plan}");
-    assert!(plan.contains("SEARCH seq USING COVERING INDEX"), "{plan}");
+    assert!(plan.contains("SEARCH rows USING COVERING INDEX"), "{plan}");
+    Ok(())
+}
+
+#[test]
+fn scoped_browse_matches_full_scan_across_blocks_pins_and_schemas() -> Fallible<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("inputs");
+    fs::create_dir(&root)?;
+    for i in 0..3 {
+        let mut book = Workbook::new();
+        let target = book.add_worksheet().set_name("机会")?;
+        let late = if i == 2 { "经办" } else { "负责人" };
+        target.write_row(0, 0, ["机会点编码", "全空", late, "区域"])?;
+        for n in 1..=5 {
+            target.write_string(n, 0, format!("OP{i}{n}"))?;
+            target.write_row(n, 1, ["　", if n == 5 { "0" } else { "" }, "北区"])?;
+        }
+        book.save(root.join(format!("{i}.xlsx")))?;
+    }
+    let db = dir.path().join("sample.db");
+    init(&db)?;
+    assert_eq!(sync(&db, Some(&root), |_, _, _| {})?.rows, 15);
+    command(&db, "add", json!({"query":"OP11","kind":"pin"}))?;
+    let catalog = command(&db, "catalog", json!({}))?;
+    let scope: Vec<_> = list(&catalog)
+        .iter()
+        .map(|s| json!({"fileId":s["fileId"],"sheet":s["sheet"]}))
+        .collect();
+    assert_eq!(scope.len(), 3);
+    for (mode, n) in [("sheet", 3), ("schema", 2), ("union", 1)] {
+        for offset in [0, 4, 9, 14, 15, 16] {
+            let mut a = json!({"sheetScope":scope,"groupBy":mode,"offset":offset,"limit":3,
+                "unionBase":["区域","其他表字段","负责人"]});
+            let run = |args| -> Fallible<Value> {
+                let mut r = command(&db, "search", args)?;
+                let obj = r.as_object_mut().unwrap();
+                obj.remove("queryId");
+                obj.remove("tookMs");
+                Ok(r)
+            };
+            let fast = run(a.clone())?;
+            assert_eq!(fast["total"], 15);
+            assert_eq!(list(&fast["groups"]).len(), n);
+            // This filter accepts every fixture row but forces a per-cell scan.
+            a["sourceFilters"] = json!([{"column":"区域","values":["北区"]}]);
+            assert_eq!(fast, run(a)?, "{mode} offset={offset}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn scoped_totals_respect_history_offline_and_disabled_sources() -> Fallible<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("inputs");
+    fs::create_dir(&root)?;
+    fs::write(
+        root.join("客户.csv"),
+        "编码,客户名称,地区\nC01,甲公司,北区\nC02,乙公司,南区\n",
+    )?;
+    let db = dir.path().join("sample.db");
+    init(&db)?;
+    assert_eq!(sync(&db, Some(&root), |_, _, _| {})?.rows, 2);
+    let catalog = command(&db, "catalog", json!({}))?;
+    let id = &catalog[0]["fileId"];
+    let check = |history: bool, online: bool, n: usize| -> Fallible<()> {
+        let r = command(
+            &db,
+            "search",
+            json!({"fileId":id,"history":history,"onlineOnly":online}),
+        )?;
+        assert_eq!(r["total"], n);
+        assert_eq!(list(&r["items"]).len(), n);
+        assert_eq!(list(&r["groups"]).is_empty(), n == 0);
+        assert_eq!(list(&r["sheetCounts"]).is_empty(), n == 0);
+        Ok(())
+    };
+    check(false, true, 2)?;
+    let c = open(&db)?;
+    c.execute("UPDATE files SET state='offline'", [])?;
+    check(false, false, 2)?;
+    check(false, true, 0)?;
+    c.execute("UPDATE files SET state='missing'", [])?;
+    check(false, false, 0)?;
+    check(true, false, 2)?;
+    c.execute("UPDATE workspaces SET enabled=0", [])?;
+    check(true, false, 0)?;
     Ok(())
 }
 
