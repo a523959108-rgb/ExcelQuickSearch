@@ -2,6 +2,12 @@
 
 拆分工作台沿用 [excel-customer-splitter 的 9a66602 版本](https://github.com/a523959108-rgb/excel-customer-splitter/tree/9a666020fbb42cc161142f218ec63249d36b53f6) 的 `core.py`、`warehouse.py`、配置、测试和合成样表。界面由主程序提供。原工具的 DuckDB 格式标识仍为 `excel-customer-splitter/1`，没有改变表结构。打开已有库之前请退出正在使用该库的独立拆分程序，避免文件锁冲突。
 
+## 低内存副本
+
+用户在「配置维护」或导入内存不足的提示中指定新路径。仅当前挂载的正式库可执行 `compact_copy`。打开旧库本身不会改变已经确定的数据块大小。[DuckDB 的 ATTACH 选项](https://duckdb.org/docs/stable/sql/statements/attach)说明了只读挂载和新库块大小。普通新库用 64 KiB，低内存副本用 32 KiB。内存预算只约束 DuckDB 缓冲，不含工作簿解析等开销。
+
+在目标同盘临时目录新建副本，按固定表结构从只读挂载的原库复制七张表，保留批次顺序，重建程序自带的分析视图。关库后以只读方式核对各表记录数、逐行哈希的异或与总和以及最新批次。仅校验成功才把文件发布到尚不存在的目标路径。取消、磁盘写满和校验失败不覆盖或删除源库。自定义表或视图会阻止转换。副本不自动接管快速查询的只读快照、导出记录或尚未确认的导入任务。
+
 ## 数据边界
 
 - `worker.py` 每次只处理一个操作。Rust 桥接层向标准输入写入一行 UTF-8 JSON，处理期间保持管道打开，发送 `cancel` 或关闭输入可请求停止。标准输出逐行返回进度和最终结果。
@@ -28,8 +34,11 @@
 python -m pip install -r requirements.txt
 python -m unittest -v
 python verify_wide.py
+python verify_budget.py
 python worker.py --self-test
 ```
+
+`verify_wide.py` 检查 28,000 × 160 的导入、金额、日历和另存副本。`verify_budget.py` 模拟 3 GiB 可用内存，在 1 GiB 的 DuckDB 缓冲预算下，验证 28,000 × 320 的工作簿导入旧库副本，逐项核对 896 万个值，复查同日替换和原库文件校验值。
 
 `test_samples/复杂快照` 包含两个批次。先导入 01，再同时导入 02a 和 02b。核对 29 列、9,038 行，其中有业务日期的共 9,032 行。全部日期导出的两列同名金额应分别合计 29,660,861.60 元和 31,582,065.25 元。
 

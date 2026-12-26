@@ -15,6 +15,8 @@ try {
     if ($LASTEXITCODE) { throw 'Splitter dependency installation failed' }
     & $py -m unittest -v
     if ($LASTEXITCODE) { throw 'Splitter tests failed' }
+    & $py "$PSScriptRoot/verify_budget.py"
+    if ($LASTEXITCODE) { throw 'Legacy DuckDB compact-copy import regression failed' }
     & $py -m PyInstaller --noconfirm --clean --onedir --console --hidden-import _duckdb --copy-metadata duckdb --copy-metadata openpyxl --copy-metadata et-xmlfile --distpath "$work/dist" --workpath "$work/build" --specpath "$work" --name eqs-split "$PSScriptRoot/worker.py"
     if ($LASTEXITCODE) { throw 'Splitter packaging failed' }
     $package = Join-Path $work 'dist/eqs-split'

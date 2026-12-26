@@ -7,7 +7,10 @@ import {inQueryFolder} from './outputLocation'
 import {Modal} from './Chrome'
 import {basename, copyText, num} from './data'
 import {version} from '../package.json'
-import {split, cancelSplit, watchSplit, splitPick, type ImportPreview, type Info, type Plan, type Preview, type SplitResult} from './splitApi'
+import {
+  split, cancelSplit, watchSplit, splitPick, saveCompactCopy, sameSplitScope,
+  type CompactCopy, type ImportPreview, type Info, type Plan, type Preview, type SplitResult
+} from './splitApi'
 import {SplitCalendar, SplitChecks, periodText, type Period} from './SplitControls'
 import {SplitImportReview} from './SplitImportReview'
 import './SplitDesk.css'
@@ -16,7 +19,7 @@ type Rules = {customerConfig:string, regionConfig:string}
 type Defaults = Rules & {db:string, output:string, exists:boolean}
 type Lists = {customers:string[], regions:string[]}
 type Delivery = SplitResult & {when:string, output:string}
-type Panel = 'import'|'migrate'|'settings'|'calendar'|'log'|'preview'|''
+type Panel = 'import'|'migrate'|'settings'|'copy'|'calendar'|'log'|'preview'|''
 const empty:Info = {rows:0, fields:[], dates:[], batches:0, bytes:0}
 const blank:Rules = {customerConfig:'',regionConfig:''}
 const allDays:Period = ['','']
@@ -52,6 +55,7 @@ export function SplitDesk({folders}:{folders:string[]}) {
   const [result,setResult]=useState<Delivery>()
   const [error,fail]=useState('')
   const [copyStatus,setCopyStatus]=useState('')
+  const [compact,setCompact]=useState<CompactCopy>()
   const [logs,setLogs]=useState<string[]>([])
   const [busy,working]=useState('')
   const [stopping,stop]=useState(false)
@@ -105,16 +109,20 @@ export function SplitDesk({folders}:{folders:string[]}) {
       checkNames(new Set(data.customers))
     log(data.customers.length?'已加载预设客户 '+num(data.customers.length)+' 个':'客户名单为空，范围为全部客户')
   }
+  function activate(path:string,deliveries:Delivery[]) {
+    setFiles([]);setImportPreview(undefined);setLegacy('');setDraft(undefined);setResult(undefined)
+    setHistory(deliveries);setSeparate(true);selectDb(path)
+    try {localStorage.setItem('split.db',path)}
+    catch {fail('本次切换已生效，但无法保存拆分库路径。重启后请重新打开。')}
+    window.dispatchEvent(new Event('split-db-changed'))
+  }
   async function mount(path:string,create:boolean,base:Defaults) {
     const data=await split<Info>(create?'create':'info',{db:path})
     const pref=readSettings(path)
-    setFiles([]);setImportPreview(undefined);setLegacy('');setDraft(undefined);setResult(undefined)
-    setHistory(Array.isArray(pref.history)?pref.history:[])
+    activate(path,Array.isArray(pref.history)?pref.history:[])
     setLists(undefined);checkNames(new Set())
-    destination(pref.output||base.output);setSeparate(true)
-    selectDb(path);populate(data)
-    localStorage.setItem('split.db',path)
-    window.dispatchEvent(new Event('split-db-changed'))
+    destination(pref.output||base.output)
+    populate(data)
     log((create?'已新建拆分库 ':'已打开拆分库 ')+path)
     const cfg={customerConfig:pref.customerConfig||base.customerConfig,regionConfig:pref.regionConfig||base.regionConfig}
     changeRules(cfg)
@@ -130,16 +138,50 @@ export function SplitDesk({folders}:{folders:string[]}) {
     })
     return ()=>{void unsubscribe.then(dispose=>dispose())}
   },[])
-  useEffect(()=>{
-    if(!db||!defaults)return
+  function remember(path:string,deliveries:Delivery[]) {
+    if(!path||!defaults)return
     try {
-      localStorage.setItem(keys(db),JSON.stringify({
-        output,history,
+      localStorage.setItem(keys(path),JSON.stringify({
+        output,history:deliveries,
         customerConfig:rules.customerConfig===defaults.customerConfig?'':rules.customerConfig,
         regionConfig:rules.regionConfig===defaults.regionConfig?'':rules.regionConfig,
       }))
     } catch {fail('本次设置无法保存。请确认本机存储空间充足。')}
-  },[db,defaults,output,history,rules])
+  }
+  useEffect(()=>remember(db,history),[db,defaults,output,history,rules])
+  function offerCopy() {
+    if(lock.current||!db)return
+    setCompact(undefined);fail('');show('copy')
+  }
+  function makeCopy() {
+    void run('选择副本位置',async()=>{
+      const saved=await saveCompactCopy(db,()=>{
+        working('另存低内存副本')
+        log('准备只读复制当前拆分库')
+      })
+      if(!saved)return
+      setCompact(saved)
+      // A new file may reuse a former library's path. Never reuse its delivery history.
+      remember(saved.path,[])
+      log('低内存副本已校验，仍在使用原库。副本位置 '+saved.path)
+    })
+  }
+  function switchToCopy() {
+    if(!compact)return
+    void run('打开副本',async()=>{
+      const next=await split<Info>('info',{db:compact.path})
+      activate(compact.path,[])
+      // Keep this session's customers, columns, dates and rules. Never expand to
+      // all customers just because the new file has no saved configuration.
+      update(next)
+      if(!sameSplitScope(info,compact.info)||!sameSplitScope(compact.info,next)) {
+        checkFields(new Set());setCustomer('');setRegion('');setPeriod(allDays)
+        report('副本与原库的记录数、字段或日期有变化。请重新选择客户字段、分区、日期和输出列。')
+      }
+      log('已打开低内存副本。请核对客户范围和配置，导入前重新选择 Excel。')
+      close()
+    })
+  }
   function chooseDb(create:boolean) {
     void run(create?'新建库':'打开库',async()=>{
       const [path]=await splitPick(create?'new':'open')
@@ -223,9 +265,9 @@ export function SplitDesk({folders}:{folders:string[]}) {
     })
   }
   function close() {
-    show('');setDraft(undefined)
+    show('');setDraft(undefined);setCompact(undefined)
   }
-  const cancellable=['迁移','导入','预检导入','预览','拆分导出'].includes(busy)
+  const cancellable=['迁移','导入','预检导入','预览','拆分导出','另存低内存副本'].includes(busy)
   const stopButton=cancellable&&<button disabled={stopping} onClick={cancel}>{stopping?'正在停止…':'停止任务'}</button>
   const status=<div className="line sd-status" role="status">
     {busy&&<><LoaderCircle className="spin"/><strong>正在{busy}…</strong></>}
@@ -235,6 +277,9 @@ export function SplitDesk({folders}:{folders:string[]}) {
   </div>
   const columns=info.fields.map(x=><option key={x} value={x}>{x}</option>)
   const message=error&&<div className="sd-error error" role="alert">{error}</div>
+  const canCompact=!!db&&(info.blockBytes===undefined||info.blockBytes>32768)
+  const memoryHelp=canCompact&&/内存不足|out of memory/i.test(error)&&
+    <button disabled={!!busy} onClick={offerCopy}>另存低内存副本</button>
   const pickCustomers=<button onClick={()=>pickConfig('customerConfig')}>加载客户名单</button>
   const dateTitle=periodText(period)
   const openButton=<button onClick={()=>chooseDb(false)}><FolderOpen/>打开库</button>
@@ -259,6 +304,7 @@ export function SplitDesk({folders}:{folders:string[]}) {
         </>}
       </div>
       {error&&<div className="line sd-alert"><div className="grow">{message}</div>
+        {memoryHelp}
         <button onClick={copyProblem} title="只复制版本及当前错误，分享前请检查文件路径等信息">{copyStatus||'复制报错'}</button>
         <button className="icon" aria-label="关闭错误提示" onClick={()=>fail('')}><X/></button>
       </div>}
@@ -358,6 +404,7 @@ export function SplitDesk({folders}:{folders:string[]}) {
         <span className="grow clip">{logs[0]}</span>{stopButton}
       </div>:<div className="buttons">
         <small className="grow">先核对各日期的原有行数和本批行数，确认后才会写入。</small>
+        {memoryHelp}
         <button disabled={!!busy} onClick={cancelImport}>取消导入</button>
         <button className="primary" disabled={!files.length||!!busy} onClick={checkImport}>预检导入</button>
       </div>}
@@ -371,7 +418,32 @@ export function SplitDesk({folders}:{folders:string[]}) {
         <button className="primary" onClick={()=>importFiles(true)}>确认迁移</button>
       </div>
     </Modal>}
-    {panel==='settings'&&<Modal title="拆分配置与维护" close={close} wide>
+    {panel==='copy'&&<Modal title={compact?'低内存副本已校验':'另存低内存副本'} close={close} busy={!!busy}>
+      <div className="sd-copy">
+        <strong>当前原库 · {num(info.rows)} 行 · {num(info.batches)} 批</strong>
+        <p className="path">{db}</p>
+        {compact?<>
+          <strong className="accent"><CheckCircle2/> 副本 · {num(compact.info.rows)} 行 · {num(compact.info.batches)} 批</strong>
+          <p className="path">{compact.path}</p>
+          <p>当前仍使用原库。切换后沿用客户范围与拆分配置，请在交付前重新核对。原库的导出记录和快速查询快照保持不变。</p>
+          {!!files.length&&<p className="warn">切换会清除 {num(files.length)} 份待导入文件的选择，请在副本中重新选择并预检。</p>}
+        </>:<>
+          <p>将已提交的批次复制到新的 .duckdb 文件，使用 32 KiB 数据块，降低导入宽表时的内存需求。请为副本和临时文件预留磁盘空间。</p>
+          <p>原库只读，已有文件不会被覆盖。校验完成后可自行切换，快速查询的快照保持不变。</p>
+        </>}
+        {message}
+        {busy?<div className="line" role="status"><LoaderCircle className="spin"/>
+          <div className="grow"><strong>正在{busy}…</strong>
+            {busy==='另存低内存副本'&&<div>{logs[0]}</div>}
+          </div>{stopButton}
+        </div>:<div className="buttons">
+          <button onClick={close}>{compact?'继续使用原库':'取消'}</button>
+          {compact?<button className="primary" onClick={switchToCopy}>切换到副本</button>:
+            <button className="primary" onClick={makeCopy}>选择位置并另存</button>}
+        </div>}
+      </div>
+    </Modal>}
+    {panel==='settings'&&<Modal title="拆分配置与维护" close={close} wide busy={!!busy}>
       <fieldset disabled={!!busy} className="sd-config">
         <div>
           <strong>客户名单 · {lists?num(customers.length)+' 个预设客户':'未加载'}</strong>
@@ -396,8 +468,12 @@ export function SplitDesk({folders}:{folders:string[]}) {
           </div>
         </div>
         <div>
-          <strong>当前拆分库 · {num(info.rows)} 行</strong>
+          <strong>当前拆分库 · {num(info.rows)} 行{info.blockBytes?' · '+info.blockBytes/1024+' KiB 数据块':''}</strong>
           <p className="path">{db}</p>
+          {canCompact?<div className="sd-copy-offer">
+            <button onClick={offerCopy}><DatabaseZap/>另存低内存副本</button>
+            <p>{(info.blockBytes||0)>65536?'旧库数据块较大，导入宽表时建议使用副本。':'导入宽表遇到内存不足时，可改用小数据块。'}</p>
+          </div>:<p className="accent">已使用低内存布局。</p>}
           <strong>迁移旧版客户拆分工具</strong>
           <p>仅用于原拆分工具的 splitter.sqlite3。请先新建空白拆分库，不可选择快速查询的资料库。</p>
           <button disabled={!!info.rows||!!files.length} onClick={()=>run('选择迁移文件',async()=>{

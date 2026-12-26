@@ -18,6 +18,7 @@ from pathlib import Path
 import duckdb
 import core
 from warehouse import Warehouse, cancelled, file_revision
+from compact import copy_to_compact, verify_compact
 
 PLAN = {"db", "selected", "customer", "region", "regionConfig", "start", "end", "names", "output"}
 SOURCE_BYTES = 2 * 1024 * 1024
@@ -27,6 +28,7 @@ REQUESTS = {
     "create": {"db"},
     "info": {"db"},
     "checkpoint": {"db"},
+    "compact_copy": {"db", "path"},
     "import": {"db", "files"},
     "import_preview": {"db", "files"},
     "import_checked": {"db", "files", "stamp"},
@@ -78,16 +80,25 @@ def read_rules(path):
     return rules
 
 
-def create(path):
+def create(path, populate=None):
     if path.suffix.lower() != ".duckdb":
         raise ValueError("新建拆分库请使用 .duckdb 后缀。")
-    if path.exists():
+
+    def unavailable():
+        return any(os.path.lexists(str(path) + suffix) for suffix in ("", ".wal", ".tmp"))
+
+    if unavailable():
         raise ValueError("文件已存在，请用「打开库」或更换文件名。")
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
         source = Path(tmp) / "new.duckdb"
-        with closing(Warehouse(source)):
-            pass
+        if populate is None:
+            with closing(Warehouse(source)):
+                pass
+        else:
+            populate(source)
+        if unavailable():
+            raise ValueError("文件已存在，请更换副本文件名。")
         # Publish only a complete, closed DuckDB file. Windows rename and POSIX
         # hard link both fail if a second creator already claimed this name.
         if os.name == "nt":
@@ -98,8 +109,10 @@ def create(path):
 
 def info(store, message):
     rows, batches = store.db.execute("SELECT count(*), (SELECT count(*) FROM batches) FROM details").fetchone()
+    block = store.db.execute("SELECT block_size FROM pragma_database_size() "
+                             "WHERE database_name=current_database()").fetchone()[0]
     return dict(fields=list(store.fields()), dates=store.dates(), rows=rows,
-                bytes=store.path.stat().st_size, batches=batches, message=message)
+                bytes=store.path.stat().st_size, batches=batches, blockBytes=block, message=message)
 
 
 def display_columns(store):
@@ -347,13 +360,16 @@ def import_budget_mib(available):
 
 
 def configure_job(db, op, progress):
-    if op not in EXCEL_JOBS and op != "migrate":
+    if op not in EXCEL_JOBS and op not in {"migrate", "compact_copy"}:
         db.execute("SET memory_limit='1GiB'")
         return
     budget = import_budget_mib(available_memory_mib())
     db.execute("SET threads=1")
     db.execute("SET write_buffer_row_group_count=1")
     db.execute(f"SET memory_limit='{budget}MiB'")
+    if op == "compact_copy":
+        progress(f"只读原库 · 单线程另存 · DuckDB 缓冲预算 {budget} MiB")
+        return
     stage = "单线程只读预检" if op == "import_preview" else "单线程写入"
     progress(f"逐份处理 · {stage} · DuckDB 缓冲预算 {budget} MiB")
 
@@ -369,6 +385,30 @@ def dispatch(op, args, progress=lambda message: None, event=None, *, emit=None):
         return dict(customers=core.load_customer_names(customers) if customers else [],
                     regions=[str(r.get("name") or r.get("code") or "未分区") for r in rules])
     db = Path(args["db"]).resolve()
+    if op == "compact_copy":
+        target = Path(args["path"])
+        if not db.is_file() or db.suffix.lower() != ".duckdb":
+            raise ValueError("请重新打开要另存的拆分库。")
+        if not target.is_absolute() or target.resolve() == db:
+            raise ValueError("请选择新的副本位置，不能覆盖当前拆分库。")
+        result = None
+
+        def populate(tmp):
+            nonlocal result
+            with closing(Warehouse(tmp, compact=True)) as dest:
+                configure_job(dest.db, op, progress)
+                checks = copy_to_compact(db, dest, progress, event)
+            progress("正在重新打开副本，校验明细和批次…")
+            with closing(Warehouse(tmp, read_only=True, read_temp=tmp.parent)) as check:
+                configure_job(check.db, op, lambda _: None)
+                verify_compact(check, checks, event)
+                result = info(check, "低内存副本已校验，原拆分库未更改。")
+                if result["blockBytes"] != 32768:
+                    raise ValueError("副本存储格式校验失败，未生成文件。")
+            cancelled(event)
+
+        create(target, populate)
+        return result
     if op == "create":
         create(db)
     readonly = op not in {"import", "import_checked", "migrate", "checkpoint"}
@@ -473,7 +513,8 @@ def failure_message(exc, op):
         return "临时空间不足。请检查拆分库和系统临时目录所在磁盘的可用空间。"
     if isinstance(exc, (MemoryError, duckdb.OutOfMemoryException)) or "out of memory" in lower:
         # Keep the allocation and used/limit figures but omit generic SQL tips.
-        hint = "重试前请核对库内行数，同一业务日的文件仍需一次选齐。" if op in {"import", "import_checked"} else ""
+        hint = ("旧库可先在「配置维护」另存低内存副本。重试前请核对库内行数，同一业务日的文件仍需一次选齐。"
+                if op in {"import", "import_checked"} else "")
         return ("内存不足。请关闭占用内存较多的应用，并检查临时磁盘空间。"
                 + hint + "\n" + message.splitlines()[0][:300])
     if isinstance(exc, duckdb.IOException) and "lock" in lower:
@@ -539,6 +580,12 @@ def self_test():
         found = dispatch("lookup", dict(db=db, q="甲", field="", offset=0, limit=10))
         if count != 1 or found["rows"] != [["甲", "001", "2026", "1", "2"]]:
             raise AssertionError("拆分库重启或只读查询结果不正确")
+        copy_path = str(root / "低内存副本.duckdb")
+        copied = dispatch("compact_copy", dict(db=db, path=copy_path))
+        if copied["blockBytes"] != 32768 or dispatch(
+            "lookup", dict(db=copy_path, q="甲", field="", offset=0, limit=10)
+        ) != found:
+            raise AssertionError("低内存副本或只读复核错误")
         frames = []
         streamed = dispatch("query_source", dict(db=db), emit=frames.append)
         if streamed != {"rows": 1} or list(map(json.loads, frames)) != [

@@ -62,7 +62,9 @@
 .sd-days button{height:32px}
 .sd-config {grid-template-columns:1fr 1fr}
 .sd-config>div {padding:7px;min-width:0}
-.sd-config .path{max-height:75px;overflow:auto}
+.sd-config .path,.sd-copy .path{max-height:75px;overflow:auto;user-select:text}
+.sd-copy .accent{display:flex;align-items:center;gap:6px}
+.sd-copy-offer p{color:var(--muted);font-size:12px}
 .sd-queue,.sd-history,.sd-log {max-height:28vh;overflow:auto;background:var(--wash);border-radius:7px;padding:8px 16px;line-height:1.8;user-select:text}
 .sd-queue{padding-left:37px}
 .sd-history{margin-block:7px 15px}

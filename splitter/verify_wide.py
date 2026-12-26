@@ -1,6 +1,7 @@
 """End-to-end wide XLSX regression for the frozen splitter or local worker.py."""
 
 import ctypes
+import hashlib
 import json
 import subprocess
 import sys
@@ -25,17 +26,17 @@ def record(i):
     return [2026, 4, i % 28 + 1, f"Client{i % 200}", f"CT{i:06d}", AMOUNT, *TAIL]
 
 
-def make_book(path):
+def make_book(path, *, headers=HEADERS, values=TAIL):
     # Use a real Excel package and header. Stream the repetitive XML directly
-    # into the ZIP so the runner never builds 4.48 million cells in memory.
+    # into the ZIP so the runner never builds millions of cells in memory.
     template = BytesIO()
     wb = Workbook(write_only=True)
-    wb.create_sheet("合同明细").append(HEADERS)
+    wb.create_sheet("合同明细").append(headers)
     wb.save(template)
     wb.close()
     tail = "".join(
         f'<c r="{get_column_letter(col)}{{row}}" t="inlineStr"><is><t>{value}</t></is></c>'
-        for col, value in enumerate(TAIL, 7)
+        for col, value in enumerate(values, 7)
     )
     pattern = (
         '<row r="{row}"><c r="A{row}"><v>2026</v></c><c r="B{row}"><v>4</v></c>'
@@ -76,7 +77,8 @@ def peak_bytes(child):
 
 def invoke(command, op, **args):
     start = time.monotonic()
-    timeout = 600 if op in {"import_preview", "import_checked"} else 60
+    measured = op in {"import_preview", "import_checked", "compact_copy"}
+    timeout = 600 if measured else 60
     peak = 0
     with TemporaryFile() as output, subprocess.Popen(command, stdin=subprocess.PIPE, stdout=output) as child:
         try:
@@ -104,7 +106,7 @@ def invoke(command, op, **args):
                 raise RuntimeError(frame["error"])
             if "progress" in frame:
                 print(frame["progress"], flush=True)
-        if op in {"import_preview", "import_checked"}:
+        if measured:
             print(f"Wide {op}: {time.monotonic()-start:.1f} s, peak working set {peak/2**20:.1f} MiB")
         return frames[-1]["result"]
 
@@ -143,6 +145,21 @@ def main():
             if edges != [tuple(record(0)), tuple(record(ROWS - 1))]:
                 raise AssertionError("First or last row differs from the XLSX input")
         print(f"Verified {ROWS} distinct rows x {len(HEADERS)} fields, 28 days, total {totals[-1]:.2f}")
+        copy = str(Path(tmp) / "新的低内存拆分库.duckdb")
+        before = hashlib.sha256(Path(db).read_bytes()).digest()
+        saved = invoke(command, "compact_copy", db=db, path=copy)
+        if saved["blockBytes"] != 32768 or any(saved[k] != result[k] for k in ("fields", "rows", "batches", "dates")):
+            raise AssertionError("Compact copy metadata does not match the formal library")
+        if hashlib.sha256(Path(db).read_bytes()).digest() != before:
+            raise AssertionError("The source file changed during the compact copy")
+        with duckdb.connect(copy, read_only=True) as conn:
+            restored = conn.execute("""
+                SELECT count(*), count(DISTINCT source_row), count(DISTINCT source_id),
+                       sum(union_extract(f5, 'm')) FROM details
+            """).fetchone()
+            if restored != totals:
+                raise AssertionError("Unexpected row counts or amounts in the compact copy")
+        print("Compact split database verified, original unchanged")
 
 
 if __name__ == "__main__":

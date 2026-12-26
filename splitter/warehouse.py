@@ -216,7 +216,7 @@ def spool_excel(item, workdir, event):
 
 
 class Warehouse:
-    def __init__(self, path, *, read_only=False, must_exist=False, read_temp=None):
+    def __init__(self, path, *, read_only=False, must_exist=False, read_temp=None, compact=False):
         self.path = Path(path).resolve()
         self.lock = threading.RLock()
         new = not self.path.exists()
@@ -249,7 +249,7 @@ class Warehouse:
                 # ATTACH requires a literal. Let DuckDB quote it, including
                 # apostrophes and backslashes in Windows paths.
                 name = duckdb.ConstantExpression(str(self.path))
-                block_size = ", BLOCK_SIZE 65536" if new else ""
+                block_size = (", BLOCK_SIZE 32768" if compact else ", BLOCK_SIZE 65536") if new else ""
                 self.db.execute(f"ATTACH {name} AS eqs_split (ROW_GROUP_SIZE 8192{block_size})")
                 self.db.execute("USE eqs_split")
             if new:

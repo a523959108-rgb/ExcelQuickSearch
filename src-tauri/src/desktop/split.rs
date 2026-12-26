@@ -33,6 +33,7 @@ struct Session {
     // Spreadsheet and migration selections never survive application restart.
     files: Vec<PathBuf>,
     migration: Option<PathBuf>,
+    copy_target: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -163,6 +164,9 @@ fn extension_in(path: &Path, allowed: &[&str]) -> bool {
 
 impl Session {
     fn picked(&mut self, access: &mut Access, kind: &str, picked: &[PathBuf]) -> Reply<()> {
+        if kind == "copy" {
+            self.copy_target = None;
+        }
         let Some(path) = picked.first() else {
             return Ok(());
         };
@@ -179,6 +183,12 @@ impl Session {
             }
             "migrate" if extension_in(path, &["db", "sqlite", "sqlite3"]) && path.is_file() => {
                 self.migration = Some(path.clone())
+            }
+            "copy" if extension_in(path, &["duckdb"]) => {
+                if path.try_exists().map_err(err)? || self.mounted.as_deref() == Some(path) {
+                    return Err("请选择新的副本文件名，已有文件不会被覆盖".into());
+                }
+                self.copy_target = Some(path.clone());
             }
             "new" | "open" | "lookup" if extension_in(path, &["duckdb"]) => {
                 access.grant(if kind == "lookup" { "lookup" } else { "db" }, path)?;
@@ -197,6 +207,7 @@ impl Session {
         if self.mounted.as_deref() != Some(path) {
             self.files.clear();
             self.migration = None;
+            self.copy_target = None;
             self.mounted = Some(path.to_owned());
         }
     }
@@ -205,7 +216,7 @@ impl Session {
             "create" | "info" | "checkpoint" => &["db"],
             "import" | "import_preview" => &["db", "files"],
             "import_checked" => &["db", "files", "stamp"],
-            "migrate" => &["db", "path"],
+            "migrate" | "compact_copy" => &["db", "path"],
             "lookup" => &["db", "q", "field", "offset", "limit"],
             "config" => &["customerConfig", "regionConfig"],
             "preview" | "export" => &[
@@ -280,6 +291,15 @@ impl Session {
             }
             "migrate" if self.migration.as_deref() != Some(field_path(args, "path")?) => {
                 return Err("请重新选择旧版拆分数据库".into())
+            }
+            "compact_copy" => {
+                let target = field_path(args, "path")?;
+                if self.copy_target.as_deref() != Some(target)
+                    || target == db
+                    || target.try_exists().map_err(err)?
+                {
+                    return Err("请为低内存副本重新选择一个新文件".into());
+                }
             }
             _ => {}
         }
@@ -472,6 +492,9 @@ pub(super) async fn split_pick(app: AppHandle, kind: String) -> Reply<Vec<PathBu
             "new" => super::save_as(&app, "splitter.duckdb", "duckdb", Some(&access.dir))?
                 .into_iter()
                 .collect(),
+            "copy" => super::save_as(&app, "splitter-lowmem.duckdb", "duckdb", Some(&access.dir))?
+                .into_iter()
+                .collect(),
             "directory" => super::folder(&app, "选择客户拆分输出目录")?
                 .into_iter()
                 .collect(),
@@ -580,6 +603,9 @@ pub(super) async fn split_op(app: AppHandle, op: String, args: Value) -> Reply<V
             return Ok(Value::Null);
         }
         session.check(&access, &op, &args)?;
+        if op == "compact_copy" {
+            session.copy_target = None;
+        }
         let mut command = Command::new(resources.join("eqs-split.exe"));
         command.current_dir(&resources);
         let mut out = call(command, &state.control, &op, &args, |message| {
@@ -587,6 +613,14 @@ pub(super) async fn split_op(app: AppHandle, op: String, args: Value) -> Reply<V
         })?;
         match op.as_str() {
             "create" | "info" => session.mounted(field_path(&args, "db")?),
+            "compact_copy" => {
+                let path = field_path(&args, "path")?;
+                session
+                    .picked(&mut access, "open", &[path.to_owned()])
+                    .map_err(|e| {
+                        format!("副本已保存，未能记住路径。请从「打开库」选择副本。{e}")
+                    })?;
+            }
             "migrate" | "import" | "import_checked" => {
                 session.migration = None;
                 session.files.clear();
@@ -693,6 +727,44 @@ mod tests {
         assert!(session.check(&access, "import", &ok).is_err());
         assert!(session.check(&access, "import_preview", &ok).is_err());
         assert!(session.check(&access, "import_checked", &checked).is_err());
+    }
+
+    #[test]
+    fn compact_copy_requires_the_mounted_library_and_a_fresh_explicit_target() -> Reply<()> {
+        let tmp = tempfile::tempdir().map_err(err)?;
+        let root = tmp.path();
+        let mut access = Access::load(root)?;
+        let mut session = Session::default();
+        let source = root.join("原库.duckdb");
+        let lookup = root.join("仅查询.duckdb");
+        let other = root.join("未选择.duckdb");
+        let target = root.join("副本.duckdb");
+        let args = json!({"db":source,"path":target});
+        let test = |s: &Session, a: &Access, arg: &Value| s.check(a, "compact_copy", arg);
+        fs::write(&source, []).map_err(err)?;
+        fs::write(&lookup, []).map_err(err)?;
+        session.picked(&mut access, "open", std::slice::from_ref(&source))?;
+        session.picked(&mut access, "lookup", std::slice::from_ref(&lookup))?;
+        session.mounted(&source);
+        assert!(test(&session, &access, &args).is_err());
+        assert!(session
+            .picked(&mut access, "copy", std::slice::from_ref(&source))
+            .is_err());
+        session.picked(&mut access, "copy", std::slice::from_ref(&target))?;
+        test(&session, &access, &args)?;
+        assert!(!access.allows("db", &target));
+        assert!(test(&session, &access, &json!({"db":lookup,"path":target})).is_err());
+        assert!(test(&session, &access, &json!({"db":source,"path":other})).is_err());
+        session.picked(&mut access, "copy", &[])?;
+        assert!(test(&session, &access, &args).is_err());
+        session.picked(&mut access, "copy", std::slice::from_ref(&target))?;
+        session.mounted(&root.join("splitter.duckdb"));
+        session.mounted(&source);
+        assert!(test(&session, &access, &args).is_err());
+        session.picked(&mut access, "copy", std::slice::from_ref(&target))?;
+        fs::write(&target, b"occupied").map_err(err)?;
+        assert!(test(&session, &access, &args).is_err());
+        Ok(())
     }
 
     #[test]
