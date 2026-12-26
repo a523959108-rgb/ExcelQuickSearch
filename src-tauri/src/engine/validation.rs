@@ -749,6 +749,58 @@ fn sheet_counts_scope_and_split_export_span_all_pages() -> Res<()> {
 }
 
 #[test]
+fn union_keeps_columns_after_filtering_away_a_whole_source() -> Res<()> {
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("A.csv"), "编号,姓名,分区\nX1,小林,北\n").map_err(err)?;
+    fs::write(tmp.path().join("B.csv"), "编号,余额,分区\nX2,1200,南\n").map_err(err)?;
+    let (out, db) = database(tmp.path());
+    for mode in ["search", "batch"] {
+        let mut a = json!({"groupBy":"union","query":""});
+        if mode == "batch" {
+            a["entries"] = json!(["X1", "X2", "X2"]);
+            a["columnFilter"] = "编号".into();
+            a["matchMode"] = "exact".into();
+        }
+        let full = command(&db, mode, a.clone())?;
+        let ids = command(&db, "ids", a.clone())?;
+        let headers = &full["groups"][0]["headers"];
+        a["filters"] = json!([{"group":"union","column":"分区","values":["北"]}]);
+        a["unionBase"] = headers.clone();
+        let filtered = command(&db, mode, a.clone())?;
+        assert_eq!(filtered["total"], 1);
+        assert_eq!(filtered["groups"][0]["headers"], *headers);
+        assert_eq!(filtered["items"][0]["headers"], *headers);
+        assert_eq!(filtered["groups"][0]["empty"], json!(["余额"]));
+        a["selection"] = json!({"ids":ids,"columns":{"union":["余额","编号"]}});
+        let rows = selected(&db, a.clone())?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].values, ["", "X1"]);
+        let book = round_trip(&db, &out.path().join(format!("{mode}.xlsx")), &a, 1)?;
+        assert_eq!(book[0].rows[0].1[..2], ["", "X1"]);
+        a["filters"] = Value::Null;
+        let book = round_trip(&db, &out.path().join(format!("all-{mode}.xlsx")), &a, 2)?;
+        assert!(book[0].rows.iter().any(|r| r.1[..2] == ["1200", "X2"]));
+        let b = list(&full["items"])
+            .iter()
+            .find(|r| r["file"] == "B.csv")
+            .unwrap();
+        a["selection"]["ids"] = json!([b["id"]]);
+        a["selection"]["cells"] = json!({(b["id"].to_string()):["余额"]});
+        assert_eq!(selected(&db, a.clone())?[0].values, ["1200"]);
+        if mode == "batch" {
+            a["part"] = "detail".into();
+            a["inputRows"] = json!([3]);
+            a["selection"] = json!({"columns":{"union":["余额","编号"]}});
+            let picked = selected(&db, a.clone())?;
+            assert_eq!(picked.len(), 1);
+            assert!(picked[0].headers.ends_with(&["余额".into(), "编号".into()]));
+            assert!(picked[0].values.ends_with(&["1200".into(), "X2".into()]));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn union_primary_comparison_dedup_export_and_pin_preserve_source() -> Res<()> {
     let (dir, db, file_id) = stores()?;
     let mut args = json!({"query":"中国","groupBy":"union","limit":1,
@@ -1123,5 +1175,284 @@ fn reused_row_opens_only_the_matching_pin() -> Res<()> {
     let ambiguous = command(&db, "search", q)?;
     assert_eq!(ambiguous["items"][0]["pinned"], true);
     assert_eq!(ambiguous["items"][0]["pinId"], Value::Null);
+    Ok(())
+}
+
+#[test]
+fn visible_columns_stay_masked_when_hydrating_exporting_and_refreshing() -> Fallible<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut book = rust_xlsxwriter::Workbook::new();
+    let ws = book.add_worksheet();
+    ws.write(0, 0, "编码")?
+        .write(0, 1, "说明")?
+        .write(0, 2, "内部价")?
+        .write(0, 3, "分区")?;
+    for r in 1..4 {
+        ws.write(r, 0, format!("X{r}"))?
+            .write(r, 1, "隐藏样本")?
+            .write(r, 2, 91827364)?
+            .write(r, 3, "北")?;
+    }
+    ws.set_column_hidden(1)?
+        .set_column_hidden(2)?
+        .set_row_hidden(2)?;
+    book.save(tmp.path().join("原表.xlsx"))?;
+    let (_dir, db) = database(tmp.path());
+    let plain = command(&db, "search", json!({"query":"隐藏样本"}))?;
+    assert_eq!(plain["total"], 3);
+    assert_eq!(
+        command(
+            &db,
+            "search",
+            json!({"query":"隐藏样本","visibleOnly":true})
+        )?["total"],
+        0
+    );
+    let safe = |v: &Value| {
+        let text = v.to_string();
+        assert!(!text.contains("隐藏样本") && !text.contains("91827364"));
+    };
+    let mut a = json!({"query":"北","visibleOnly":true,"selection":{"all":true},
+        "sort":{"column":"编码","desc":true}});
+    let single = command(&db, "search", a.clone())?;
+    assert_eq!(single["total"], 2);
+    assert_eq!(single["items"][0]["values"], json!(["X3", "", "", "北"]));
+    safe(&single);
+    let mut batch = json!({"entries":["X1","X2","X3"],"columnFilter":"编码","mode":"reconcile",
+        "matchMode":"exact","returnColumns":["说明","分区"],"visibleOnly":true,"selection":{"all":true}});
+    let page = command(&db, "batch", batch.clone())?;
+    assert_eq!(page["main"][0]["output"], json!(["", "北"]));
+    assert_eq!(page["main"][1]["status"], "none");
+    safe(&page);
+    batch["part"] = "detail".into();
+    safe(&command(&db, "batch", batch.clone())?);
+    let mut exported = 0;
+    visit_selected(&db, &batch, &mut |h| {
+        exported += 1;
+        safe(&json!(h));
+        Ok(())
+    })?;
+    assert_eq!(exported, 2);
+    a["kind"] = "pin".into();
+    a["query"] = "X1".into();
+    assert_eq!(command(&db, "add", a.clone())?["added"], 1);
+    let saved = command(&db, "snapshots", json!({"kind":"pin"}))?;
+    safe(&saved);
+    let id = &saved[0]["id"];
+    let checked = command(&db, "check", json!({"ids":[id]}))?;
+    safe(&checked);
+    command(
+        &db,
+        "refresh",
+        json!({"id":id,"manual":true,"candidateId":checked[0]["candidates"][0]["id"]}),
+    )?;
+    safe(&command(&db, "snapshots", json!({"kind":"pin"}))?);
+    assert_eq!(
+        command(&db, "search", json!({"query":"隐藏样本"}))?["total"],
+        3
+    );
+    Ok(())
+}
+
+#[test]
+fn hidden_differences_prevent_false_unique_fills() -> Fallible<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut book = rust_xlsxwriter::Workbook::new();
+    let ws = book.add_worksheet();
+    ws.write(0, 0, "编码")?
+        .write(0, 1, "姓名")?
+        .write(0, 2, "内部价")?;
+    for (r, price) in [(1, 91827364), (2, 91827365), (3, 91827364)] {
+        ws.write(r, 0, "X")?
+            .write(r, 1, "小林")?
+            .write(r, 2, price)?;
+    }
+    ws.write(4, 0, "Y")?
+        .write(4, 2, 91827366)?
+        .set_column_hidden(2)?;
+    book.save(tmp.path().join("原表.xlsx"))?;
+    let (_dir, db) = database(tmp.path());
+    let mut a = json!({"entries":["X","","Y"],"mode":"reconcile","columnFilter":"编码",
+        "returnColumns":["姓名","内部价"],"visibleOnly":true,"dedup":"row",
+        "groupBy":"union","sort":{"column":"姓名","desc":true}});
+    let p = command(&db, "batch", a.clone())?;
+    assert_eq!(p["duplicates"], 1);
+    assert_eq!(p["total"], 3);
+    assert_eq!(p["main"][0]["count"], 2);
+    assert_eq!(p["main"][0]["output"], json!(["", ""]));
+    assert_eq!(p["main"][1]["status"], "blank");
+    assert_eq!(p["main"][2]["note"], "姓名（空值）、内部价（缺列）");
+    assert!(!p.to_string().contains("9182736"));
+    a["part"] = "detail".into();
+    let mut ordinals = vec![];
+    visit_selected(&db, &a, &mut |h| {
+        assert!(!json!(h).to_string().contains("9182736"));
+        ordinals.push(h.input_row);
+        Ok(())
+    })?;
+    assert_eq!(ordinals, [Some(1), Some(1), Some(3)]);
+    Ok(())
+}
+
+#[test]
+fn sorted_batch_details_keep_input_order_across_pages_and_export() -> Res<()> {
+    let tmp = tempfile::tempdir().map_err(err)?;
+    let mut csv = String::from("编码,名称\n");
+    for i in 1..=202 {
+        csv.push_str(&format!("AB,{i:04}\n"));
+    }
+    fs::write(tmp.path().join("排序.csv"), csv).map_err(err)?;
+    let dir = tempfile::tempdir().map_err(err)?;
+    let db = dir.path().join("encrypted.db");
+    crate::database::unlock(&db, "回归测试密码".into());
+    init(&db)?;
+    sync(&db, Some(tmp.path()), noop)?;
+    crate::database::lock(&db);
+    crate::database::unlock(&db, "回归测试密码".into());
+    for group in ["schema", "sheet", "union"] {
+        let mut a = json!({"entries":["AB","","AB"],"columnFilter":"编码","matchMode":"exact",
+            "groupBy":group,"sort":{"column":"名称","desc":true},"offset":200,"limit":4,
+            "part":"detail","inputRows":[1,2,3]});
+        let page = command(&db, "batch", a.clone())?;
+        assert_eq!(page["total"], 404);
+        let mut exported = vec![];
+        visit_selected(&db, &a, &mut |h| {
+            exported.push(json!([h.input_row, h.values[1]]));
+            Ok(())
+        })?;
+        assert_eq!(exported.len(), 404);
+        let boundary = json!([[1, "0002"], [1, "0001"], [3, "0202"], [3, "0201"]]);
+        assert_eq!(json!(exported[200..204]), boundary);
+        let displayed = list(&page["items"])
+            .iter()
+            .map(|h| json!([h["inputRow"], h["values"][1]]))
+            .collect::<Vec<_>>();
+        assert_eq!(json!(displayed), boundary);
+        a["inputRows"] = json!([3]);
+        let one = selected(&db, a)?;
+        assert_eq!(one.len(), 202);
+        assert_eq!(one[0].values[1], "0202");
+        assert_eq!(one[0].input_row, Some(3));
+    }
+    crate::database::lock(&db);
+    Ok(())
+}
+
+#[test]
+fn batch_condition_agrees_across_counts_review_detail_and_export() -> Res<()> {
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(
+        temp.path().join("签约.csv"),
+        "客户编码,姓名,分区\n001234,青禾,北区\n001235,雨田,南区\n",
+    )
+    .map_err(err)?;
+    fs::write(
+        temp.path().join("收款.csv"),
+        "客户编码,姓名,分区\n001234,另一人,北区\n001235,乙,北区\n",
+    )
+    .map_err(err)?;
+    let (_dir, db) = database(temp.path());
+    let mut a = json!({"entries":["001234","001235","","001234"],"matchMode":"exact",
+        "mode":"reconcile","columnFilter":"客户编码","returnColumns":["姓名"],
+        "withinQuery":"file:签约 分区:北区","selection":{"all":true}});
+    let r = command(&db, "batch", a.clone())?;
+    assert_eq!(r["total"], 1);
+    assert_eq!(r["matchedKeywords"], json!(["001234"]));
+    assert_eq!(r["unmatchedKeywords"], json!(["001235"]));
+    assert_eq!(r["main"][0]["output"], json!(["青禾"]));
+    assert_eq!(r["main"][1]["status"], "none");
+    assert_eq!(r["main"][2]["status"], "blank");
+    assert_eq!(r["main"][3]["duplicate"], true);
+    assert_eq!(r["items"][0]["matchedColumns"], json!(["客户编码"]));
+    assert_eq!(selected(&db, a.clone())?.len(), 1);
+    a["part"] = "main".into();
+    assert_eq!(selected(&db, a.clone())?.len(), 4);
+    a["part"] = "detail".into();
+    let mut seen = vec![];
+    visit_selected(&db, &a, &mut |h| {
+        assert_eq!(h.file, "签约.csv");
+        seen.push(h.input_row);
+        Ok(())
+    })?;
+    assert_eq!(seen, [Some(1), Some(4)]);
+    a["part"] = Value::Null;
+    a["withinQuery"] = Value::Null;
+    assert_eq!(command(&db, "batch", a.clone())?["total"], 4);
+    a["withinQuery"] = "file:收款 -姓名:乙".into();
+    let r = command(&db, "batch", a)?;
+    assert_eq!(r["main"][0]["output"], json!(["另一人"]));
+    Ok(())
+}
+
+#[test]
+fn review_subset_preserves_ordinal_duplicate_blank_and_order_in_both_paths() -> Res<()> {
+    let (_dir, db) = database(&sample("01_索引源"));
+    let mut a = json!({"entries":["云岚科技有限公司","松潮数码有限公司","未知客户","","云岚科技有限公司"],
+        "sheet":"合同清单","columnFilter":"客户全称","mode":"reconcile","matchMode":"exact","returnColumns":["合同编号"],
+        "part":"main","inputRows":[5,3,1,4],"sort":{"column":"合同编号","desc":true}});
+    let rows = selected(&db, a.clone())?;
+    assert_eq!(
+        rows.iter().filter_map(|r| r.input_row).collect::<Vec<_>>(),
+        [1, 3, 4, 5]
+    );
+    assert_eq!(rows[1].values[2], "未命中");
+    assert_eq!(rows[2].values[2], "空行");
+    assert_eq!(rows[3].values[5], "是");
+    let mut streamed = vec![];
+    visit_selected(&db, &a, &mut |h| {
+        streamed.push(h.values);
+        Ok(())
+    })?;
+    assert_eq!(
+        streamed,
+        rows.into_iter().map(|h| h.values).collect::<Vec<_>>()
+    );
+    a["part"] = json!("detail");
+    a["inputRows"] = json!([5]);
+    a["offset"] = json!(1);
+    a["limit"] = json!(1);
+    let r = command(&db, "batch", a.clone())?;
+    assert_eq!(r["total"], 2);
+    assert_eq!(r["items"][0]["inputRow"], 5);
+    let mut ids = vec![];
+    visit_selected(&db, &a, &mut |h| {
+        ids.push(h.input_row);
+        Ok(())
+    })?;
+    assert_eq!(ids, [Some(5), Some(5)]);
+    for invalid in [json!([]), json!([0]), json!([1, 6]), json!([1, "2"])] {
+        a["inputRows"] = invalid;
+        assert!(selected(&db, a.clone()).is_err());
+        assert!(visit_selected(&db, &a, &mut |_| panic!("不可导出全库")).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn batch_substrings_are_counted_once_per_record_with_overlaps_and_multiple_columns() -> Res<()> {
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(
+        tmp.path().join("长备注.csv"),
+        format!("合同,说明,另注\nA,{},aa\nB,bb,AA\n", "a".repeat(32000)),
+    )
+    .unwrap();
+    let (_dir, db) = database(tmp.path());
+    let r = command(
+        &db,
+        "batch",
+        json!({"entries":["a","aa","aaa","aaaa","AA"],"matchMode":"contains","columnFilter":"注","columnExact":false,"returnColumns":["合同"]}),
+    )?;
+    assert_eq!(r["total"], 2);
+    assert_eq!(r["detailCount"], 6);
+    let r = command(
+        &db,
+        "batch",
+        json!({"entries":["a","aa","aaa","aaaa","AA"],"matchMode":"contains","returnColumns":["合同"]}),
+    )?;
+    assert_eq!(r["detailCount"], 8);
+    assert_eq!(r["main"][1]["count"], 2);
+    assert_eq!(r["main"][1]["matched"], "说明、另注");
+    assert_eq!(r["main"][2]["output"], json!(["A"]));
+    assert_eq!(r["main"][4]["duplicate"], true);
     Ok(())
 }

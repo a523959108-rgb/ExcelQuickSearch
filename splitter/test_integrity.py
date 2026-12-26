@@ -115,6 +115,22 @@ class ExportIntegrityTests(unittest.TestCase):
         other, = [path for path in files if path != prior]
         self.assertEqual(read_excel(other), read_excel(source))
 
+    def test_sqlite_reimport_protects_prior_export_across_tasks(self):
+        source = write_excel(self.root / "input.xlsx", [["客户", "金额"], ["甲", 10]])
+        task, fields = self.store.import_files([source])
+        self.export(task, fields)
+        first, = self.output.rglob("*.xlsx")
+        before = first.read_bytes()
+        replay, _ = self.store.import_files([first])
+        self.export(replay, ["金额"])
+        self.assertEqual(first.read_bytes(), before)
+        second, = set(self.output.rglob("*.xlsx")) - {first}
+        self.assertEqual(read_excel(second), [("金额",), (10,)])
+        self.export(task, ["客户"])
+        self.assertEqual(first.read_bytes(), before)
+        self.assertEqual(read_excel(second), [("客户",), ("甲",)])
+        self.assertEqual(set(self.output.rglob("*.xlsx")), {first, second})
+
     def test_failed_publication_preserves_previous_workbook(self):
         source = write_excel(self.root / "input.xlsx", [["客户", "金额"], ["甲", 10]])
         task, fields = self.store.import_files([source])

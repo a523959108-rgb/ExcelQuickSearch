@@ -1,9 +1,10 @@
 import {useState,useEffect,useLayoutEffect,useRef,useMemo} from "react"
 import {useVirtualizer} from "@tanstack/react-virtual"
 import {ArrowLeftToLine,ChevronLeft,ChevronRight,KeyRound,ArrowUpDown,ArrowDown,ArrowUp,ChevronDown,Columns3,FileSpreadsheet,ListFilter,Pin,PanelRightOpen,GripVertical,PanelBottom,Trash2,FolderPlus} from "lucide-react"
-import {sheetLabel,isSplitSource,address,limit,groups,visible,resultColumns,schema,num,distinct,getValue,type Group,type Page,type Query,type Hit,type Patch,type UI,type Choice,type Area,type Sort,type Rule} from "./data"
+import {sheetLabel,isSplitSource,address,limit,groups,visible,resultColumns,schema,num,distinct,getValue,type Group,type Page,type Query,type Hit,type Patch,type UI,type Choice,type Area} from "./data"
 import {Modal} from "./Chrome"
-import {Tick,Text} from "./Control"
+import {ColumnPicker,Filter} from "./ColumnFilter"
+import {pickedRule} from "./columnValues"
 import {SourceHint,type Origin} from "./ResultSource"
 import {ColumnsDialog,moveColumn} from "./ResultColumns"
 import {ColumnSizer,fitWidth} from "./ColumnSizer"
@@ -41,27 +42,6 @@ function selectCells(sel:Choice,ids:number[],cols:string[],append:boolean){
  const cells:Choice["cells"]=append?{...sel.cells}:{}
  for(const id of ids)cells[id]=distinct([...(cells[id]??[]),...cols])
  return {cells,ids:distinct([...(append?sel.ids:[]),...ids])}
-}
-function Filter({apply,query,column,group,close}:{apply:(q:Query)=>void;query:Query;column:string;group:string;close:()=>void}){
- const rest=query.filters??[],prev=rest.find(r=>r.column===column&&r.group===group)
- const [text,set]=useState(prev?.value??""),[exact,toggle]=useState(!!prev?.exact)
- const [type,choose]=useState<Sort["type"]>(query.sort?.type??"auto")
- function save(value:string){
-  const filters=rest.filter(r=>r!==prev)
-  if(value)filters.push({column,group,exact,value})
-  apply({...query,filters});close()
- }
- return <Modal title={"筛选 · "+column} close={close}>
-  <p>筛选本组所有页面。其他列条件继续生效。</p>
-  <form className="stack" onSubmit={e=>{e.preventDefault();save(text)}}>
-   <Text value={text} onChange={set} placeholder="输入筛选值"/>
-   <Tick label="整格匹配" v={exact} change={toggle}/>
-   <div className="line"><select className="grow" value={type} onChange={e=>choose(e.target.value as Sort["type"])}>
-    <option value="auto">自动排序</option><option value="number">数字</option><option value="date">日期</option><option value="text">文本</option>
-   </select>{[false,true].map(desc=><button type="button" key={String(desc)} onClick={()=>{apply({...query,sort:{column,type,desc}});close()}}>{desc?"降序":"升序"}</button>)}</div>
-   <div className="buttons"><button type="button" onClick={()=>save("")}>清除此列条件</button><button type="submit" className="primary">应用筛选</button></div>
-  </form>
- </Modal>
 }
 function highlighter(query:string){
  const tokens=query.split(/[\s|()"：:]+/).filter(s=>s&&!s.startsWith("-")&&!/^(AND|OR|NOT|file|sheet)$/.test(s))
@@ -179,7 +159,7 @@ function ResultGroup(p:WithAnchors&{pager?:Pager}){
  const config=pref.columns[key]??{},group=p.page?.groups.find(x=>x.key===g)
  const columns=useMemo(()=>resultColumns(first,pref,query,group),[first,pref.columns,pref.lookupHideEmpty,query,group])
  const count=group?.count??items.length
- const [collapse,fold]=useState(false),[dialog,show]=useState<"columns"|{column:string}>()
+ const [collapse,fold]=useState(false),[dialog,show]=useState<"columns"|"picker"|{column:string}>()
  const scroller=useRef<HTMLDivElement>(null),drag=useRef<Range>()
  const [range,draw]=useState<Range>()
  const [fullText,preview]=useState<{name:string;value:string}>()
@@ -363,6 +343,16 @@ function ResultGroup(p:WithAnchors&{pager?:Pager}){
   applyWidth(name,w)
  }
  function toStart(){if(scroller.current)scroller.current.scrollLeft=0}
+ function revealNextColumn(direction:1|-1){
+  const el=scroller.current
+  if(!el)return
+  const start=el.querySelector("th.lead")!.getBoundingClientRect().right
+  const end=el.querySelector("th.trail")!.getBoundingClientRect().left
+  const cells=Array.from(el.querySelectorAll("thead th:not(.lead,.trail,.rc-gap)"),th=>th.getBoundingClientRect())
+  const next=direction===1?cells.find(box=>box.right>end+1):cells.reverse().find(box=>box.left<start-1)
+  const distance=next?(direction===1?next.right-end:start-next.left):el.clientWidth
+  el.scrollLeft+=direction*Math.min(Math.max(60,end-start),Math.ceil(distance))
+ }
  function reorder(from:string,to?:string){
   if(!columns.includes(from)||from===to)return
   const full=visible(first,pref.columns)
@@ -410,7 +400,9 @@ function ResultGroup(p:WithAnchors&{pager?:Pager}){
    const other=(query.filters??[]).filter(r=>r.column!==name||r.group!==g)
    if(hit){
     const value=getValue(hit,name)
-    filters.push({label:"仅看此值",icon:ListFilter,disabled:!value.trim(),run:()=>p.change!({...query,filters:[...other,{group:g,column:name,exact:true,value}]})})
+    const missing=!(hit.meta?.originalHeaders??hit.headers).includes(name)||!!(query.visibleOnly&&hit.meta?.hiddenCols?.includes(hit.headers.indexOf(name)))
+    const criterion=missing||!value.trim()?pickedRule(g,name,missing?[]:[""],missing):{group:g,column:name,exact:true,value}
+    filters.push({label:missing?(query.visibleOnly?"仅看缺列或隐藏":"仅看缺列"):value.trim()?"仅看此值":"仅看空白",icon:ListFilter,run:()=>p.change!({...query,filters:[...other,criterion]})})
    }
    filters.push({label:"筛选此列…",icon:ListFilter,run:()=>show({column:name})})
    if(other.length!==(query.filters?.length??0))
@@ -471,6 +463,7 @@ function ResultGroup(p:WithAnchors&{pager?:Pager}){
     <button className="icon" title="本组下一页" disabled={pager.offset+pager.size>=count} onClick={()=>pager.move(pager.offset+pager.size)}><ChevronRight/></button>
    </div>}
    <button className="bare" title="反选本组全部页面" onClick={()=>exec(()=>whole(true))}>反选</button>
+   {query&&p.change&&<button className="bare" title="从本组显示列中选择筛选字段" aria-label={"选择筛选列 "+groupTitle} onClick={()=>show("picker")}><ListFilter/>筛选</button>}
    <button className="bare" onClick={()=>show("columns")} title="显示列设置"><Columns3/>{columns.length}/{first.headers.length} 列</button>
   </header>
   {!collapse&&(p.cards?<div className="cards">{items.map(hit=><section key={hit.id} onDragOver={e=>e.preventDefault()} onDrop={e=>drop(e,hit)} onDoubleClick={()=>p.open(hit)}>
@@ -478,11 +471,17 @@ function ResultGroup(p:WithAnchors&{pager?:Pager}){
     <small><SourceHint item={hit}>{source(hit)}</SourceHint></small>
     {columns.filter(n=>getValue(hit,n)).map(n=><p key={n}>{n}　{getValue(hit,n)}</p>)}
     {hit.note&&<p className="warn">{hit.note}</p>}
-  </section>)}</div>:<div ref={scroller} className="sheet" onKeyDown={navigate} onContextMenu={context}
+  </section>)}</div>:<div ref={scroller} className="sheet" onFocusCapture={e=>{
+     if(!e.target.matches("th[data-field] button:focus-visible"))return
+     const r=e.target.getBoundingClientRect()
+     const left=e.currentTarget.querySelector("th.lead")!.getBoundingClientRect().right+3
+     const right=e.currentTarget.querySelector("th.trail")!.getBoundingClientRect().left-3
+     if(left<right)e.currentTarget.scrollLeft+=r.left<left?r.left-left:r.right>right?r.right-right:0
+    }} onKeyDown={navigate} onContextMenu={context}
     onMouseDownCapture={()=>{single.moved.current=false}} onClick={clickValue}>
    <table className={!compact&&width&&Object.keys(width).length?"rc-sized":undefined}>
     <thead><tr>
-     <th className="lead"><input type="checkbox" aria-label="全选本组所有页面" checked={all} ref={node=>{if(node)node.indeterminate=some&&!all}} onChange={()=>exec(()=>whole())}/>原表位置</th>
+     <th className="lead"><input type="checkbox" aria-label="全选本组所有页面" checked={all} ref={node=>{if(node)node.indeterminate=some&&!all}} onChange={()=>exec(()=>whole())}/>原表位置<button type="button" className="rc-prev" title="向左查看被遮挡的列" aria-label="向左查看被遮挡的列" onClick={()=>revealNextColumn(-1)}>‹</button></th>
      {compare&&<th>对照</th>}
      {sourceCol&&<th>来源文件 / 工作表 · 表块</th>}{batch&&<th>命中关键词</th>}{p.remove&&<th>备注</th>}
      {leftGap>0&&<th aria-hidden className="rc-gap" style={{minWidth:leftGap}}/>}
@@ -507,14 +506,7 @@ function ResultGroup(p:WithAnchors&{pager?:Pager}){
       </th>
      })}
      {rightGap>0&&<th aria-hidden className="rc-gap" style={{minWidth:rightGap}}/>}
-     <th className="trail"><button type="button" className="rc-next" title="向右查看被遮挡的列" aria-label="向右查看被遮挡的列" onClick={e=>{
-      const el=scroller.current
-      if(!el)return
-      const edge=e.currentTarget.parentElement!.getBoundingClientRect().left
-      const start=el.querySelector("th.lead")!.getBoundingClientRect().right
-      const next=Array.from(el.querySelectorAll("th[data-field]"),th=>th.getBoundingClientRect()).find(box=>box.right>edge+1)
-      el.scrollLeft+=Math.min(Math.max(60,edge-start),Math.ceil(next?next.right-edge:el.clientWidth))
-     }}>›</button>详情</th>
+     <th className="trail"><button type="button" className="rc-next" title="向右查看被遮挡的列" aria-label="向右查看被遮挡的列" onClick={()=>revealNextColumn(1)}>›</button>详情</th>
     </tr></thead>
     <tbody>
      {top>0&&<tr style={{height:top}}/>}
@@ -567,6 +559,7 @@ function ResultGroup(p:WithAnchors&{pager?:Pager}){
    <div className="buttons"><button onClick={()=>exec(async()=>{await copyText(fullText.value);preview(undefined);p.notify("已复制单元格")})}><Copy/>复制完整内容</button></div>
   </Modal>}
   {dialog==="columns"&&<ColumnsDialog {...{first,close,pref,patch,group}} ignoreEmpty={!!query?.linkedCell&&pref.lookupHideEmpty} onApply={toStart}/>}
-  {dialog&&dialog!=="columns"&&query&&p.change&&<Filter query={query} group={g} column={dialog.column} apply={p.change} close={close}/>}
+  {dialog==="picker"&&<ColumnPicker columns={columns} active={query?.filters?.filter(f=>f.group===g).map(r=>r.column)??[]} open={column=>show({column})} close={close}/>}
+  {typeof dialog==="object"&&query&&p.change&&<Filter query={query} page={p.page} enhancements={p.pref.enhancements} group={g} column={dialog.column} apply={p.change} close={close}/>}
  </article>
 }

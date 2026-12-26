@@ -76,7 +76,7 @@ def peak_bytes(child):
 
 def invoke(command, op, **args):
     start = time.monotonic()
-    timeout = 600 if op == "import" else 60
+    timeout = 600 if op in {"import_preview", "import_checked"} else 60
     peak = 0
     with TemporaryFile() as output, subprocess.Popen(command, stdin=subprocess.PIPE, stdout=output) as child:
         try:
@@ -104,8 +104,8 @@ def invoke(command, op, **args):
                 raise RuntimeError(frame["error"])
             if "progress" in frame:
                 print(frame["progress"], flush=True)
-        if op == "import":
-            print(f"Wide import: {time.monotonic()-start:.1f} s, peak working set {peak/2**20:.1f} MiB")
+        if op in {"import_preview", "import_checked"}:
+            print(f"Wide {op}: {time.monotonic()-start:.1f} s, peak working set {peak/2**20:.1f} MiB")
         return frames[-1]["result"]
 
 
@@ -116,7 +116,12 @@ def main():
         db = str(Path(tmp) / "宽表.duckdb")
         make_book(path)
         invoke(command, "create", db=db)
-        result = invoke(command, "import", db=db, files=[str(path)])
+        preview = invoke(command, "import_preview", db=db, files=[str(path)])
+        if (preview["rows"] != ROWS or preview["sheets"][0]["columns"] != len(HEADERS)
+                or preview["dayCount"] != 28 or preview["overlapDays"] or preview["undated"]
+                or any(day["newRows"] != ROWS // 28 for day in preview["days"])):
+            raise AssertionError("Wide import preview is incorrect")
+        result = invoke(command, "import_checked", db=db, files=[str(path)], stamp=preview["stamp"])
         if result["rows"] != ROWS or result["fields"] != HEADERS or result["batches"] != 1:
             raise AssertionError("Wide import has incorrect row, field or batch metadata")
         with duckdb.connect(db, read_only=True) as conn:

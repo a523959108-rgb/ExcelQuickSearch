@@ -112,3 +112,26 @@ for w,n in [('云岚',5),('岚',5),('辰风雪凇',0),('ht202608',1),('z9qend',1
     assert len(hits(w))==n, (w,hits(w)[:5])
 assert len([r for r in hits('服务器') if not any('停用' in str(x) for x in r)])==1
 print('初始数据合计 269 行，逐格内容与跨列反例通过')
+
+# Derive the checks from the source rows, independently of the application's engine.
+review = root/'10_签约收款核对'
+def sample_table(path, delimiter=','):
+    with path.open(encoding='utf-8-sig', newline='') as f:
+        return list(csv.DictReader(f, delimiter=delimiter))
+
+orders = sample_table(review/'查询用表/签约.csv')
+receipts = sample_table(review/'查询用表/收款.csv')
+checklist = sample_table(review/'待查客户.txt', '\t')
+assert len(orders) == len(receipts) == len(checklist) == 6
+keys = [row['客户编码'] for row in checklist]
+assert keys == ['001234','001235','','001236','001237','001234']
+matched = [[r for r in orders if s and unicodedata.normalize('NFKC',r['客户编码']) == s] for s in keys]
+assert list(map(len, matched)) == [2,2,0,1,0,2] and not matched[3][0]['跟进人']
+assert len({r['合同编号'] for hits in matched for r in hits}) == 5
+assert len({r['客户编码'] for r in matched[1]}) == 2
+pairs = [(r,p) for r in orders for p in receipts if r['合同编号'] == p['合同编码']]
+assert len(pairs) == 6 and sum(1 for r,_ in pairs if r['分区']=='北区') == 3
+assert {r['合同编号'] for r in orders}-{r['合同编号'] for r,_ in pairs} == {'HT-004'}
+assert [r['合同编号'] for r,p in pairs if (r['实收金额'],r['跟进人']) != (p['到账金额'],p['经办'])] == ['HT-001','HT-002','HT-005']
+assert [r['合同编号'] for r,p in pairs if not any([r['实收金额'],r['跟进人'],p['到账金额'],p['经办']])] == ['HT-006']
+print('签约收款样例通过，6 个输入位置、7 条按序明细、3 条差异、1 份无收款的合同。')

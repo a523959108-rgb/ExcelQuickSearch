@@ -1,7 +1,7 @@
 import type {Alias,Source} from "./data"
 
-type Options={fill:boolean;column:string;tabs:boolean;commas:boolean;semi:boolean}
-type Parsed={entries:string[];width:number;error:string;pick:boolean}
+type Options={fill:boolean;column:string;tabs:boolean;commas:boolean;semi:boolean;header?:boolean}
+type Parsed={entries:string[];width:number;error:string;pick:boolean;first:string[];samples:string[]}
 
 // One spreadsheet cell may span several physical lines. A trailing row
 // delimiter terminates the last record and must not append a phantom input.
@@ -29,23 +29,34 @@ function readCells(text:string,separators:string){
 }
 
 export function parseBatch(raw:string,o:Options):Parsed{
- const text=raw.replace(/\r\n?/g,"\n")
+ const text=raw.replace(/^\uFEFF/,"").replace(/\r\n?/g,"\n")
  const extra=(o.commas?",，":"")+(o.semi?";；":"")
+ const result=(parsed:ReturnType<typeof readCells>,choose:boolean):Parsed=>{
+  const {rows}=parsed
+  const width=rows.reduce((max,r)=>Math.max(max,r.length),1)
+  const pick=choose&&(width>1||+o.column>width)
+  const index=Number(o.column)-1
+  const error=parsed.error||(!pick?"":index>=width?"原第 "+o.column+" 列不存在，请重新选列":
+   !Number.isInteger(index)||index<0?"请选择关键词列":"")
+  const data=o.header?rows.slice(1):rows
+  return {width,pick,error,first:rows[0]??[],samples:data[0]??[],
+    entries:error?[]:pick?data.map(r=>r[index]??""):data.flat()}
+ }
  // A rectangular Excel paste takes precedence over optional text delimiters.
  // Otherwise a comma in a pasted business code would silently shift the output.
  if(!o.fill){
-  const {rows,error}=readCells(text,(o.tabs?"\t":"")+extra)
-  return {width:1,pick:false,error,entries:rows.flat()}
+  return result(readCells(text,(o.tabs?"\t":"")+extra),false)
  }
  const first=readCells(text,"\t")
- const width=first.rows.reduce((max,r)=>Math.max(max,r.length),1)
- const pick=width>1||+o.column>width
- if(pick&&!first.error){
-  const error=+o.column>width?"原第 "+o.column+" 列不存在，请重新选列":!o.column?"请选择关键词列":""
-  return {width,pick,error,entries:error?[]:first.rows.map(r=>r[+o.column-1]??"")}
- }
- const parsed=extra&&!text.includes("\t")?readCells(text,extra):first
- return {width,pick:false,error:parsed.error,entries:parsed.rows.flat()}
+ if(extra&&!text.includes("\t")&&!(+o.column>1))return result(readCells(text,extra),false)
+ return result(first,true)
+}
+
+// Choose headers without turning punctuation in a real column name into several fields.
+export const encodeFields=(fields:string[])=>fields.map(v=>encodeBatch([v])).join("，")
+export function readFields(s:string){
+ const parsed=readCells(s,",，;；")
+ return {fields:parsed.rows.flat().map(v=>v.trim()).filter(Boolean),error:parsed.error}
 }
 
 export const encodeBatch=(entries:string[])=>entries.map(v=>!v||/["\n\r\t,，;；]/.test(v)?'"'+v.replaceAll('"','""')+'"':v).join("\n")
@@ -77,16 +88,21 @@ function columnsFor(source:Source,key:string,aliases:Alias[]){
 export function inspectBatchColumns(catalog:Source[],aliases:Alias[],field:string,strict:boolean,returns:string[]){
  const value=foldBatch(field.trim())
  const key=strict&&value&&!value.startsWith("=")?"="+value:value
- const matched=new Set<string>(),available=new Set<string>()
+ const matched=new Set<string>(),available=new Set<string>(),options=new Set<string>()
+ let tables=0
  for(const source of catalog){
   const cols=columnsFor(source,key,aliases)
   if(!cols.length)continue
+  tables++
   for(const c of cols)matched.add(c)
-  for(const h of source.headers)available.add(foldBatch(h))
+  for(const h of source.headers){
+   available.add(foldBatch(h))
+   options.add(h)
+  }
  }
  const missing=returns.filter(h=>!available.has(foldBatch(h)))
  const repeat=new Set(returns.map(foldBatch)).size!==returns.length
  const fieldError=!catalog.length?"当前范围没有可用表，请检查来源":value&&!matched.size?"找不到匹配列「"+field+"」":""
  const returnError=repeat?"回填列重名，请修改":missing.length?"可匹配的表中缺少回填列「"+missing.join("、")+"」":""
- return {matched:[...matched],fieldError,returnError}
+ return {matched:[...matched],fieldError,returnError,tables,options:[...options]}
 }

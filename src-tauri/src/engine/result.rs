@@ -1,13 +1,14 @@
 //! Version-bound results. Indexes select candidate rows. Cell-level checks precede pagination.
 pub(super) mod accelerated;
 mod alignment;
+mod column_filter;
 mod layout;
 mod linked;
 #[cfg(test)]
 mod scan_tests;
 mod source_filter;
 use super::*;
-pub(super) use alignment::align;
+pub(super) use alignment::{align, visit as visit_alignment};
 pub(super) use linked::{linked_preview, linked_targets};
 use source_filter::{Choices, SourceFilter};
 use std::cmp::Ordering as Cmp;
@@ -18,7 +19,7 @@ static REQUEST: AtomicU64 = AtomicU64::new(1);
 const FIELDS:&str="a.row_id,a.file_path,a.file_name,a.sheet_name,a.block_key,a.excel_row_num,a.first_column_num,a.headers_json,
  a.values_json,a.cell_meta_json,a.schema_hash,a.file_id,a.workspace_id,a.file_state,a.workspace_state,a.key_columns_json,
  (SELECT CASE count(*) WHEN 0 THEN 0 WHEN 1 THEN min(p.id) ELSE -1 END FROM snapshots p WHERE p.kind='pin' AND p.path_key=a.path_key AND p.sheet_name=a.sheet_name AND p.block_key=a.block_key
- AND p.excel_row_num=a.excel_row_num AND p.row_digest=a.row_digest AND p.schema_hash=a.schema_hash),a.sheet_id";
+ AND p.excel_row_num=a.excel_row_num AND p.first_column_num=a.first_column_num AND p.row_digest=a.row_digest AND p.schema_hash=a.schema_hash),a.sheet_id";
 pub(super) fn fetch(
     c: &Connection,
     clause: &str,
@@ -34,6 +35,45 @@ pub(super) fn fetch(
     }
     Ok(hits)
 }
+// Keep physical indices stable for source references and union projection.
+// Filtering out hidden matches alone still leaks their values through whole-row
+// copies, detail pages, summaries, primary comparisons and snapshots.
+pub(super) fn mask_hidden(h: &mut Hit) {
+    let hidden = numbers(&h.meta["hiddenCols"]);
+    if !hidden.is_empty() {
+        h.meta["visibleOnly"] = true.into();
+    }
+    for col in hidden {
+        let Ok(i) = usize::try_from(col) else {
+            continue;
+        };
+        if let Some(value) = h.values.get_mut(i) {
+            value.clear();
+        }
+        if let Some(kind) = h.types.get_mut(i) {
+            *kind = "empty".into();
+        }
+        for (name, blank) in [
+            ("raw", Value::Null),
+            ("types", json!("empty")),
+            ("formulas", json!("")),
+            ("units", json!("")),
+        ] {
+            if let Some(cell) = h.meta.get_mut(name).and_then(|values| values.get_mut(i)) {
+                *cell = blank;
+            }
+        }
+    }
+}
+
+fn read_scoped(row: &rusqlite::Row<'_>, by_source: bool, visible: bool) -> Fallible<Hit> {
+    let mut h = read(row, by_source)?;
+    if visible && h.meta["hiddenCols"].is_array() {
+        mask_hidden(&mut h);
+    }
+    Ok(h)
+}
+
 fn read(row: &rusqlite::Row<'_>, by_source: bool) -> Fallible<Hit> {
     let get = |i: usize| row.get::<_, String>(i);
     let meta: Value = serde_json::from_slice(row.get_ref(9)?.as_bytes()?)?;
@@ -148,6 +188,7 @@ struct Groups {
     index: HashMap<String, usize>,
     groups: Vec<GroupInfo>,
     union_indices: HashMap<String, Vec<usize>>,
+    union_base: Vec<String>,
 }
 impl Groups {
     fn push(&mut self, h: &Hit, source: bool) {
@@ -168,13 +209,14 @@ impl Groups {
                 } else {
                     h.sheet.clone()
                 };
-                self.groups.push((
-                    h.headers.clone(),
-                    vec![true; h.headers.len()],
-                    0,
-                    title,
-                    h.group.clone(),
-                ));
+                let headers = if h.group == "union" && !self.union_base.is_empty() {
+                    std::mem::take(&mut self.union_base)
+                } else {
+                    h.headers.clone()
+                };
+                let empty = vec![true; headers.len()];
+                self.groups
+                    .push((headers, empty, 0, title, h.group.clone()));
                 i
             }
         };
@@ -571,7 +613,7 @@ pub(super) fn run_with(
 ) -> Fallible<(Value, Vec<Hit>)> {
     let started = Instant::now();
     let task = ticket();
-    let screen = if matches!(op, "search" | "batch") {
+    let screen = if matches!(op, "search" | "batch" | "profile_values") {
         a["screenId"].as_u64().unwrap_or_default()
     } else {
         0
@@ -586,6 +628,10 @@ pub(super) fn run_with(
     ensure_current()?;
     let (db, rev) = revision(c, a)?;
     let pref = manage::prefs(c)?;
+    let mut profile = (op == "profile_values")
+        .then(|| column_filter::Profile::new(a))
+        .transpose()?;
+    let rules = column_filter::Rule::parse(a, profile.is_some())?;
     let mut choices = (op == "lookup_values")
         .then(|| Choices::new(a))
         .transpose()?;
@@ -596,20 +642,32 @@ pub(super) fn run_with(
     } else {
         None
     };
-    let q = Query::parse(if batch.is_some() || linked.is_some() {
+    // Batch keywords and the optional row restriction are different predicates.
+    // Keep older batches (without withinQuery) independent of the search bar.
+    let q = Query::parse(if batch.is_some() {
+        text(&a["withinQuery"])
+    } else if linked.is_some() {
         ""
     } else {
         text(&a["query"])
     })?;
     let extended = !matches!(q, Query::All) && !list(&a["enhancements"]).is_empty();
     let by_source = text(&a["groupBy"]) == "sheet";
+    let visible = yes(&a["visibleOnly"]);
     let mut layout = layout::Layout::new(a)?;
     let display = matches!(op, "search" | "batch");
     let special = matches!(text(&a["part"]), "main" | "detail");
-    let simple_union =
-        layout.union && !special && !layout.needs_order() && (display || op == "ids");
-    let planned = layout.needs_order() || (layout.union && !simple_union);
-    let sort = !planned && !text(&a["sort"]["column"]).is_empty();
+    let simple_union = layout.union
+        && !special
+        && !layout.needs_order()
+        && (display || profile.is_some() || op == "ids");
+    let sorted = profile.is_none() && !text(&a["sort"]["column"]).is_empty();
+    // Detail paging and streaming expand the same ordered source IDs for
+    // each input position. Sorting after expansion would mix those positions.
+    let planned = layout.needs_order()
+        || (layout.union && !simple_union)
+        || (sorted && text(&a["part"]) == "detail" && batch.is_some());
+    let sort = sorted && !planned;
     let quick = display && !planned && yes(&a["quick"]) && !sort && batch.is_none() && !extended;
     let rectangles = a["selection"]["cells"]
         .as_object()
@@ -623,6 +681,10 @@ pub(super) fn run_with(
     let visit_detail = visitor.is_some() && batch.is_some() && text(&a["part"]) == "detail";
     let detail_page = (display || visit_detail) && batch.is_some() && text(&a["part"]) == "detail";
     let only_main = batch.is_some() && text(&a["part"]) == "main";
+    // A group page only consumes source rows. Its parent already owns the
+    // complete batch summary, while special exports still need their own rows.
+    let collect_batch = special || (display && !yes(&a["itemsOnly"]));
+    let mut batch_page = batch::Budget::default();
     let materialize = !rank_only && !detail_page && (sort || !display || special);
     let mut sources = HashMap::<i64, Source>::new();
     let mut ranks = vec![];
@@ -719,6 +781,7 @@ pub(super) fn run_with(
     }
     let ids = list(&a["selection"]["ids"]);
     let by_id = !planned
+        && profile.is_none()
         && !display
         && batch.is_none()
         && !yes(&a["selection"]["all"])
@@ -742,6 +805,9 @@ pub(super) fn run_with(
     let mut stmt = c.prepare(&sql)?;
     let mut rows = stmt.query(rusqlite::params_from_iter(&params))?;
     let mut groups = Groups::default();
+    if simple_union {
+        groups.union_base = layout.take_union_base();
+    }
     let mut sheet_counts = BTreeMap::<i64, BTreeMap<String, usize>>::new();
     let mut count_sheet = |h: &Hit| {
         let counts = sheet_counts.entry(h.file_id).or_default();
@@ -761,7 +827,8 @@ pub(super) fn run_with(
     // Neither Unicode lowercase nor width folding can map a non-Han
     // character to a Han character, so those searches need no allocation.
     let han = term.is_some_and(|v| v.chars().all(|c| ('\u{3400}'..='\u{9fff}').contains(&c)));
-    let browsing = display
+    let browsing = (display || profile.is_some())
+        && !expand
         && !planned
         && !sort
         && !special
@@ -769,7 +836,7 @@ pub(super) fn run_with(
         && batch.is_none()
         && (matches!(q, Query::All) || term.is_some())
         && filters.is_empty()
-        && list(&a["filters"]).is_empty()
+        && (profile.is_some() || rules.is_empty())
         && !yes(&a["visibleOnly"]);
     let mut adjacent: Option<(i64, Hit)> = None;
     let mut hits = vec![];
@@ -788,12 +855,13 @@ pub(super) fn run_with(
         .transpose()?;
     loop {
         ensure_current()?;
+        let mut original_digest = None;
         let (mut h, sheet_id): (Hit, i64) =
             if let Some(ref mut ids) = ordered {
                 let Some(id) = Iterator::next(ids) else { break };
                 let mut fetch = lookup.as_mut().ok_or("检索上下文已失效")?.query([id])?;
                 let row = fetch.next()?.ok_or("所选行已更新")?;
-                let mut h = read(row, by_source)?;
+                let mut h = read_scoped(row, by_source, visible)?;
                 if display || op == "select" {
                     layout.compare(&mut h);
                 }
@@ -802,7 +870,7 @@ pub(super) fn run_with(
                 let sheet_id = row.get(17)?;
                 if let Some((prev, h)) = adjacent.as_mut() {
                     if sheet_id == *prev
-                        && (count < offset || hits.len() >= limit)
+                        && (profile.is_some() || count < offset || hits.len() >= limit)
                         && (term.is_none() || !may_index_formula(row)?)
                     {
                         if let Some(word) = term {
@@ -812,6 +880,15 @@ pub(super) fn run_with(
                             }) {
                                 continue;
                             }
+                        }
+                        if let Some(stats) = &mut profile {
+                            if term.is_none() {
+                                read_values(row, h)?;
+                            }
+                            if rules.iter().all(|rule| rule.accepts(h, &pref, a)) {
+                                stats.add(h, &pref, a);
+                            }
+                            continue;
                         }
                         if quick && count >= offset.saturating_add(limit) {
                             complete = false;
@@ -827,7 +904,16 @@ pub(super) fn run_with(
                         continue;
                     }
                 }
-                (read(row, by_source)?, sheet_id)
+                let mut h = read(row, by_source)?;
+                if visible && h.meta["hiddenCols"].is_array() {
+                    // Only row identity considers hidden values. Mask before
+                    // matching, sorting, primary-key comparison or output.
+                    if gathering && !seed_pass {
+                        original_digest = layout.dedup_key(&h);
+                    }
+                    mask_hidden(&mut h);
+                }
+                (h, sheet_id)
             } else if seed_pass {
                 seed_pass = false;
                 drop(rows);
@@ -860,18 +946,7 @@ pub(super) fn run_with(
             if !filters.iter().all(|filter| filter.accepts(&h, &pref, a)) {
                 continue;
             }
-            if !list(&a["filters"]).iter().all(|r| {
-                if !text(&r["group"]).is_empty() && text(&r["group"]) != h.group {
-                    return true;
-                }
-                let val = query::fold(value(&h, text(&r["column"])));
-                let filter = query::fold(text(&r["value"]));
-                if yes(&r["exact"]) {
-                    val.trim() == filter.trim()
-                } else {
-                    val.contains(&filter)
-                }
-            }) {
+            if !rules.iter().all(|r| r.accepts(&h, &pref, a)) {
                 continue;
             }
         }
@@ -884,8 +959,16 @@ pub(super) fn run_with(
             continue;
         }
         if let Some(b) = &mut batch {
+            if !matches!(q, Query::All) {
+                if !q.accepts(&mut h, &pref, a, false) {
+                    continue;
+                }
+                h.matched_columns.clear();
+                h.reasons.clear();
+            }
             let reference = if detail_page { h.id as usize } else { count };
-            if !b.accepts(&mut h, a, &pref, reference) || (!gathering && (detail_page || only_main))
+            if !b.accepts(&mut h, a, &pref, reference, !gathering && collect_batch)?
+                || (!gathering && (detail_page || only_main))
             {
                 continue;
             }
@@ -922,7 +1005,14 @@ pub(super) fn run_with(
             continue;
         }
         if gathering {
-            layout.collect(&h, sheet_id, &a["sort"]);
+            layout.collect(&h, sheet_id, &a["sort"], original_digest);
+            continue;
+        }
+        if let Some(stats) = &mut profile {
+            stats.add(&h, &pref, a);
+            if browsing {
+                adjacent = Some((sheet_id, h));
+            }
             continue;
         }
         if quick && count >= offset.saturating_add(limit) {
@@ -980,11 +1070,18 @@ pub(super) fn run_with(
             groups.push(&h, by_source);
         }
         if materialize || (count >= offset && hits.len() < limit) {
+            if batch.is_some() && (display || special) {
+                batch_page.hit(&h)?;
+            }
             hits.push(h);
         } else if browsing {
             adjacent = Some((sheet_id, h));
         }
         count += 1;
+    }
+    if let Some(stats) = profile {
+        ensure_current()?;
+        return Ok((stats.finish(), vec![]));
     }
     if let Some(options) = choices {
         ensure_current()?;
@@ -1002,15 +1099,15 @@ pub(super) fn run_with(
         ));
     }
     let mut reply = json!({});
-    if let Some(b) = batch {
+    if let Some(b) = batch.filter(|_| collect_batch) {
         if visit_detail {
             let mut page =
                 c.prepare(&format!("SELECT {FIELDS} FROM {view} a WHERE a.row_id=?1"))?;
             let visit = visitor.take().ok_or("缺少导出目标")?;
-            b.visit_detail(a, |id, index, word| {
+            b.visit_detail(|id, index, word| {
                 ensure_current()?;
                 let mut rows = page.query([id])?;
-                let mut h = read(rows.next()?.ok_or("明细已更新")?, by_source)?;
+                let mut h = read_scoped(rows.next()?.ok_or("明细已更新")?, by_source, visible)?;
                 layout.align(&mut h, op)?;
                 h.input_row = Some(index);
                 h.matched_keywords = vec![word.to_owned()];
@@ -1031,7 +1128,7 @@ pub(super) fn run_with(
             &mut hits,
             a,
             detail_page.then_some((offset, limit)),
-        );
+        )?;
         if detail_page {
             count = n;
             let mut page =
@@ -1040,11 +1137,12 @@ pub(super) fn run_with(
             for stub in &mut hits {
                 ensure_current()?;
                 let mut rows = page.query([stub.id])?;
-                let mut h = read(rows.next()?.ok_or("明细已更新")?, by_source)?;
-                recheck.accepts(&mut h, a, &pref, 0);
+                let mut h = read_scoped(rows.next()?.ok_or("明细已更新")?, by_source, visible)?;
+                recheck.accepts(&mut h, a, &pref, 0, false)?;
                 layout.align(&mut h, op)?;
                 h.input_row = stub.input_row;
                 h.matched_keywords = std::mem::take(&mut stub.matched_keywords);
+                batch_page.hit(&h)?;
                 groups.push(&h, by_source);
                 *stub = h;
             }
@@ -1070,9 +1168,10 @@ pub(super) fn run_with(
         for item in ranks.into_iter().skip(offset).take(limit) {
             ensure_current()?;
             let mut rows = page.query([item.id])?;
-            let mut h = read(rows.next()?.ok_or("所选行已更新")?, by_source)?;
+            let mut h = read_scoped(rows.next()?.ok_or("所选行已更新")?, by_source, visible)?;
             if let Some(b) = &mut recheck {
-                b.accepts(&mut h, a, &pref, 0);
+                b.accepts(&mut h, a, &pref, 0, false)?;
+                batch_page.hit(&h)?;
             } else if let Some(cell) = &mut linked {
                 cell.accepts(&mut h, &pref, a);
             } else {
@@ -1117,8 +1216,13 @@ pub(super) fn run_with(
     if simple_union {
         if let Some((headers, ..)) = groups.groups.first() {
             layout.set_columns(headers);
+            // Union alignment can add many empty columns after the first pass.
+            let mut aligned_page = batch::Budget::default();
             for h in &mut hits {
                 layout.align(h, op)?;
+                if a["entries"].is_array() {
+                    aligned_page.hit(h)?;
+                }
             }
         }
     }

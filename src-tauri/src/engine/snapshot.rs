@@ -1,5 +1,8 @@
 //! Snapshots outlive source files. Physical row position never proves identity by itself.
 use super::*;
+#[cfg(test)]
+mod tests;
+
 fn kind(a: &Value) -> Fallible<&str> {
     match text(&a["kind"]) {
         "pin" => Ok("pin"),
@@ -12,7 +15,8 @@ fn read(c: &Connection, filter: &str, params: impl rusqlite::Params) -> Fallible
     p.headers_json,p.values_json,p.cell_meta_json,p.matched_keywords_json,p.key_columns_json,p.note,p.group_name,p.projection_json,
     p.schema_hash,p.kind,p.captured_ms,ifnull(f.id,0),ifnull(f.workspace_id,0),ifnull(f.state,'missing'),
     NOT EXISTS(SELECT 1 FROM active_rows a WHERE a.path_key=p.path_key AND a.sheet_name=p.sheet_name AND a.block_key=p.block_key
-    AND a.file_state='ok' AND a.workspace_state='online' AND a.excel_row_num=p.excel_row_num AND a.row_digest=p.row_digest AND a.schema_hash=p.schema_hash)
+    AND a.file_state='ok' AND a.workspace_state='online' AND a.excel_row_num=p.excel_row_num
+    AND a.first_column_num=p.first_column_num AND a.row_digest=p.row_digest AND a.schema_hash=p.schema_hash)
     FROM snapshots p LEFT JOIN files f ON f.path_key=p.path_key WHERE {filter} ORDER BY p.sort_order,p.id"))?;
     let mut rows = q.query(params)?;
     let mut out = vec![];
@@ -22,7 +26,14 @@ fn read(c: &Connection, filter: &str, params: impl rusqlite::Params) -> Fallible
         let schema = s(14)?;
         let meta: Value = serde_json::from_str(&s(8)?)?;
         let projection: Value = serde_json::from_str(&s(13)?)?;
+        let projection = strings(&projection["columns"]);
         let headers: Vec<String> = serde_json::from_str(&s(6)?)?;
+        // Older versions could replace the row without updating its selected fields.
+        let stale = r.get::<_, bool>(20)?
+            || (projection != headers && !projection.is_empty() && {
+                let names: HashSet<_> = headers.iter().collect();
+                projection.iter().any(|field| !names.contains(field))
+            });
         let mut types = strings(&meta["types"]);
         types.resize_with(headers.len(), || "text".into());
         out.push(Hit {
@@ -45,7 +56,7 @@ fn read(c: &Connection, filter: &str, params: impl rusqlite::Params) -> Fallible
             key_columns: serde_json::from_str(&s(10)?)?,
             note: s(11)?,
             group_name: s(12)?,
-            projection: strings(&projection["columns"]),
+            projection,
             group: schema.clone(),
             schema,
             pinned: s(15)? == "pin",
@@ -53,7 +64,7 @@ fn read(c: &Connection, filter: &str, params: impl rusqlite::Params) -> Fallible
             file_id: r.get(17)?,
             workspace_id: r.get(18)?,
             state: s(19)?,
-            stale: r.get(20)?,
+            stale,
             ..Hit::default()
         })
     }
@@ -72,6 +83,32 @@ fn dedup(c: &Connection, h: &Hit) -> Fallible<String> {
         )
     })
 }
+// Use the filtered row for restricted captures. Otherwise the INSERT ... SELECT
+// below would silently copy all fields back from the unfiltered source. Store
+// the policy on the snapshot so comparing or refreshing cannot undo it.
+type Cells = (Option<String>, Option<String>, Option<String>);
+fn restricted_cells(h: &Hit, visible: bool) -> Fallible<Cells> {
+    if !visible {
+        return Ok((None, None, None));
+    }
+    let mut meta = h.meta.clone();
+    if let Some(fields) = meta.as_object_mut() {
+        for transient in [
+            "primaryMatch",
+            "primaryLocation",
+            "differentColumns",
+            "primaryValues",
+            "supplemented",
+            "originalHeaders",
+        ] {
+            fields.remove(transient);
+        }
+    }
+    meta["visibleOnly"] = true.into();
+    let values = serde_json::to_string(&h.values)?;
+    Ok((Some(hash(&values)), Some(values), Some(meta.to_string())))
+}
+
 fn add(c: &Connection, a: &Value) -> Fallible<Value> {
     let kind = kind(a)?;
     let group = a["groupName"]
@@ -141,12 +178,13 @@ fn add(c: &Connection, a: &Value) -> Fallible<Value> {
             }
         }
         next_order = next_order.checked_add(1).ok_or("快照排序已超出范围")?;
+        let (digest, values, meta) = restricted_cells(&h, yes(&a["visibleOnly"]))?;
         let n=c.execute("INSERT INTO snapshots(kind,group_name,dedup_key,path_key,file_path,sheet_name,block_key,excel_row_num,first_column_num,
            key_columns_json,business_key,row_digest,schema_hash,headers_json,values_json,cell_meta_json,matched_keywords_json,projection_json,
            note,sort_order,captured_ms,updated_ms)
            SELECT ?2,?3,?4,path_key,file_path,sheet_name,block_key,excel_row_num,first_column_num,key_columns_json,business_key,
-           row_digest,schema_hash,headers_json,values_json,cell_meta_json,?5,?6,?7,?9,?8,?8
-           FROM active_rows WHERE row_id=?1",params![h.id,kind,group,d,json!(h.matched_keywords).to_string(),json!({"columns":h.projection}).to_string(),text(&a["note"]),now(),next_order])?;
+           coalesce(?10,row_digest),schema_hash,headers_json,coalesce(?11,values_json),coalesce(?12,cell_meta_json),?5,?6,?7,?9,?8,?8
+           FROM active_rows WHERE row_id=?1",params![h.id,kind,group,d,json!(h.matched_keywords).to_string(),json!({"columns":h.projection}).to_string(),text(&a["note"]),now(),next_order,digest,values,meta])?;
         if n != 1 {
             return Err("原记录已变化，请刷新".into());
         }
@@ -212,7 +250,7 @@ fn compare(c: &Connection, h: &Hit) -> Fallible<Value> {
     let reliable = schema.as_deref() == Some(&json!(h.key_columns).to_string())
         && business.is_some()
         && !h.key_columns.is_empty();
-    let candidates = if reliable {
+    let mut candidates = if reliable {
         result::fetch(
             c,
             "a.file_id=?1 AND a.sheet_name=?2 AND a.block_key=?3 AND a.business_key=?4",
@@ -221,6 +259,12 @@ fn compare(c: &Connection, h: &Hit) -> Fallible<Value> {
     } else {
         result::fetch(c,"a.file_id=?1 AND a.sheet_name=?2 AND (a.excel_row_num=?3 OR a.row_digest=?4) ORDER BY a.row_id",params![h.file_id,h.sheet,h.row,hash(&json!(h.values).to_string())])?
     };
+    if yes(&h.meta["visibleOnly"]) {
+        candidates.retain(|item| !yes(&item.meta["hiddenSheet"]) && !yes(&item.meta["hidden"]));
+        for item in &mut candidates {
+            result::mask_hidden(item);
+        }
+    }
     out["candidates"] = json!(candidates);
     if !reliable || candidates.len() > 1 {
         out["status"] = "ambiguous".into();
@@ -262,6 +306,56 @@ fn compare(c: &Connection, h: &Hit) -> Fallible<Value> {
     }
     Ok(out)
 }
+// A renamed field needs an explicit replacement. Existing selections stay in place.
+// An empty projection means "all visible columns" to clients, so never emit one
+// when a selection disappears. For legacy rows preserve only the original headers.
+fn refreshed_columns(h: &Hit, next: &Hit, mappings: &Value) -> Fallible<Vec<String>> {
+    let mut replacements = HashMap::new();
+    if !mappings.is_null() {
+        for pair in mappings.as_array().ok_or("字段对应关系无效")? {
+            let from = pair["from"].as_str().ok_or("原字段无效")?;
+            let to = match pair.get("to") {
+                Some(Value::Null) => None,
+                Some(Value::String(name)) => Some(name.as_str()),
+                _ => return Err("请选择对应字段或明确移除此列".into()),
+            };
+            if replacements.insert(from, to).is_some() {
+                return Err("每个原字段只能对应一列".into());
+            }
+        }
+    }
+    let available: HashSet<_> = next.headers.iter().map(String::as_str).collect();
+    let original = if h.projection.is_empty() {
+        &h.headers
+    } else {
+        &h.projection
+    };
+    let mut used = HashSet::new();
+    let mut columns = Vec::with_capacity(original.len());
+    for name in original {
+        let target = if available.contains(name.as_str()) {
+            Some(name.as_str())
+        } else {
+            replacements
+                .remove(name.as_str())
+                .ok_or_else(|| format!("最新表中缺少已选字段「{name}」，请先确认对应字段"))?
+        };
+        if let Some(field) = target {
+            if !available.contains(field) || !used.insert(field) {
+                return Err("对应字段不存在或重复，请重新选择".into());
+            }
+            columns.push(field.to_owned());
+        }
+    }
+    if !replacements.is_empty() {
+        return Err("只可替换缺失的已选字段，请重新核对".into());
+    }
+    if columns.is_empty() {
+        return Err("请至少保留一个交付字段，或保留原快照".into());
+    }
+    Ok(columns)
+}
+
 fn refresh(c: &Connection, a: &Value) -> Fallible<()> {
     let id = number(&a["id"])?;
     let candidate = number(&a["candidateId"])?;
@@ -277,13 +371,22 @@ fn refresh(c: &Connection, a: &Value) -> Fallible<()> {
     {
         return Err("原记录已更新或无法唯一核对，请重新核对".into());
     }
-    let next = result::fetch(
+    let mut next = result::fetch(
         c,
         "a.row_id=?1 AND a.file_id=?2 AND a.sheet_name=?3",
         params![candidate, h.file_id, h.sheet],
     )?
     .pop()
     .ok_or("候选记录已更新，请重试")?;
+    let visible = yes(&h.meta["visibleOnly"]);
+    if visible {
+        if yes(&next.meta["hiddenSheet"]) || yes(&next.meta["hidden"]) {
+            return Err("候选记录在原表中已隐藏，已保留原快照".into());
+        }
+        result::mask_hidden(&mut next);
+    }
+    let (digest, values, meta) = restricted_cells(&next, visible)?;
+    let columns = refreshed_columns(&h, &next, &a["fieldMappings"])?;
     let mut d = dedup(c, &next)?;
     let prior: String = c.query_row("SELECT dedup_key FROM snapshots WHERE id=?1", [id], |r| {
         r.get(0)
@@ -293,8 +396,9 @@ fn refresh(c: &Connection, a: &Value) -> Fallible<()> {
             d.push_str(&format!(":copy:{suffix}"));
         }
     }
-    let n=c.execute("UPDATE snapshots SET (dedup_key,block_key,excel_row_num,first_column_num,key_columns_json,business_key,row_digest,schema_hash,headers_json,values_json,cell_meta_json,updated_ms,captured_ms)=
-        (SELECT ?3,block_key,excel_row_num,first_column_num,key_columns_json,business_key,row_digest,schema_hash,headers_json,values_json,cell_meta_json,?4,?4 FROM active_rows WHERE row_id=?2) WHERE id=?1",params![id,candidate,d,now()])?;
+    let n=c.execute("UPDATE snapshots SET (dedup_key,block_key,excel_row_num,first_column_num,key_columns_json,business_key,row_digest,schema_hash,headers_json,values_json,cell_meta_json,updated_ms,captured_ms,projection_json)=
+        (SELECT ?3,block_key,excel_row_num,first_column_num,key_columns_json,business_key,coalesce(?6,row_digest),schema_hash,headers_json,coalesce(?7,values_json),coalesce(?8,cell_meta_json),?4,?4,?5 FROM active_rows WHERE row_id=?2) WHERE id=?1",
+        params![id,candidate,d,now(),json!({"columns":columns}).to_string(),digest,values,meta])?;
     if n != 1 {
         return Err("快照更新失败".into());
     }

@@ -73,6 +73,7 @@ export type PageReq = { cursor?: string, limit?: number }
 export type Page<T> = { items: T[], nextCursor?: string, total: number | null }
 export type SheetRef = { fileId: Id, sheet: string }
 export type Scope = {
+  filters?: {column:string, group?:string, value:string, exact?:boolean, values?:string[], missing?:boolean}[],
   filtersLocked?: boolean, expandPrimary?: boolean,
   sheetScope?: SheetRef[], primaryFields?: string[], primarySource?: SheetRef, dedup?: 'row',
   workspaceIds?: Id[], fileIds?: Id[], fileFilter?: string, sheetFilter?: string,
@@ -89,18 +90,26 @@ export type VersionSource = VersionBlock & {
   keyColumns: string[], createdMs: number | null, modifiedMs: number
 }
 type ChangeCounts = {changedCells: number, added: number, removed: number}
+export type VersionChangeKind = 'all'|'modified'|'net'|'restored'|'rows'|'pending'
+// column 是 headers 中从 0 开始的下标。曾还原后又改走的格子也计入净变化。
+export type VersionFieldChanges = {column:number, changedCells:number, changes:number, net:number, restored:number}
 export type VersionComparison = VersionOptions & {
   sources: (VersionBlock & {mappedKeys?: string[]})[], keys: string[],
-  offset?: number, limit?: number, filter?: string, changesOnly?: boolean
+  offset?: number, limit?: number, filter?: string, changesOnly?: boolean,
+  changeKind?: VersionChangeKind, changeField?: string
 }
-export type VersionDiffExport = {format:'xlsx', fileName:string, versionDiff:VersionComparison & Revision}
+// 默认全量。filtered 跨页导出命中明细，排除整表结构变化。
+export type VersionDiffExport = {format:'xlsx', fileName:string, versionDiff:VersionComparison & {
+  dbId:string, revision:number, exportScope?:'all'|'filtered'
+}}
 export type VersionCoverage = {total:number, duplicate:number, missing:number, pending:number}
 export type VersionPage = {
   coverage:VersionCoverage[], structure:{version:number, field:string, added:boolean}[],
   revision: number, headers: string[], total: number,
   stats: ChangeCounts & {changes: number, ambiguous: number, byVersion: ChangeCounts[]},
+  fieldChanges: VersionFieldChanges[], matchedDetails: number,
   rows: {key: string, status: 'same'|'changed'|'added'|'removed'|'ambiguous',
-    rowNumbers: (number|null)[], cells: {count: number, values: (string|null)[]}[]}[]
+    rowNumbers: (number|null)[], cells: {count: number, excluded?:boolean, values: (string|null)[]}[]}[]
 }
 export type SourceFilter = {column: string, values: string[]}
 export type SearchReq = Scope & {
@@ -112,6 +121,7 @@ export type SearchReq = Scope & {
   searchFormulas?: boolean
 }
 export type BatchReq = Scope & {
+  withinQuery?: string, itemsOnly?: boolean,
   screenId?: number,
   entries: string[], groupBy: GroupBy,
   columnFilter?: string, columnExact?: boolean, aliasSet?: string, returnColumns?: string[]
@@ -137,6 +147,8 @@ export type ViewRule = {
   sort?: {columnId: Id, direction: 'asc' | 'desc', type: 'auto' | 'number' | 'text' | 'date'}
 }
 export type SnapshotKind = 'pin' | 'collection'
+// 只对应已消失的已选字段。null 表示用户明确移除该列，至少保留一个交付字段。
+export type SnapshotFieldMapping = { from: string, to: string | null }
 export type SnapshotReq = { kind: SnapshotKind, groupName?: string, groupBy: GroupBy }
 export type SnapshotCheck = {
   id: Id, status: 'unchanged' | 'modified' | 'moved' | 'missing' | 'ambiguous' | 'unverified',
@@ -295,6 +307,9 @@ export interface Commands extends DesktopEngineCommands, DesktopAdminCommands {
   lookup_values: Cmd<VersionBlock & {column: string, query: string, searchValue: string,
     sourceFilters?: SourceFilter[], revision?: number, onlineOnly?: boolean, visibleOnly?: boolean},
     {items: {key: string, label: string, count: number}[], hasMore: boolean}>
+  profile_values: Cmd<Scope & {group:string, column:string, query:string, searchValue?:string, screenId?:number, revision?:number, dbId?:string},
+    {total:number, blank:number, missing:number, matched:number, distinct:number, unique:number|null, duplicates:number|null,
+     items:{key:string, label:string, count:number}[], hasMore:boolean, capped:boolean}>
   version_catalog: Cmd<VersionOptions, VersionSource[]>
   versions: Cmd<VersionComparison & {previewKeys?:boolean}, VersionPage | Pick<VersionPage,'revision'|'coverage'>>
   set_batch_mode: Cmd<{mode: BatchMode}, {lastBatchMode: BatchMode}>
@@ -322,7 +337,7 @@ export interface Commands extends DesktopEngineCommands, DesktopAdminCommands {
   remove_snapshots: Cmd<{ids: Id[]}, void>
   clear_snapshot_group: Cmd<{kind: SnapshotKind, groupName: string}, void>
   check_snapshot_freshness: Cmd<{ids: Id[]}, SnapshotCheck[]>
-  refresh_snapshot: Cmd<{id: Id, candidateId: Id, expectedRevision: string}, Row>
+  refresh_snapshot: Cmd<{id: Id, candidateId: Id, expectedRevision: string, fieldMappings?: SnapshotFieldMapping[]}, Row>
 
   copy_rows_to_clipboard: Cmd<CopyReq, {copiedRows: number, warnings: string[]}>
   preview_export: Cmd<ExportPlan, {

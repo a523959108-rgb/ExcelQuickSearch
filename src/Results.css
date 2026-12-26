@@ -42,7 +42,10 @@
 .sheet td.cell:is([data-cut=start],[data-cut=narrow]) .rc-value{visibility:hidden}
 .sheet td.cell:is([data-cut=start],[data-cut=narrow]):has(.rc-value:not(:empty))::after{content:"…";position:absolute;left:var(--rc-start);top:7px}
 .sheet[data-more] .trail{box-shadow:-5px 0 7px -5px #14372e88}
-.rc-next{display:none}
+.sheet:has(th.trail){scroll-padding-inline:134px 74px;scroll-padding-top:36px}
+.rc-next,.rc-prev{display:none}
+.sheet[data-prev] .lead{box-shadow:5px 0 7px -5px #14372e55}
+.sheet[data-prev] th.lead .rc-prev{display:inline-flex;align-items:center;justify-content:center;width:18px;height:23px;margin-left:3px;padding:0;vertical-align:middle;color:var(--green);font-size:18px;line-height:1}
 .sheet[data-more] th.trail .rc-next{display:inline-flex;vertical-align:middle;align-items:center;justify-content:center;width:18px;padding:0;margin-right:2px;height:23px;color:var(--green);font-size:18px;line-height:1}
 .sheet td.cell:focus-visible,.sheet .lead input:focus-visible{outline:2px solid var(--green);outline-offset:-2px}
 .column-move-tip{width:max-content;max-width:310px;color:var(--green)}

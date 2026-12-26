@@ -28,10 +28,10 @@ export interface Hit extends Source {
 export type Alias={name:string;columns:string[];workspaceId?:number;fileId?:number;sheet?:string;block?:string}
 export type Group={key:string;headers:string[];empty:string[];count:number;title:string}
 export type Scope={workspaceId?:number;fileId?:number;sheet?:string;sheetScope?:SheetRef[];block?:string;onlineOnly?:boolean;history?:boolean;visibleOnly?:boolean;searchFormulas?:boolean}
-export type Rule={column:string;value:string;exact?:boolean;group?:string}
+export type Rule={column:string;value:string;values?:string[];missing?:boolean;exact?:boolean;group?:string}
 export type Sort={column:string;desc:boolean;type:"auto"|"text"|"date"|"number"}
 export type BatchMode="lookup"|"reconcile"
-export type Batch={mode:BatchMode;entries:string[];columnFilter?:string;columnExact?:boolean;returnColumns?:string[];matchMode:"contains"|"exact";part?:"main"|"detail"}
+export type Batch={mode:BatchMode;withinQuery?:string;entries:string[];columnFilter?:string;columnExact?:boolean;returnColumns?:string[];matchMode:"contains"|"exact";part?:"main"|"detail"}
 export type GroupBy="sheet"|"schema"|"union"
 export type Query=Scope&Partial<Batch>&{query:string;filters?:Rule[];filtersLocked?:boolean;expandPrimary?:boolean;sort?:Sort;groupBy:GroupBy;dedup?:"row";primaryFields?:string[];primarySource?:SheetRef;linkedCell?:LinkedCell;enhancements?:string[];revision?:number;dbId?:string}
 export type LookupRow={inputRow:number;raw:string;status:"blank"|"none"|"one"|"many";duplicate:boolean;count:number;output:string[];matched:string;note:string}

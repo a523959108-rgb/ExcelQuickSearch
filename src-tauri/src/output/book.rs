@@ -17,6 +17,7 @@ fn err(e: impl std::fmt::Display) -> String {
 }
 static CANCEL: AtomicU64 = AtomicU64::new(0);
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
+const SAMPLE_ROWS: usize = 6;
 
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -120,10 +121,27 @@ fn read(db: &Path, req: &mut Request, ticket: u64) -> Result<Data> {
             return Err("按序明细请使用整行范围，单元格选区请改选结果导出".into());
         }
         let mut data = Data::default();
-        engine::visit_selected(db, &args, &mut |hit| {
+        let mut ingest = |hit| {
             writing(ticket)?;
             data.ingest(from_hit(hit), true)
-        })?;
+        };
+        if let Some(a) = args.get("alignment") {
+            // All pairs share one projection and source revision. The join can
+            // be far larger than either input, so count by group, not by pair.
+            let total = engine::visit_alignment(db, a, SAMPLE_ROWS, &mut ingest)?;
+            if data.total != total.min(SAMPLE_ROWS) || data.groups.len() > 1 {
+                return Err("比对预览已变化，请重新比对".into());
+            }
+            if let Some(g) = data.groups.first_mut() {
+                g.count = total;
+            }
+            if data.stale > 0 {
+                data.stale = total;
+            }
+            data.total = total;
+        } else {
+            engine::visit_selected(db, &args, &mut ingest)?;
+        }
         data.source = Some((db.to_path_buf(), args, req.stamp.clone()));
         data.finish()
     } else {
@@ -187,7 +205,7 @@ impl Data {
         self.stale += usize::from(r.stale);
         self.total += 1;
         g.count += 1;
-        if !sample || g.indices.len() < 6 {
+        if !sample || g.indices.len() < SAMPLE_ROWS {
             g.indices.push(self.rows.len());
             self.rows.push(r);
         }
@@ -245,13 +263,13 @@ pub(crate) fn command(db: &Path, op: &str, args: Value) -> Result<Value> {
                 return Err("索引已变化，请重新预览".into());
             }
             let groups:Vec<_>=data.groups.iter().map(|g|{
-                let sample:Vec<_>=g.indices.iter().take(6).map(|&n|&data.rows[n]).collect();
+                let sample:Vec<_>=g.indices.iter().take(SAMPLE_ROWS).map(|&n|&data.rows[n]).collect();
                 json!({"id":g.id,"name":g.name,"headers":g.headers,"count":g.count,"sample":sample})
             }).collect();
             let first: Vec<_> = data
                 .rows
                 .iter()
-                .take(6)
+                .take(SAMPLE_ROWS)
                 .map(|r| json!({"record":r,"group":data.groups[r.group].id}))
                 .collect();
             Ok(

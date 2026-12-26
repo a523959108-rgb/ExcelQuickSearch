@@ -2,7 +2,10 @@
 //! normalized strings exists only while preparing the plan. GPU input and output
 //! never contain text, SQLite row IDs or workbook locations.
 use super::*;
-use alignment::{is_hidden, Side};
+use alignment::{
+    checks::{self, Pick},
+    is_hidden, Side,
+};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use rayon::prelude::*;
 use std::path::PathBuf;
@@ -47,6 +50,9 @@ struct Index {
     // Key 0 means empty, 1 means a nonempty source missing from the target.
     // Other IDs map to consecutive ranges in right, in original Excel order.
     spans: Vec<[u32; 2]>,
+    fields: checks::Fields,
+    groups: Vec<checks::Group>,
+    equal: Vec<Option<u32>>,
     threads: usize,
     reason: Option<&'static str>,
     offered: bool,
@@ -64,10 +70,13 @@ struct View {
     distinct: u64,
     uses: Vec<u32>,
     empty: Option<Vec<usize>>,
+    summary: checks::Summary,
+    picks: Vec<Pick>,
 }
 
 struct Scan<'a> {
     args: &'a Value,
+    fields: &'a checks::Fields,
     task: u64,
     threads: usize,
     filters: Vec<SourceFilter>,
@@ -90,10 +99,16 @@ impl Scan<'_> {
         side: &Side,
         source: bool,
         convert: impl Fn(&str) -> T + Sync,
-        mut append: impl FnMut(i64, T) -> bool,
+        mut append: impl FnMut(i64, T, checks::Token) -> bool,
     ) -> Fallible<bool> {
         let visible = yes(&self.args["visibleOnly"]);
         let full = source && (!self.filters.is_empty() || !matches!(self.q, Query::All));
+        let columns = if source {
+            &self.fields.left
+        } else {
+            &self.fields.right
+        };
+        let values = full || !columns.is_empty();
         let template = if full {
             let mut stmt=c.prepare(&format!(
                 "SELECT {FIELDS} FROM active_rows a WHERE a.sheet_id=?1 ORDER BY a.excel_row_num LIMIT 1"
@@ -113,35 +128,41 @@ impl Scan<'_> {
             CASE WHEN ?4 THEN cell_meta_json END FROM rows WHERE sheet_id=?1 ORDER BY excel_row_num")?;
         let mut rows = stmt.query(params![
             side.id,
-            full,
+            values,
             format!("$[{}]", side.col),
             visible || full
         ])?;
-        let transform =
-            |h: &mut Hit, input: Input| -> Result<Option<(i64, T)>, serde_json::Error> {
-                if let Some(raw) = input.meta {
-                    h.meta = serde_json::from_str(&raw)?;
-                    if visible && is_hidden(&h.meta, side.col) {
-                        return Ok(None);
-                    }
+        let transform = |h: &mut Hit,
+                         input: Input|
+         -> Result<Option<(i64, T, checks::Token)>, serde_json::Error> {
+            if let Some(raw) = input.meta {
+                h.meta = serde_json::from_str(&raw)?;
+                if visible && is_hidden(&h.meta, side.col) {
+                    return Ok(None);
                 }
-                if !full {
-                    return Ok(Some((input.id, convert(&input.raw))));
-                }
-                h.id = input.id;
-                h.values = serde_json::from_str(&input.raw)?;
-                h.matched_columns.clear();
-                h.reasons.clear();
-                if self
+            }
+            if !values {
+                return Ok(Some((input.id, convert(&input.raw), vec![])));
+            }
+            h.id = input.id;
+            h.values = serde_json::from_str(&input.raw)?;
+            h.matched_columns.clear();
+            h.reasons.clear();
+            if !full
+                || self
                     .filters
                     .iter()
                     .all(|f| f.accepts(h, &self.pref, self.args))
                     && self.q.accepts(h, &self.pref, self.args, false)
-                {
-                    return Ok(Some((input.id, convert(&h.values[side.col]))));
-                }
-                Ok(None)
-            };
+            {
+                return Ok(Some((
+                    input.id,
+                    convert(&h.values[side.col]),
+                    checks::token(&h.values, columns),
+                )));
+            }
+            Ok(None)
+        };
         loop {
             check(self.task)?;
             let mut chunk = Vec::with_capacity(1024);
@@ -168,8 +189,8 @@ impl Scan<'_> {
                         .collect()
                 });
                 for result in keys {
-                    if let Some((id, k)) = result? {
-                        if !append(id, k) {
+                    if let Some((id, k, cells)) = result? {
+                        if !append(id, k, cells) {
                             return Ok(false);
                         }
                     }
@@ -177,8 +198,8 @@ impl Scan<'_> {
             } else {
                 let mut h = template.clone();
                 for input in chunk {
-                    if let Some((id, k)) = transform(&mut h, input)? {
-                        if !append(id, k) {
+                    if let Some((id, k, cells)) = transform(&mut h, input)? {
+                        if !append(id, k, cells) {
                             return Ok(false);
                         }
                     }
@@ -197,8 +218,11 @@ fn build(
     budget: usize,
 ) -> Fallible<Option<Index>> {
     let task = ticket();
+    let fields = checks::Fields::parse(a, left, right)?;
+    let mut groups = checks::Groups::default();
     let mut scan = Scan {
         args: a,
+        fields: &fields,
         task,
         threads: 1,
         filters: SourceFilter::parse(a, None)?,
@@ -214,6 +238,9 @@ fn build(
     // Account conservatively for both the temporary key dictionary and the
     // later pagination/range buffers. Fall back before allocating large vectors.
     let mut cost = n.saturating_mul(40).saturating_add(m.saturating_mul(36));
+    if fields.enabled() {
+        cost = cost.saturating_add(n.saturating_mul(24));
+    }
     if cost > budget {
         return Ok(None);
     }
@@ -221,6 +248,7 @@ fn build(
         left: Vec::with_capacity(n),
         keys: Vec::with_capacity(n),
         spans: Vec::with_capacity(m + 2),
+        equal: Vec::with_capacity(if fields.enabled() { n } else { 0 }),
         ..Default::default()
     };
     out.spans.resize(2, [0, 0]);
@@ -228,7 +256,7 @@ fn build(
     let mut dict = HashMap::<Box<str>, u32>::new();
     let target_key = linked::alignment_key(&left.headers[left.col], &right.headers[right.col]);
     let source_key = linked::alignment_key(&right.headers[right.col], &left.headers[left.col]);
-    if !scan.keys(c, right, false, target_key, |id, key| {
+    if !scan.keys(c, right, false, target_key, |id, key, cells| {
         if key.is_empty() {
             return true;
         }
@@ -244,6 +272,10 @@ fn build(
             out.spans.push([0, 0]);
             next
         };
+        groups.add(code, cells, out.spans[code as usize][1], &mut cost);
+        if cost > budget {
+            return false;
+        }
         target.push((code, id));
         out.spans[code as usize][1] += 1;
         true
@@ -262,9 +294,12 @@ fn build(
                 dict.get(key.as_str()).copied().unwrap_or(1)
             }
         },
-        |id, code| {
+        |id, code, cells| {
             out.left.push(id);
             out.keys.push(code);
+            if fields.enabled() {
+                out.equal.push(groups.find(code, cells));
+            }
             true
         },
     )?;
@@ -284,6 +319,8 @@ fn build(
         out.right[*start as usize] = id;
     }
     out.threads = scan.threads;
+    out.fields = fields;
+    out.groups = groups.sets;
     Ok(Some(out))
 }
 
@@ -379,32 +416,56 @@ impl Index {
         }
     }
 
-    fn view(&self, status: &str, task: u64, unique: bool) -> Fallible<View> {
+    fn view(
+        &self,
+        status: &str,
+        task: u64,
+        unique: bool,
+        mut empty: Option<alignment::Empty<'_>>,
+    ) -> Fallible<View> {
         let mut ends = Vec::with_capacity(self.left.len());
         let mut counts = [0; 4];
         let mut total = 0u64;
         let (mut details, mut distinct) = (0u64, 0u64);
         let mut uses = vec![0u32; self.spans.len()];
+        let mut summary = checks::Summary::default();
+        let by_value = checks::value_filter(status);
+        let mut picks = if by_value {
+            Vec::with_capacity(self.left.len())
+        } else {
+            vec![]
+        };
         for i in 0..self.left.len() {
             if i % 4096 == 0 {
                 check(task)?;
             }
             let class = self.class(i);
             counts[class] += 1;
-            if status == "all" || status == STATUSES[class] {
-                let n = u64::from(self.range(i)[1]);
-                let k = self.keys[i] as usize;
-                details += n;
-                if k >= 2 {
-                    uses[k] += 1;
-                    if uses[k] == 1 {
-                        distinct += n;
-                    }
-                }
-                if unique {
-                    total = distinct;
+            let [start, n] = self.range(i);
+            let key = self.keys[i];
+            let (all, new) = if key >= 2 {
+                uses[key as usize] += 1;
+                let first = uses[key as usize] == 1;
+                if self.fields.enabled() {
+                    summary.select(status, key, first, n as usize, self.equal[i], &self.groups)
                 } else {
-                    total += n.max(1);
+                    (Pick::All, if first { Pick::All } else { Pick::None })
+                }
+            } else {
+                (if by_value { Pick::None } else { Pick::All }, Pick::None)
+            };
+            let selected = if unique { new } else { all };
+            if by_value {
+                picks.push(selected);
+            }
+            if by_value || status == "all" || status == STATUSES[class] {
+                let size = n as usize;
+                details += all.count(size, &self.groups) as u64;
+                distinct += new.count(size, &self.groups) as u64;
+                total += selected.count(size.max(1), &self.groups) as u64;
+                if let Some(empty) = &mut empty {
+                    let ids = &self.right[start as usize..(start + n) as usize];
+                    empty.include(ids, new, &self.groups, task)?;
                 }
             }
             ends.push(total);
@@ -417,36 +478,10 @@ impl Index {
             details,
             distinct,
             uses,
-            empty: None,
+            empty: empty.map(alignment::Empty::finish),
+            summary: summary.counts(),
+            picks,
         })
-    }
-
-    fn empty(&self, c: &Connection, right: &Side, status: &str, task: u64) -> Fallible<Vec<usize>> {
-        let mut candidates: Vec<_> = (0..right.headers.len()).collect();
-        let mut used = vec![false; self.spans.len()];
-        let mut any = false;
-        let mut get = c.prepare("SELECT values_json FROM rows WHERE sheet_id=?1 AND id=?2")?;
-        for (i, &k) in self.keys.iter().enumerate() {
-            if i % 4096 == 0 {
-                check(task)?;
-            }
-            if k < 2 || used[k as usize] || (status != "all" && status != STATUSES[self.class(i)]) {
-                continue;
-            }
-            used[k as usize] = true;
-            any = true;
-            let [start, n] = self.range(i);
-            for &id in &self.right[start as usize..(start + n) as usize] {
-                check(task)?;
-                let raw: String = get.query_row(params![right.id, id], |r| r.get(0))?;
-                let values: Vec<String> = serde_json::from_str(&raw)?;
-                candidates.retain(|&col| values[col].trim().is_empty());
-                if candidates.is_empty() {
-                    return Ok(candidates);
-                }
-            }
-        }
-        Ok(if any { candidates } else { vec![] })
     }
 
     fn page(
@@ -462,17 +497,29 @@ impl Index {
         let status = if filter.is_empty() { "all" } else { filter };
         self.apply(a);
         let unique = yes(&a["uniqueTargets"]);
-        let mut view = match self.view.take() {
-            Some(v) if v.status == status && v.unique == unique => v,
-            _ => self.view(status, task, unique)?,
+        let hide_empty = yes(&a["hideEmpty"]);
+        let view = match self.view.take() {
+            Some(v)
+                if v.status == status
+                    && v.unique == unique
+                    && (!hide_empty || v.empty.is_some()) =>
+            {
+                v
+            }
+            _ => self.view(
+                status,
+                task,
+                unique,
+                hide_empty
+                    .then(|| alignment::Empty::new(c, right))
+                    .transpose()?,
+            )?,
         };
         let mut empty = vec![];
-        if yes(&a["hideEmpty"]) {
-            if view.empty.is_none() {
-                view.empty = Some(self.empty(c, right, status, task)?);
-            }
+        if hide_empty {
             empty.extend(view.empty.iter().flatten().map(|&i| &right.headers[i]));
         }
+        empty.extend(right.hidden.iter().map(|&i| &right.headers[i]));
         let [blank, none, one, many] = view.counts;
         let total = view.ends.last().copied().unwrap_or_default();
         let mut get =
@@ -487,27 +534,30 @@ impl Index {
             check(task)?;
             let i = view.ends.partition_point(|&end| end <= pos);
             let [start, n] = self.range(i);
-            let seq = pos + u64::from(n.max(1)) - view.ends[i];
+            let previous = if i == 0 { 0 } else { view.ends[i - 1] };
+            let pick = view.picks.get(i).copied().unwrap_or(Pick::All);
+            let seq = pick.ordinal((pos - previous) as usize, &self.groups);
             let (source_row, src) = fetch(left, self.left[i])?;
-            let src: Vec<String> = serde_json::from_str(&src)?;
+            let mut src: Vec<String> = serde_json::from_str(&src)?;
+            left.mask(&mut src);
             bytes += src.iter().map(String::len).sum::<usize>();
-            let (target_row, dst) = if n != 0 {
-                let (row, raw) = fetch(right, self.right[start as usize + seq as usize])?;
+            let (target_row, mut dst) = if n != 0 {
+                let (row, raw) = fetch(right, self.right[start as usize + seq])?;
                 bytes += raw.len();
                 (Some(row), serde_json::from_str::<Vec<String>>(&raw)?)
             } else {
                 (None, vec![])
             };
+            right.mask(&mut dst);
             if bytes > 12 * 1024 * 1024 {
                 return Err("本页长文本过多，请减少每页行数".into());
             }
-            items.push(
-                json!({"left":src,"right":dst,"sourceRow":source_row,"targetRow":target_row,
-                "sourceCount":view.uses[self.keys[i] as usize],"key":source_key(&src[left.col]),"status":STATUSES[self.class(i)],"count":n,"ordinal":seq+1}),
-            );
+            let mut item = json!({"left":src,"right":dst,"sourceRow":source_row,"targetRow":target_row,
+                "sourceCount":view.uses[self.keys[i] as usize],"key":source_key(&src[left.col]),"status":STATUSES[self.class(i)],"count":n,"ordinal":seq+1});
+            self.fields.annotate(&mut item, &src, &dst);
+            items.push(item);
         }
         let (details, distinct) = (view.details, view.distinct);
-        self.view = Some(view);
         let backend = if self.verified.is_some() {
             "gpu"
         } else {
@@ -515,6 +565,10 @@ impl Index {
         };
         let mut result = json!({"total":total,"details":details,"distinct":distinct,"one":one,"many":many,"none":none,"blank":blank,
             "revision":rev,"stale":left.stale||right.stale,"empty":empty,"backend":backend,"threads":self.threads});
+        if self.fields.enabled() {
+            view.summary.write(&mut result);
+        }
+        self.view = Some(view);
         result["items"] = items.into();
         if let Some(reason) = self.reason {
             result["reason"] = reason.into()
@@ -544,6 +598,7 @@ pub(crate) fn dispatch(db: &Path, c: &Connection, op: &str, a: &Value) -> Fallib
         rev,
         a["source"],
         a["target"],
+        a["checks"],
         a["sourceFilters"],
         a["query"],
         a["visibleOnly"],
@@ -720,7 +775,140 @@ mod tests {
         sync(&db, Some(&root), |_, _, _| {})?;
         assert!(command(&db, "align_page", a.clone()).is_err());
         a["revision"] = command(&db, "get", json!({}))?["revision"].clone();
+        assert_eq!(command(&db, "align_page", a.clone()).unwrap_err(), EXPIRED);
+        prepare(&db, &mut a)?;
+        a["checks"] = json!([{"source":"项目","target":"明细"}]);
         assert_eq!(command(&db, "align_page", a).unwrap_err(), EXPIRED);
+        Ok(())
+    }
+
+    #[test]
+    fn checked_pages_match_streaming_across_filters_and_verified_gpu_ranges() -> Fallible<()> {
+        let (_tmp, db, mut a) = alignment::field_tests::fixture()?;
+        let c = open(&db)?;
+        let (left, right) = alignment::sides(&c, &a)?;
+        let (_, rev) = revision(&c, &a)?;
+        let mut plan = build(&c, &a, &left, &right, BUDGET)?.unwrap();
+        let mut reply = json!({});
+        plan.offer(true, false, &mut reply);
+        // No field values or names should be added to the device request.
+        assert_eq!(reply.as_object().unwrap().len(), 5);
+        let ranges = encoded(
+            plan.keys.iter().flat_map(|&k| plan.spans[k as usize]),
+            2 * plan.keys.len(),
+        );
+        a["ranges"] = ranges.into();
+        a["limit"] = 2.into();
+        for status in [
+            "all",
+            "one",
+            "many",
+            "none",
+            "blank",
+            "different",
+            "same",
+            "bothBlank",
+        ] {
+            a["status"] = status.into();
+            for unique in [false, true] {
+                a["uniqueTargets"] = unique.into();
+                for (offset, hide) in [
+                    (0, false),
+                    (1, true),
+                    (3, false),
+                    (5, true),
+                    (9, true),
+                    (13, false),
+                ] {
+                    a["offset"] = offset.into();
+                    a["hideEmpty"] = hide.into();
+                    let mut fast = plan.page(&c, &a, &left, &right, rev)?;
+                    assert_eq!(fast["backend"], "gpu");
+                    a.as_object_mut().unwrap().remove("ranges");
+                    for field in ["threads", "backend"] {
+                        fast.as_object_mut().unwrap().remove(field);
+                    }
+                    assert_eq!(fast, alignment::align(&c, &a)?);
+                }
+            }
+        }
+        a["status"] = "different".into();
+        a["offset"] = 0.into();
+        a["ranges"] = "bad".into();
+        let fallback = plan.page(&c, &a, &left, &right, rev)?;
+        assert_eq!(fallback["backend"], "cpu");
+        assert_eq!(fallback["total"], 5);
+        assert_eq!(fallback["items"], alignment::align(&c, &a)?["items"]);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "生成两张十万行表，检查百亿条组合的尾页和 64 位计数"]
+    fn checked_hundred_thousand_by_hundred_thousand() -> Fallible<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = tmp.path().join("test.db");
+        let rows = "0001,001,甲\n0001,1,甲\n0001,,\n0001,0,乙\n".repeat(25_000);
+        fs::write(
+            tmp.path().join("A.csv"),
+            format!("CRM机会点编码,金额,负责人\n{rows}"),
+        )?;
+        fs::write(
+            tmp.path().join("B.csv"),
+            format!("机会点编码,合同金额,销售\n{rows}"),
+        )?;
+        init(&db)?;
+        sync(&db, Some(tmp.path()), |_, _, _| {})?;
+        let cat = command(&db, "catalog", json!({}))?;
+        let side = |name: &str| list(&cat).iter().find(|s| s["file"] == name).unwrap();
+        let mut a = json!({"source":side("A.csv"), "target":side("B.csv"),
+            "checks":[{"source":"金额","target":"合同金额"},{"source":"负责人","target":"销售"}],
+            "status":"different","offset":7_499_999_999u64,"limit":2});
+        a["source"]["column"] = "CRM机会点编码".into();
+        a["target"]["column"] = "机会点编码".into();
+        let c = open(&db)?;
+        let (l, r) = alignment::sides(&c, &a)?;
+        let (db_id, rev) = revision(&c, &a)?;
+        a["dbId"] = db_id.into();
+        a["revision"] = rev.into();
+        let begin = Instant::now();
+        let mut plan = build(&c, &a, &l, &r, BUDGET)?.unwrap();
+        assert_eq!(plan.groups.len(), 4);
+        let mut page = plan.page(&c, &a, &l, &r, rev)?;
+        let indexed = begin.elapsed();
+        let next = Instant::now();
+        assert_eq!(page["different"], 7_500_000_000u64);
+        assert_eq!(page["same"], 1_875_000_000u64);
+        assert_eq!(page["bothBlank"], 625_000_000u64);
+        assert_eq!(page["distinct"], 100_000);
+        assert_eq!(page["items"][0]["sourceRow"], 100_001);
+        assert_eq!(page["items"][0]["targetRow"], 100_000);
+        assert_eq!(page["items"][0]["ordinal"], 99_999);
+        assert_eq!(page, plan.page(&c, &a, &l, &r, rev)?);
+        let cached = next.elapsed();
+        page.as_object_mut().unwrap().remove("backend");
+        page.as_object_mut().unwrap().remove("threads");
+        let start = Instant::now();
+        assert_eq!(page, alignment::align(&c, &a)?);
+        eprintln!(
+            "100k × 100k · indexed {indexed:?}, cached {cached:?}, streaming {:?}",
+            start.elapsed()
+        );
+        let begin = Instant::now();
+        let mut export = a.clone();
+        export["expectedRows"] = 7_500_000_000u64.into();
+        let preview =
+            crate::output::command(&db, "export_preview", json!({"args":{"alignment":export}}))?;
+        assert_eq!(preview["total"], 7_500_000_000u64);
+        assert_eq!(preview["groups"][0]["count"], 7_500_000_000u64);
+        assert_eq!(list(&preview["first"]).len(), 6);
+        assert_eq!(list(&preview["groups"][0]["sample"]).len(), 6);
+        eprintln!("7.5B pairs · 6-row preview {:?}", begin.elapsed());
+        a["uniqueTargets"] = true.into();
+        a["offset"] = 99_999.into();
+        let unique = plan.page(&c, &a, &l, &r, rev)?;
+        assert_eq!(unique["total"], 100_000);
+        assert_eq!(unique["items"][0]["sourceRow"], 3);
+        assert_eq!(unique["items"][0]["targetRow"], 99_998);
         Ok(())
     }
 
@@ -785,9 +973,13 @@ mod tests {
             let ws = book.add_worksheet();
             ws.set_name(name)?
                 .write(0, 0, "编码")?
-                .write(0, 1, "编号")?;
+                .write(0, 1, "编号")?
+                .write(0, 2, "内部说明")?
+                .set_column_hidden(2)?;
             for i in 1..=1025 {
-                ws.write(i, 0, "０００１")?.write(i, 1, i)?;
+                ws.write(i, 0, "０００１")?
+                    .write(i, 1, i)?
+                    .write(i, 2, "不应返回")?;
             }
             ws.set_row_hidden(2)?;
         }
@@ -813,9 +1005,27 @@ mod tests {
         let mut page = index.page(&c, &a, &l, &r, rev)?;
         assert_eq!(page["total"], 1048576);
         assert_eq!(page["items"][1]["ordinal"], 1024);
+        assert_eq!(page["items"][1]["left"][2], "");
+        assert_eq!(page["items"][1]["right"][2], "");
+        assert!(!page.to_string().contains("不应返回"));
         page.as_object_mut().unwrap().remove("backend");
         page.as_object_mut().unwrap().remove("threads");
         assert_eq!(page, alignment::align(&c, &a)?);
+        a["checks"] = json!([{"source":"编号","target":"编号"}]);
+        a["status"] = "different".into();
+        a["offset"] = (1024 * 1023 - 1).into();
+        let mut checked = build(&c, &a, &l, &r, BUDGET)?.unwrap();
+        assert_eq!(checked.groups.len(), 1024);
+        let mut diff = checked.page(&c, &a, &l, &r, rev)?;
+        assert_eq!(diff["total"], 1024 * 1023);
+        assert_eq!(diff["same"], 1024);
+        assert_eq!(diff["distinct"], 1024);
+        assert_eq!(diff["items"][0]["ordinal"], 1023);
+        assert_eq!(diff["items"][0]["sourceRow"], 1026);
+        assert_eq!(diff["items"][0]["targetRow"], 1025);
+        diff.as_object_mut().unwrap().remove("backend");
+        diff.as_object_mut().unwrap().remove("threads");
+        assert_eq!(diff, alignment::align(&c, &a)?);
         Ok(())
     }
 }

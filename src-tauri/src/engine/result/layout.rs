@@ -46,8 +46,23 @@ impl Layout {
         } else {
             None
         };
+        // Keep columns stable when filters eliminate the only source of a field.
+        // This is transient, per-tab metadata; it never introduces a row.
+        let union = text(&a["groupBy"]) == "union";
+        let preferred_columns = if union {
+            let names = strings(&a["unionBase"]);
+            if names.iter().any(String::is_empty)
+                || names.iter().collect::<HashSet<_>>().len() != names.len()
+            {
+                return Err("合并表的列名不能为空或重复".into());
+            }
+            names
+        } else {
+            Vec::new()
+        };
         Ok(Self {
-            union: text(&a["groupBy"]) == "union",
+            union,
+            preferred_columns,
             fields,
             preferred,
             dedup: text(&a["dedup"]) == "row",
@@ -57,6 +72,10 @@ impl Layout {
 
     pub fn needs_order(&self) -> bool {
         !self.fields.is_empty() || self.preferred.is_some() || self.dedup
+    }
+
+    pub fn take_union_base(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.preferred_columns)
     }
 
     pub fn set_columns(&mut self, names: &[String]) {
@@ -98,7 +117,17 @@ impl Layout {
         digest.finalize().into()
     }
 
-    pub fn collect(&mut self, h: &Hit, sheet: i64, sort: &Value) {
+    pub fn dedup_key(&self, h: &Hit) -> Option<[u8; 32]> {
+        self.dedup.then(|| Self::digest(h))
+    }
+
+    pub fn collect(
+        &mut self,
+        h: &Hit,
+        sheet: i64,
+        sort: &Value,
+        original_digest: Option<[u8; 32]>,
+    ) {
         let primary = self.is_main(h);
         if self.union && self.schemas.insert((primary, h.schema.clone())) {
             let cols = if primary {
@@ -114,8 +143,7 @@ impl Layout {
         }
         let key = self.key(h);
         let mut at = self.order.len();
-        if self.dedup {
-            let digest = Self::digest(h);
+        if let Some(digest) = original_digest.or_else(|| self.dedup_key(h)) {
             at = *self.seen.entry(digest).or_insert(at);
             if at < self.order.len() {
                 self.duplicates += 1;

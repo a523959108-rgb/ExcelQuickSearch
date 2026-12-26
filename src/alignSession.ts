@@ -1,10 +1,11 @@
 import {engine,type BlockRef} from "./data"
 import {computeRanges,type GpuResult} from "./alignGpu"
+import type {FieldCheck,Verdict} from "./alignmentFields"
 
 export type Mode="plain"|"cpu"|"gpu"
 type State="one"|"many"|"none"|"blank"
-type Pair={left:string[];right:string[];sourceRow:number;targetRow:number|null;status:State;ordinal:number;count:number;sourceCount:number;key:string}
-type Page=Record<State,number>&{items:Pair[];total:number;details:number;distinct:number;empty:string[];stale:boolean;revision:number}
+type Pair={left:string[];right:string[];sourceRow:number;targetRow:number|null;status:State;ordinal:number;count:number;sourceCount:number;key:string;verdict?:Verdict;changed?:number[]}
+type Page=Record<State,number>&Partial<Record<Verdict,number>>&{items:Pair[];total:number;details:number;distinct:number;empty:string[];stale:boolean;revision:number}
 type Computed=Page&{backend:"cpu"|"gpu";threads:number;reason?:string}
 type Acceleration=Omit<GpuResult,"ranges">
 type Statistics={backend:Mode;threads:number;reason?:string;elapsed:number;gpu?:Acceleration;reused?:boolean}
@@ -13,6 +14,7 @@ type Side=BlockRef & {column:string}
 type Args={
  dbId:string;revision:number;source:Side;target:Side;offset:number;limit:number;status:string;hideEmpty:boolean;uniqueTargets:boolean
  query:string;visibleOnly?:boolean;onlineOnly?:boolean;sourceFilters?:{column:string;values:string[]}[]
+ checks?:FieldCheck[]
 }
 type Plan={
  planId:string;revision:number;sourceCount:number;targetCount:number;threads:number

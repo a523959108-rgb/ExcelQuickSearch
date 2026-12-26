@@ -110,6 +110,27 @@ impl Access {
         };
         default || self.picks.contains(&fingerprint(kind, path))
     }
+    fn record_delivery(&mut self, args: &Value, result: &Value) -> Reply<()> {
+        // Only grant the opener access to the completed, direct child of
+        // the selected output. This never authorises a new export location.
+        let root = field_path(args, "output")?;
+        let folder = field_path(result, "output")?;
+        let manifest = field_path(result, "manifest")?;
+        if !self.allows("directory", root)
+            || folder.parent() != Some(root)
+            || !folder
+                .file_name()
+                .is_some_and(|s| s.to_string_lossy().starts_with("交付-"))
+            || manifest.parent() != Some(folder)
+            || !manifest.is_file()
+            || !extension_in(manifest, &["csv"])
+            || folder.canonicalize().map_err(err)?.parent()
+                != Some(root.canonicalize().map_err(err)?.as_path())
+        {
+            return Err(BAD_REPLY.into());
+        }
+        self.grant("folder", folder)
+    }
     fn defaults(&self, resources: &Path) -> Reply<Value> {
         for name in ["customer_config.json", "regions.json"] {
             let file = self.dir.join(name);
@@ -182,7 +203,8 @@ impl Session {
     fn check(&self, access: &Access, op: &str, args: &Value) -> Reply<()> {
         let allowed: &[&str] = match op {
             "create" | "info" | "checkpoint" => &["db"],
-            "import" => &["db", "files"],
+            "import" | "import_preview" => &["db", "files"],
+            "import_checked" => &["db", "files", "stamp"],
             "migrate" => &["db", "path"],
             "lookup" => &["db", "q", "field", "offset", "limit"],
             "config" => &["customerConfig", "regionConfig"],
@@ -196,6 +218,7 @@ impl Session {
                 "end",
                 "names",
                 "output",
+                "separate",
                 "stamp",
             ],
             _ => return Err("未知的拆分操作".into()),
@@ -221,6 +244,9 @@ impl Session {
             if !access.allows("directory", field_path(args, "output")?) {
                 return Err(DENIED.into());
             }
+            if args.get("separate").is_some_and(|v| !v.is_boolean()) {
+                return Err("请重新选择交付目录方式".into());
+            }
         }
         let db = field_path(args, "db")?;
         let lookup = op == "lookup" && access.allows("lookup", db);
@@ -231,7 +257,14 @@ impl Session {
             return Err("拆分库已切换，请重新打开目标库".into());
         }
         match op {
-            "import" => {
+            "import" | "import_preview" | "import_checked" => {
+                if op == "import_checked"
+                    && !args["stamp"]
+                        .as_str()
+                        .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                {
+                    return Err("请重新预检后再导入".into());
+                }
                 let input: Vec<PathBuf> =
                     serde_json::from_value(args["files"].clone()).map_err(err)?;
                 let mut seen = BTreeSet::new();
@@ -529,7 +562,7 @@ pub(super) async fn split_op(app: AppHandle, op: String, args: Value) -> Reply<V
     super::worker(move || {
         let state = app.state::<SplitState>();
         let mut session = state.session.try_lock().map_err(|_| BUSY)?;
-        let access = Access::load(&data_dir(&app)?)?;
+        let mut access = Access::load(&data_dir(&app)?)?;
         let resources = app.path().resource_dir().map_err(err)?.join("splitter");
         if op == "defaults" {
             return access.defaults(&resources);
@@ -549,14 +582,23 @@ pub(super) async fn split_op(app: AppHandle, op: String, args: Value) -> Reply<V
         session.check(&access, &op, &args)?;
         let mut command = Command::new(resources.join("eqs-split.exe"));
         command.current_dir(&resources);
-        let out = call(command, &state.control, &op, &args, |message| {
+        let mut out = call(command, &state.control, &op, &args, |message| {
             let _ = app.emit("split-progress", message);
         })?;
         match op.as_str() {
             "create" | "info" => session.mounted(field_path(&args, "db")?),
-            "migrate" | "import" => {
+            "migrate" | "import" | "import_checked" => {
                 session.migration = None;
                 session.files.clear();
+            }
+            "export" if args["separate"] == true => {
+                if let Err(reason) = access.record_delivery(&args, &out) {
+                    // Publication already succeeded. Keep the manifest and
+                    // history entry even if saving opener permissions failed.
+                    out["folderWarning"] = json!(format!(
+                        "已导出，但无法记录目录权限。请按清单路径手动打开。{reason}"
+                    ));
+                }
             }
             _ => {}
         }
@@ -617,7 +659,13 @@ mod tests {
             .check(&access, "info", &json!({"db":other}))
             .is_err());
         let ok = json!({"db":custom,"files":[file]});
+        let stamp = "a".repeat(64);
+        let checked = json!({"db":custom,"files":[file],"stamp":stamp});
         session.check(&access, "import", &ok).unwrap();
+        session.check(&access, "import_preview", &ok).unwrap();
+        session.check(&access, "import_checked", &checked).unwrap();
+        assert!(session.check(&access, "import_checked", &ok).is_err());
+        assert!(session.check(&access, "import_preview", &checked).is_err());
         for input in [
             json!({"db":custom,"files":[file, extra]}),
             json!({"db":custom,"files":[file, file]}),
@@ -625,6 +673,10 @@ mod tests {
             json!({"db":other,"files":[file]}),
         ] {
             assert!(session.check(&access, "import", &input).is_err());
+            assert!(session.check(&access, "import_preview", &input).is_err());
+            let mut input = input;
+            input["stamp"] = json!(stamp);
+            assert!(session.check(&access, "import_checked", &input).is_err());
         }
         assert!(session
             .check(
@@ -639,6 +691,50 @@ mod tests {
         session.mounted(&root.join("splitter.duckdb"));
         session.mounted(&custom);
         assert!(session.check(&access, "import", &ok).is_err());
+        assert!(session.check(&access, "import_preview", &ok).is_err());
+        assert!(session.check(&access, "import_checked", &checked).is_err());
+    }
+
+    #[test]
+    fn completed_delivery_only_grants_exact_child_open_permission() -> Reply<()> {
+        let tmp = tempfile::tempdir().map_err(err)?;
+        let root = tmp.path();
+        let mut access = Access::load(root)?;
+        let db = root.join("splitter.duckdb");
+        let mut session = Session::default();
+        session.mounted(&db);
+        let output = root.join("output");
+        let args = json!({"db":db,"regionConfig":root.join("regions.json"),
+            "output":output,"separate":true});
+        session.check(&access, "preview", &args)?;
+        session.check(&access, "export", &args)?;
+        let mut bad = args.clone();
+        bad["separate"] = json!("other");
+        assert!(session.check(&access, "export", &bad).is_err());
+        let folder = output.join("交付-20261220-123456-abcd0123");
+        let manifest = folder.join("导出清单.csv");
+        fs::create_dir_all(&folder).map_err(err)?;
+        let good = json!({"output":folder,"manifest":manifest});
+        assert!(access.record_delivery(&args, &good).is_err());
+        fs::write(&manifest, []).map_err(err)?;
+        for other in [
+            root.join("交付-其他"),
+            output.join("无关目录"),
+            folder.join("交付-嵌套"),
+        ] {
+            fs::create_dir_all(&other).map_err(err)?;
+            let csv = other.join("导出清单.csv");
+            fs::write(&csv, []).map_err(err)?;
+            assert!(access
+                .record_delivery(&args, &json!({"output":other,"manifest":csv}))
+                .is_err());
+            assert!(!access.allows("folder", &other));
+        }
+        access.record_delivery(&args, &good)?;
+        let saved = Access::load(root)?;
+        assert!(saved.allows("folder", &folder));
+        assert!(!saved.allows("directory", &folder));
+        Ok(())
     }
 
     #[test]
@@ -907,7 +1003,12 @@ if sys.stdin.buffer.readline() == b'cancel\n':
                 .unwrap();
             wb.save(&xlsx).unwrap();
             run("create", json!({"db":path}));
-            let imported = run("import", json!({"db":path,"files":[xlsx]}));
+            let mut batch = json!({"db":path,"files":[xlsx]});
+            let preview = run("import_preview", batch.clone());
+            assert_eq!(preview["rows"], 1);
+            assert_eq!(preview["overlapDays"], 0);
+            batch["stamp"] = preview["stamp"].clone();
+            let imported = run("import_checked", batch);
             assert_eq!(imported["rows"], 1);
         }
         let mut plan = json!({"db":a,"customer":"客户","selected":fields,"region":"",
@@ -923,7 +1024,7 @@ if sys.stdin.buffer.readline() == b'cancel\n':
         assert_eq!(lookup["rows"][0][1], "002");
         assert_eq!(fs::read(&b).unwrap(), before);
         plan["stamp"] = preview["stamp"].clone();
-        let delivered = run("export", plan);
+        let delivered = run("export", plan.clone());
         assert_eq!(delivered["rows"], 1);
         assert!(field_path(&delivered, "manifest").unwrap().is_file());
         use calamine::Reader;
@@ -933,5 +1034,17 @@ if sys.stdin.buffer.readline() == b'cancel\n':
         let rows = workbook.worksheet_range_at(0).unwrap().unwrap();
         assert_eq!(rows.height(), 2);
         assert_eq!(rows[(1, 1)].to_string(), "001");
+        plan.as_object_mut().unwrap().remove("stamp");
+        plan["separate"] = json!(true);
+        let checked = run("preview", plan.clone());
+        plan["stamp"] = checked["stamp"].clone();
+        let batch = run("export", plan.clone());
+        let folder = field_path(&batch, "output").unwrap();
+        assert!(folder.join("2026-01-02/未分区/同名客户.xlsx").is_file());
+        Access::load(&root)
+            .unwrap()
+            .record_delivery(&plan, &batch)
+            .unwrap();
+        assert!(Access::load(&root).unwrap().allows("folder", folder));
     }
 }

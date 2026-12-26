@@ -26,6 +26,8 @@
 .sheet-tree li:not(:first-child) .st-folder{box-shadow:0 -1px var(--line);border-radius:0}
 .sheet-tree .st-book{padding-left:11px}
 .sheet-tree .st-book .lucide{width:14px}
+.sheet-tree .st-book .st-reread{flex:none;width:23px;height:23px;padding:0;color:var(--muted)}
+.sheet-tree .st-book .st-reread:is(:hover,:focus-visible,[aria-busy=true]){color:var(--green);background:var(--soft)}
 .sheet-tree .st-sheet{margin-left:17px;padding-left:11px;border-left:1px solid var(--line)}
 .sheet-tree .st-sheet button.bare{padding-inline:4px 6px;font-weight:400}
 .sheet-tree .st-sheet small{font-size:11px}

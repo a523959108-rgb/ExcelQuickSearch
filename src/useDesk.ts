@@ -1,22 +1,20 @@
+import {single,withPendingInput} from "./searchInput"
+import {columnMap,filterGroups} from "./selectionColumns"
 import {useEffect,useState,useRef,useMemo} from "react"
 import {invoke} from "@tauri-apps/api/core"
 import {listen} from "@tauri-apps/api/event"
-import {engine,defaults,limit,standard,clearChoice,resultColumns,type Kind,type Hit,type Source,type Stats,type UI,type View,type Page,type Query,type Choice,type Progress,type Patch} from "./data"
+import {engine,defaults,limit,standard,clearChoice,resultColumns,type Kind,type Group,type Hit,type Source,type Stats,type UI,type View,type Page,type Query,type Choice,type Progress,type Patch} from "./data"
 
 function frameLog(failed:boolean,elapsed=0,scope=0){
  void invoke("admin",{op:"ui_event",args:{failed,elapsed:Math.round(elapsed),scope}}).catch(()=>{})
 }
-type Tab={id:number;view:View;offset:number;choice:Choice;dirty?:boolean;renamed?:boolean;revision?:number;expired?:boolean;hideSource?:boolean}
+type Tab={id:number;view:View;offset:number;choice:Choice;beforeFilters?:Group[];dirty?:boolean;renamed?:boolean;revision?:number;expired?:boolean;hideSource?:boolean}
 const blankStats:Stats={files:0,rows:0,roots:[],issues:[],skipped:0,updated:0}
 let next=0, nextScreen=Date.now()*100
 const tab=(view=standard):Tab=>({id:++next,view,offset:0,choice:clearChoice(),renamed:view.title!==standard.title&&view.title!==view.query.query})
 function currentLookup(view:View,revision?:number):View{
  if(!view.lookup?.selected||view.lookup.selected.revision===revision)return view
  return {...view,lookup:{...view.lookup,selected:undefined},query:{...view.query,linkedCell:undefined,filters:undefined}}
-}
-export const single=(q:Query,query:string):Query=>{
- const {entries,returnColumns,columnFilter,columnExact,matchMode,mode,part,filters,filtersLocked,sort,expandPrimary,...rest}=q
- return {...rest,query,...filtersLocked&&filters?.length?{filters,filtersLocked}: {},...expandPrimary&&query===q.query?{expandPrimary}: {}}
 }
 export function useEvent<T>(event:string,callback:(data:T)=>void){
  const ref=useRef(callback);ref.current=callback
@@ -45,9 +43,9 @@ export function useDesk(problem:(s:string)=>void,notify:(s:string)=>void){
  const revision=page?.revision,dbId=pref.dbId
  const serial=useRef(Promise.resolve()),version=useRef(0)
  const queue=useRef(Promise.resolve())
- const columns=useRef<Record<string,string[]>>({})
  const seqSnap=useRef(0)
- const scope={...query,dbId,enhancements:query.entries||view.lookup?[]:pref.enhancements}
+ const unionBase=query.groupBy==="union"?current.beforeFilters?.find(g=>g.key==="union")?.headers:undefined
+ const scope={...query,unionBase,dbId,enhancements:query.entries||view.lookup?[]:pref.enhancements}
  const args={...scope,revision}
  // Bound the first IPC response for very wide tables, including before grouping.
  const pageLimit=useMemo(()=>{
@@ -68,6 +66,7 @@ export function useDesk(problem:(s:string)=>void,notify:(s:string)=>void){
  }
  function navigate(t:Tab){
   if(t.id===current.id)return
+  if(input!==query.query&&!query.entries&&!view.lookup&&!ime)setQuery(input)
   activate(t.id);type(t.view.query.query);composing(false);display(undefined)
   if(t.dirty)setTabs(ts=>ts.map(v=>v.id===t.id?{...v,dirty:false}:v))
  }
@@ -104,15 +103,18 @@ export function useDesk(problem:(s:string)=>void,notify:(s:string)=>void){
   if(pref.noHistory||v.query.entries||!v.query.query.trim())return
   if(JSON.stringify(v.query)!==JSON.stringify(pref.recent[0]?.query))patch({recent:[v,...pref.recent].slice(0,50)})
  }
- function apply(q:Query,clear=false,record=false,lookup=view.lookup){
+ function apply(next:Query,clear=false,record=false,lookup=view.lookup,explicitText=false){
+  const q=explicitText||lookup||ime?next:withPendingInput(query,next,input)
+  if(q!==next)clear=true
   const name=q.entries?"批量 · "+q.entries.length:q.query.trim()||standard.title
   const v={...view,lookup,query:q,title:current.renamed||lookup?view.title:name}
-  type(q.query);update({view:v,offset:0,...clear?{choice:clearChoice(),revision:undefined,expired:false}:{}})
+  const beforeFilters=!clear&&q.filters?.length&&q.groupBy===query.groupBy?filterGroups(current.beforeFilters,page?.groups):undefined
+  type(q.query);update({view:v,beforeFilters,offset:0,...clear?{choice:clearChoice(),revision:undefined,expired:false}:{}})
   if(record)remember(v)
   if(q===query)bump(n=>n+1)
   display(undefined)
  }
- function setQuery(s:string,immediate=false){apply(single(query,s),true,immediate)}
+ function setQuery(s:string,immediate=false){apply(single(query,s),true,immediate,view.lookup,true)}
  useEffect(()=>{
   if(!ime&&waiting){
    const timer=setTimeout(()=>setQuery(input),150)
@@ -141,7 +143,7 @@ export function useDesk(problem:(s:string)=>void,notify:(s:string)=>void){
    setStats(s);sources(c);setCatalogRevision(ws.revision);time(Math.max(0,...ws.roots.map(w=>w.lastScanMs)))
    if(afterSync)setTabs(ts=>ts.map(t=>{
     const view=currentLookup(t.view,ws.revision)
-    if(view!==t.view)return {...t,revision:undefined,expired:false,offset:0,choice:clearChoice(),view}
+    if(view!==t.view)return {...t,revision:undefined,expired:false,offset:0,choice:clearChoice(),beforeFilters:undefined,view}
     if(t.revision!==undefined&&t.revision===ws.revision)return t
     const dirty=t.id!==current.id
     // Keep old IDs bound to the original revision until the user explicitly refreshes.
@@ -228,8 +230,12 @@ export function useDesk(problem:(s:string)=>void,notify:(s:string)=>void){
    if(started)void engine("cancel_screen",{screenId}).catch(()=>{})
   }
  },[current.id,query,pageLimit,current.offset,current.expired,seq,loaded,pref.enhancements,waiting])
- for(const g of page?.groups??[])columns.current[g.key]=resultColumns(g,pref,query,g)
- const selection=(choice?:Choice)=>({columns:{...columns.current},...choice})
+ const projection=useMemo(()=>columnMap(page?.groups,g=>resultColumns(g,pref,query,g)),[page,pref,query])
+ const selection=(choice?:Choice,includeFiltered=false)=>{
+  const columns=includeFiltered&&choice?.ids.length&&current.beforeFilters
+   ?columnMap(page?.groups,g=>resultColumns(g,pref,query,g),current.beforeFilters):projection
+  return {columns,...choice}
+ }
  function cancel(){
   action(async()=>{await engine("cancel");notify("已请求取消查询")})
  }

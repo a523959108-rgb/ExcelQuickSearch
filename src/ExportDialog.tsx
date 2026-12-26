@@ -13,6 +13,7 @@ type Group={id:string,name:string,count:number,headers:string[],sample:Hit[]}
 type Preview={groups:Group[],first:{record:Hit,group:string}[],stamp:string,total:number,hasKeywords:boolean,hasNotes:boolean,stale:number}
 const api=<T,>(op:string,args:object={})=>invoke<T>('parser_cmd',{op,args})
 const extras=['来源文件','工作表','表块','原始坐标','命中关键词','来源状态','备注','原序号']
+const xlsxDataRows=1_048_575
 function extra(h:Hit,name:string) {
  return [h.file,h.sheet,isSplitSource(h)?'':h.block,h.row?address(h):'',h.matchedKeywords.join('、'),h.stale?'旧版本':h.state==='ok'?'正常':h.state,h.note,h.inputRow][extras.indexOf(name)]
 }
@@ -73,7 +74,9 @@ export function ExportDialog({sources,source,close,onSaved}:Props) {
    setData(undefined);setIdx(next)
  }
  const src=sources[idx]
- const resultName=src?.id==='main'?'回填表':src?.id==='detail'?'按序明细':
+ const alignment=(src?.args as {alignment?:{status:string,uniqueTargets:boolean,checks?:unknown[]}}|undefined)?.alignment
+ const resultName=alignment?(alignment.status==='different'?'核对差异':'批量比对'):
+  src?.id==='main'?'回填表':src?.id==='detail'?'按序明细':
   src?.id==='all'&&(src.args as {mode?:string}|undefined)?.mode==='reconcile'?'命中明细':'查询结果'
  const patch=(changes:Partial<Settings>)=>{set({...s,...changes});setHint('')}
  useEffect(()=>{
@@ -125,7 +128,7 @@ export function ExportDialog({sources,source,close,onSaved}:Props) {
       order[x.id]=planned.filter(col=>x.headers.includes(col))
    }
    if(Object.keys(a.order).some(id=>!p.groups.some(x=>x.id===id)))skipped.push('模板中有未找到的表头组')
-   set({...a,order});setHint(skipped.length?skipped.join('，'):'已应用模板「'+name+'」')
+   set({...a,order,...(alignment?{extras:[],merged:false}:{})});setHint(skipped.length?skipped.join('，'):'已应用模板「'+name+'」')
  }
  const update=async(op:string)=>{
    setError('');setHint('')
@@ -158,11 +161,15 @@ export function ExportDialog({sources,source,close,onSaved}:Props) {
     <label>文件格式<select value={s.format} onChange={e=>patch({format:e.target.value as Settings['format']})}>
       <option value="xlsx">Excel 工作簿 (.xlsx)</option><option value="csv">CSV (.csv)</option>
     </select></label>
-    <select aria-label="多表合并方式" value={s.merged?'merge':'split'} onChange={e=>patch({merged:e.target.value==='merge'})}>
+    {!alignment&&<select aria-label="多表合并方式" value={s.merged?'merge':'split'} onChange={e=>patch({merged:e.target.value==='merge'})}>
       <option value="split">{splitLabel}</option><option value="merge">按列名合并总表</option>
-    </select>
+    </select>}
     <span className="grow"/>{p&&<b className="accent">共 {num(p.total)} 行</b>}
    </div>
+   {alignment&&p&&p.total>xlsxDataRows&&<p className="warn" role="status">
+    当前筛选有 {num(p.total)} 行，{csv?'直接用 Excel 打开 CSV 可能只显示部分行。':'XLSX 将拆成 '+num(Math.ceil(p.total/xlsxDataRows))+' 张工作表。'}
+    {alignment.uniqueTargets?'建议缩小主表筛选范围，分批导出。':'建议先按目标行汇总，或缩小主表筛选范围后分批导出。'}
+   </p>}
    {!!src?.filteredOut&&<div className="line warn" role="status">
     <span>有 {num(src.filteredOut)} 行已选数据被筛选隐藏，{src.id.endsWith('-visible')?'本次不导出这些行。':'本次仍会导出这些行。'}</span>
     {!src.id.endsWith('-visible')&&sources.some(x=>x.id===src.id+'-visible')&&
@@ -189,7 +196,7 @@ export function ExportDialog({sources,source,close,onSaved}:Props) {
            </div>
          })}
        </div>
-       <small>拖动调整列序。合表时，输出列名相同的字段会对齐。</small>
+       <small>{alignment?'拖动或使用上下箭头调整导出列顺序。':'拖动调整列序。合表时，输出列名相同的字段会对齐。'}</small>
      </div>
      <div className="ex-detail">
        <div className="line">
@@ -201,9 +208,11 @@ export function ExportDialog({sources,source,close,onSaved}:Props) {
          <table><thead><tr>{table.titles.map(h=><th key={h} title={h}>{h}</th>)}</tr></thead>
          <tbody>{table.rows.map((row,i)=><tr key={i}>{row.map((v,j)=><td key={j} title={String(v??'')}>{v}</td>)}</tr>)}</tbody></table>
        </div>
-       <div className="line ex-extra"><h3>附加列</h3>
+       {alignment?<p>将导出当前筛选的全部页。{alignment.uniqueTargets
+        ?(alignment.checks?.length?'同一目标行只导出一次，保留首条符合筛选的主表行和核对结果。':'同一目标行只导出一次。')
+        :'同一主键匹配多条时，逐条保留。'}{!csv&&'核对数据按文本写入，保留前导零。'}</p>:<div className="line ex-extra"><h3>附加列</h3>
          {extras.map(h=><label key={h}><input type="checkbox" checked={s.extras.includes(h)} onChange={()=>patch({extras:include(s.extras,h)})}/>{h}</label>)}
-       </div>
+       </div>}
        <p>{csv?'CSV 使用 UTF-8 BOM，疑似公式前加单引号。保留长编号请使用 XLSX。'+(!s.merged&&p.groups.length>1?'同目录自动追加 _2、_3 等序号。':''):
           '首行冻结并启用筛选。仅导出已存的公式值，自动处理表名重名、非法字符及超长工作表。'}</p>
      </div>
@@ -222,7 +231,7 @@ export function ExportDialog({sources,source,close,onSaved}:Props) {
    {p&&src.id==='detail'&&<p>明细按输入顺序展开，重复关键词会重复列出命中行。单次最多导出 200 万行。</p>}
    {!!p?.stale&&<p>含 {p.stale} 条旧版记录，请核实来源状态。</p>}
    {(error||table?.problem||!sources.length)&&<div className="line"><p className="error grow" role="alert">{error||table?.problem||'请先选择要导出的数据'}</p>{error&&<button disabled={!!busy} onClick={()=>reload(tick+1)}>重新预览</button>}</div>}
-   <div className="line">
+   <div className="line ex-actions">
      <span className="grow">{busy?<span className="line"><LoaderCircle className="spin"/>{busy}… {written>0&&p?num(written)+" / "+num(p.total)+" 行":""}</span>:<small>导出的文件不继承库加密。请选择新文件名，已有文件会保留。</small>}</span>
      <button onClick={busy?cancel:close}>{busy?'取消任务':'取消'}</button>
      <button className="primary" disabled={!data||!!busy||!!table?.problem} onClick={()=>void save()}><FileDown/>另存为 {s.format.toUpperCase()}</button>

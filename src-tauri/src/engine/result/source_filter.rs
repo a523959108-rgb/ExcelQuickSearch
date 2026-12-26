@@ -38,7 +38,12 @@ impl SourceFilter {
     }
 }
 
-fn column_value<'a>(hit: &'a Hit, column: &str, pref: &Value, scope: &Value) -> Option<&'a str> {
+pub(super) fn column_value<'a>(
+    hit: &'a Hit,
+    column: &str,
+    pref: &Value,
+    scope: &Value,
+) -> Option<&'a str> {
     let i = hit.headers.iter().position(|h| h == column)?;
     if !query::allows(hit, pref, scope, "", i) {
         return None;

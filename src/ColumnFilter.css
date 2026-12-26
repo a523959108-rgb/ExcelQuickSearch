@@ -1,0 +1,33 @@
+dialog:has(.column-filter){width:min(92vw,530px);max-height:94vh}
+.column-filter :is(.line,.cf-selected){gap:8px}
+.column-filter :is(.cf-controls,.cf-modes){flex-wrap:wrap;justify-content:space-between}
+.cf-modes small{margin-left:auto}
+.column-filter .buttons{margin-top:4px}
+.column-filter .cf-stats{font-variant-numeric:tabular-nums;background:var(--wash);padding:8px 12px;line-height:1.65;border-radius:7px}
+.column-filter .cf-stats div+div{color:var(--muted);font-size:12px;max-height:53px;overflow:auto}
+.cf-wait{padding:36px 0;text-align:center;color:var(--muted)}
+.cf-list{border:1px solid var(--line);border-radius:7px;overflow:auto;max-height:clamp(105px,calc(87vh - 409px),320px)}
+.cf-list label,.cf-list small{display:flex;min-height:32px;align-items:center;gap:9px;padding:4px 10px}
+.cf-list label+label{border-top:1px solid var(--line)}
+.cf-list label:hover{background:var(--hover)}
+.cf-list label:has(:checked){background:var(--soft);color:var(--green)}
+.cf-list input{flex-shrink:0}
+.cf-list span,.cf-selected span{min-width:0;text-overflow:ellipsis;overflow:hidden;white-space:pre}
+.cf-list em{font-style:normal;color:var(--muted)}
+.cf-list b{margin-left:auto;font-variant-numeric:tabular-nums;font-weight:500}
+.cf-selected{display:flex;flex-wrap:wrap;overflow:auto;max-height:85px}
+.cf-selected button{max-width:100%;height:28px}
+.cf-selected svg{flex-shrink:0}
+.column-filter .buttons{position:sticky;bottom:0;padding-top:4px;background:var(--base)}
+
+.cf-choose .cf-list{max-height:min(50vh,390px)}
+.cf-choose button{display:flex;justify-content:space-between;width:100%;max-width:100%;height:34px}
+.cf-choose small{flex-shrink:0}
+.cf-current{flex:none;min-width:0;background:var(--wash);padding:3px 14px;font-size:12px;border-top:1px solid var(--line)}
+.cf-current>button,.cf-rules button{height:26px;font-size:12px}
+.cf-rules{min-width:0;overflow:auto;scrollbar-width:thin}
+.cf-rules>.line{flex:none;border:1px solid var(--line);border-radius:6px;gap:0;background:var(--base)}
+.cf-rules button:first-child{max-width:min(370px,38vw)}
+.cf-rules small{max-width:120px;flex-shrink:2}
+.cf-rules .icon{width:24px}
+.sheet th[data-field]{scroll-margin-inline:134px 70px}

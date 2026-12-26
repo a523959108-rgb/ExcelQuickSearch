@@ -1,7 +1,6 @@
 dialog.wide:has(.alignment){width:97vw;max-width:97vw;max-height:96vh}
 .alignment{display:flex;flex-direction:column;gap:10px;height:calc(94vh - 93px);min-height:410px}
 .al-options,.al-grid{display:grid;grid-template-columns:minmax(0,1fr) 112px minmax(0,1fr);align-items:center}
-.al-options>svg{margin:auto;width:22px;height:22px}
 .al-options>div{min-width:0;display:grid;gap:8px}
 .al-options label,.al-options .line{height:32px}
 .al-options select{width:0;text-overflow:ellipsis}
@@ -13,7 +12,7 @@ dialog.wide:has(.alignment){width:97vw;max-width:97vw;max-height:96vh}
 .al-row{position:relative;min-width:100%;height:34px;background:var(--base);font-variant-numeric:tabular-nums}
 .al-row>span,.al-states>*{display:block;height:34px;line-height:34px;border-bottom:1px solid var(--line);background:inherit}
 .al-row>span{position:absolute;padding:0 9px;border-right:1px solid var(--line);top:0}
-.al-states{overflow:hidden;text-align:center;background:var(--wash);padding-bottom:24px;border-inline:1px solid var(--line);font-size:12px;font-variant-numeric:tabular-nums}
+.al-states{overflow:hidden;scroll-padding-top:34px;text-align:center;background:var(--wash);padding-bottom:24px;border-inline:1px solid var(--line);font-size:12px;font-variant-numeric:tabular-nums}
 .al-head,.al-states>b{position:sticky;z-index:4;top:0;background:var(--quiet);font-weight:600}
 .al-row .al-idx,.al-row .al-fix{position:sticky;display:inline-block;z-index:2;vertical-align:top}
 .al-idx{width:58px;left:0;color:var(--muted);font-size:12px;text-align:right}
@@ -31,3 +30,43 @@ dialog.wide:has(.alignment){width:97vw;max-width:97vw;max-height:96vh}
 .al-states span{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;cursor:help}
 .al-states small{font-size:11px;color:inherit}
 @media(max-height:760px){.alignment{gap:6px}}
+
+.al-options>.al-link{justify-items:center;grid-template-rows:32px 32px;align-items:center}
+.al-link>svg{width:22px;height:22px}
+.al-link button{height:30px;padding:0 9px;font-size:12px}
+.alignment .al-grid{min-height:112px}
+.al-verdicts{padding:3px 0;border-block:1px solid var(--line)}
+.al-verdicts b{color:var(--muted)}
+.al-verdicts small{margin-left:6px}
+.alignment .al-subjects{max-width:90%;font-weight:600;color:var(--green)}
+.al-states button{width:100%;border:0;border-bottom:1px solid var(--line);border-radius:0;padding:0 2px;cursor:pointer}
+.al-states button:focus-visible{outline-offset:-3px}
+.al-states button:hover:enabled{background:var(--soft);text-decoration:underline}
+.al-states .al-same{color:var(--green)}
+.al-states .al-bothBlank,.al-row em,.al-inspect em{color:var(--muted);font-style:normal;font-size:12px}
+.al-head>.al-checked{box-shadow:inset 0 -2px var(--green)}
+.al-states .al-different,.al-row .al-difference,.al-inspect .al-difference{color:#854708;background:#fff0cf}
+.al-states .al-different,.al-inspect .al-difference b,.al-row .al-difference em{font-weight:600;color:#854708}
+.al-row .al-difference{box-shadow:inset 3px 0 #c48026}
+:root[data-theme=dark] :is(.al-states .al-different,.al-row .al-difference,.al-inspect .al-difference){background:#543d1a;color:#ffe3a4}
+:root[data-theme=dark] :is(.al-row .al-difference em,.al-inspect .al-difference b){color:#ffe3a4}
+dialog.wide:has(.al-config,.al-inspect){width:min(94vw,680px)}
+.al-config .al-pair{display:grid;grid-template-columns:minmax(0,1fr) 20px minmax(0,1fr) 28px;align-items:center;gap:10px;padding:5px 3px}
+.al-config .al-pair>svg{color:var(--muted)}
+.al-config .al-pair>select{width:100%;text-overflow:ellipsis}
+.al-config .al-pairs{max-height:min(36vh,310px);overflow:auto;margin-bottom:10px}
+.al-config p,.al-inspect p{font-size:13px}
+.al-config .buttons,.al-inspect .buttons{margin-top:16px}
+.al-inspect .al-compare{display:grid;grid-template-columns:minmax(0,1fr) 60px minmax(0,1fr);gap:10px;align-items:center;padding:12px;border-block-start:1px solid var(--line)}
+.al-inspect .al-compare b{text-align:center;color:var(--muted)}
+.al-inspect .al-compare small{display:block;white-space:normal;overflow-wrap:anywhere;margin-bottom:3px}
+.al-inspect .al-compare span{white-space:pre-wrap;overflow-wrap:anywhere;user-select:text}
+@media(max-width:1120px){
+ .alignment .al-actions,.alignment .al-summary,.alignment .al-counts{gap:5px}
+ .alignment .al-actions>button,.alignment .al-summary>button,.alignment .al-counts>button{padding-inline:7px}
+ .alignment .al-actions>label{gap:5px}
+}
+@media(max-height:700px){
+ .alignment .al-verdicts{padding-block:1px}
+ .alignment .center{min-height:110px}
+}

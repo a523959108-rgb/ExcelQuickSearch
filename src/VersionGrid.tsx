@@ -3,24 +3,13 @@ import {createPortal} from "react-dom"
 import {History, RotateCcw} from "lucide-react"
 import {ColumnSizer, fitWidth, useColumnWidths} from "./ColumnSizer"
 import {num, type Source} from "./data"
+import type {VersionPage} from "../contracts/ipc"
+import {changeCount,returnedToFirst,valueView,versionDirectories,type VersionView} from "./versionFilters"
 import "./VersionGrid.css"
 
 export type VersionSource=Source & {modifiedMs:number;createdMs:number|null;range?:string;hidden?:boolean;memoryOnly?:boolean;locked?:boolean}
-type VersionStats={changedCells:number;added:number;removed:number}
-type VersionRow={
-  key:string
-  status:"same"|"changed"|"added"|"removed"|"ambiguous"
-  rowNumbers:(number|null)[]
-  cells:{count:number;values:(string|null)[]}[]
-}
-export type Coverage={total:number;duplicate:number;missing:number;pending:number}
-export type VersionPage={
-  coverage:Coverage[]
-  structure:{version:number;field:string;added:boolean}[]
-  revision:number;headers:string[];total:number
-  stats:VersionStats & {changes:number;ambiguous:number;byVersion:VersionStats[]}
-  rows:VersionRow[]
-}
+export type {VersionPage,VersionCoverage as Coverage} from "../contracts/ipc"
+type VersionRow=VersionPage["rows"][number]
 type Props={page:VersionPage;sources:VersionSource[];keys:string[];orderBy?:"created"|"modified"|"manual"}
 type Target={anchor:HTMLButtonElement;cell?:{row:VersionRow;column:number}}
 const labels={same:"未变",changed:"修改",added:"新增",removed:"删除",ambiguous:"待核对"}
@@ -35,8 +24,12 @@ const changed=(a:string|null,b:string|null)=>a!==null&&b!==null&&a!==b
 function RowState({row,sources}:{row:VersionRow;sources:VersionSource[]}){
   const i=row.status==="ambiguous"?row.rowNumbers.findIndex(n=>n!==null):-1
   const source=sources[i]
-  return <th scope="row" title={source?source.path+" · "+source.sheet+" · 第 "+row.rowNumbers[i]+" 行":row.key}>
-    <span className={"vg-state "+row.status}>{labels[row.status]}</span>
+  const moves=source?[]:row.rowNumbers.flatMap((n,j)=>{
+    if(!j||(n===null)===(row.rowNumbers[j-1]===null))return []
+    return ["V"+j+" → V"+(j+1)+(n===null?" 删除":" 新增")]
+  })
+  return <th scope="row" title={source?source.path+" · "+source.sheet+" · 第 "+row.rowNumbers[i]+" 行":[row.key,...moves].join("\n")}>
+    <span className={"vg-state "+row.status}>{moves.length&&row.status==="changed"?"有增删":labels[row.status]}</span>
     {source&&<small> V{i+1} · 第 {row.rowNumbers[i]} 行</small>}
   </th>
 }
@@ -56,6 +49,7 @@ function Timeline({page,sources,orderBy,target,id,keep,leave,close}:Omit<Props,"
   const placement=useRef<DOMRect>()
   const {anchor,cell}=target
   const values=cell?.row.cells[cell.column].values
+  const directories=useMemo(()=>versionDirectories(sources),[sources])
   const sortTime=(s:VersionSource)=>orderBy==="created"?time(s.createdMs)||time(s.modifiedMs):time(s.modifiedMs)
   const steps=sources.map((s,i)=>({s,i,stats:page.stats.byVersion[i]}))
     .filter(({i,stats})=>i>0&&(values?changed(values[i-1],values[i]):stats&&
@@ -117,10 +111,10 @@ function Timeline({page,sources,orderBy,target,id,keep,leave,close}:Omit<Props,"
       <small>按{order}排列 · 本机文件属性（本地时区）<br/>下载时间可能影响日期，实际在线编辑时刻未知</small>
     </div>
     <ol>{steps.map(({s,i,stats})=><li key={i}>
-      <div className="line"><b>V{i} → V{i+1}</b><small title={s.path+" · "+s.sheet+" · "+(s.range||s.block)}>{s.file} · {s.sheet}{cell?" · 第 "+cell.row.rowNumbers[i]+" 行":""}</small></div>
+      <div className="line"><b>V{i} → V{i+1}</b><small title={s.path+" · "+s.sheet+" · "+(s.range||s.block)}>{directories[i]&&directories[i]+"/"}{s.file} · {s.sheet}{cell?" · 第 "+cell.row.rowNumbers[i]+" 行":""}</small></div>
       {values&&cell?<div className="vg-values">
         <span>{valueText(values[i-1])}</span> → <strong>{valueText(values[i])}</strong>
-        {values[i]===values[0]&&<small> 已还原</small>}
+        {returnedToFirst(values,i)&&<small> 已还原</small>}
       </div>:<div>修改 {num(stats.changedCells)} 格 · 新增 {num(stats.added)} 行 · 删除 {num(stats.removed)} 行
         {page.structure.filter(v=>v.version===i).map(v=><div key={v.field}>{v.added?"新增字段":"删除字段"} · {v.field}</div>)}</div>}
       <div className="vg-dates">
@@ -198,8 +192,8 @@ const VersionBody=memo(function VersionBody({page,sources,columns,orderBy}:Omit<
         const cell=row.cells[index]
         const label=cellLabel(cell)
         const missing=cell.values.at(-1)===null&&row.status!=="ambiguous"&&cell.values.some(v=>v!=null)
-        return <td key={index} data-heat={heat(cell.count)} className={missing?"vg-past":""}>
-          {cell.count>0?<button type="button" aria-label={row.key+" "+name+" "+(missing?"最新版缺失，历史值 ":"")+label+" 修改 "+cell.count+" 次"} {...trigger({row,column:index})}>
+        return <td key={index} data-heat={cell.excluded?0:heat(cell.count)} className={missing?"vg-past":""}>
+          {cell.count>0?<button type="button" className={cell.excluded?"vg-excluded":undefined} aria-label={row.key+" "+name+" "+(missing?"最新版缺失，历史值 ":"")+label+" 修改 "+cell.count+" 次"+(cell.excluded?"，未命中筛选":"")} {...trigger({row,column:index})}>
             <span className="clip">{label}</span><b>{num(cell.count)} 次</b>
           </button>:<span className="clip" title={missing?"最新版缺失 · "+label:label}>{label}</span>}
         </td>
@@ -209,10 +203,20 @@ const VersionBody=memo(function VersionBody({page,sources,columns,orderBy}:Omit<
   </>
 })
 
-export function VersionGrid({page,sources,keys,orderBy="created"}:Props){
+export function VersionGrid({page,sources,keys,orderBy="created",view="all",field,chooseField}:Props&{
+  view?:VersionView;field?:string;chooseField?:(field?:string)=>void
+}){
   const [widths,setWidth,resetWidths]=useColumnWidths("versions",page.headers)
-  const columns=useMemo(()=>page.headers.map((name,index)=>({name,index,key:keys.includes(name)}))
-    .sort((a,b)=>Number(b.key)-Number(a.key)),[page.headers,keys])
+  const changes=useMemo(()=>new Map((page.fieldChanges??[]).map(item=>[item.column,item])),[page.fieldChanges])
+  const columns=useMemo(()=>{
+    const active=(index:number)=>{
+      if(field)return field===page.headers[index]
+      const item=changes.get(index)
+      return valueView(view)&&!!item&&changeCount(item,view)>0
+    }
+    return page.headers.map((name,index)=>({name,index,key:keys.includes(name),active:active(index)}))
+      .sort((a,b)=>Number(b.key)-Number(a.key)||Number(b.active)-Number(a.active))
+  },[page.headers,keys,view,field,changes])
   const scroller=useRef<HTMLDivElement>(null)
   const [draft,preview]=useState<{name:string;w:number}>()
   const statusWidth=page.stats.ambiguous?178:78
@@ -233,7 +237,8 @@ export function VersionGrid({page,sources,keys,orderBy="created"}:Props){
       const cell=row.cells[index]
       return cellLabel(cell)+(cell.count?"　 "+num(cell.count)+" 次":"")
     })
-    resize(name,fitWidth(name,values,32))
+    const stats=changes.get(index)
+    resize(name,fitWidth(name+(stats?"　 "+num(stats.changedCells)+" 格":""),values,32))
   }
   return <div className="version-grid">
     <div className="vg-bar line">
@@ -245,10 +250,18 @@ export function VersionGrid({page,sources,keys,orderBy="created"}:Props){
     <div ref={scroller} className="vg-scroll">
       {!page.rows.length?<p className="center">{!page.rows.length&&page.structure.length&&!(page.stats.changedCells||page.stats.added||page.stats.removed||page.stats.ambiguous)?"仅结构有变化。悬停或聚焦工作表名查看增删字段。":"当前条件下没有记录"}</p>:<table aria-label="版本差异" style={{width:total}}>
         <colgroup><col style={{width:statusWidth}}/>{columns.map(c=><col key={c.index} style={{width:width(c.name)}}/>)}</colgroup>
-        <thead><tr><th>状态</th>{columns.map(c=>
-          <th scope="col" key={c.index} title={c.name} className={c.key?"accent":""}>{c.name}
+        <thead><tr><th>状态</th>{columns.map(c=>{
+          const summary=changes.get(c.index)
+          const title=summary?c.name+" · 全表 "+num(summary.changedCells)+" 格，修改 "+num(summary.changes)+" 次，首尾值不同 "+num(summary.net)+" 格，曾还原 "+num(summary.restored)+" 格":c.name
+          return <th scope="col" key={c.index} title={title} className={c.active?"vg-selected":c.key?"accent":""}>
+            {summary&&chooseField?<button type="button" className="vg-field-count" aria-pressed={field===c.name}
+              aria-label={(field===c.name?"取消筛选":"筛选")+c.name+"的修改，"+num(summary.changedCells)+" 格"}
+              title={title+(field===c.name?"。点击取消此字段筛选。":"。点击筛选此字段。")}
+              onClick={()=>chooseField(field===c.name?undefined:c.name)}>
+              <span className="clip">{c.name}</span><b>{num(summary.changedCells)} 格</b>
+            </button>:c.name}
             <ColumnSizer name={c.name} width={width(c.name)} onChange={w=>resize(c.name,w)} onPreview={w=>preview(w===undefined?undefined:{name:c.name,w})} onFit={()=>fit(c)}/>
-          </th>)}</tr></thead>
+          </th>})}</tr></thead>
         <VersionBody page={page} sources={sources} columns={columns} orderBy={orderBy}/>
       </table>}
     </div>

@@ -11,7 +11,7 @@ import type {OpenSplitSource} from './SplitSource'
 
 const SplitDesk=lazy(()=>import('./SplitDesk').then(m=>({default:m.SplitDesk})))
 const modeKey='eqs.lastDesk'
-export function Desktops({children,addSource}:{children:ReactNode;addSource?:OpenSplitSource}){
+export function Desktops({children,addSource,folders}:{folders:string[];children:ReactNode;addSource?:OpenSplitSource}){
  const [splitting,setMode]=useState(()=>localStorage.getItem(modeKey)==='split')
  const [started,start]=useState({query:!splitting,split:splitting})
  const [lookup,show]=useState(false)
@@ -40,7 +40,7 @@ export function Desktops({children,addSource}:{children:ReactNode;addSource?:Ope
    <BetaUpdates working={!!working}/>
   </nav>
   <div ref={query} hidden={splitting} className="query-host">{started.query&&children}</div>
-  <div hidden={!splitting} className="split-host">{started.split&&<Suspense fallback={<div className="center"><LoaderCircle className="spin"/>正在加载拆分工作台</div>}><SplitDesk/></Suspense>}</div>
+  <div hidden={!splitting} className="split-host">{started.split&&<Suspense fallback={<div className="center"><LoaderCircle className="spin"/>正在加载拆分工作台</div>}><SplitDesk folders={folders}/></Suspense>}</div>
   {lookup&&<ReadWarehouse addSource={addSource} close={()=>show(false)} initial={query.current?.querySelector<HTMLInputElement>('input[aria-label="搜索表格"]')?.value||''}/>}
  </>
 }

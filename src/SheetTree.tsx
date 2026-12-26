@@ -1,6 +1,7 @@
 import {useMemo, useRef, useState} from "react"
 import {useVirtualizer} from "@tanstack/react-virtual"
-import {ChevronDown, ChevronsDownUp, ChevronsUpDown, Database, FileSpreadsheet, Folder, PanelLeftClose, Search, X} from "lucide-react"
+import {ChevronDown, ChevronsDownUp, ChevronsUpDown, Database, FileSpreadsheet, Folder, PanelLeftClose, RotateCw, Search, X} from "lucide-react"
+import {rereadHint,type RereadTarget} from "./rereadFile"
 import {basename, isSplitSource, splitStamp, num, type Page, type Query, type SheetRef, type Source} from "./data"
 import "./SheetTree.css"
 
@@ -10,6 +11,9 @@ type Props = {
   query: Query
   apply: (q: Query) => void
   close: () => void
+  reread?: (target:RereadTarget) => void
+  readingFile?: number
+  rereadDisabled?: boolean
 }
 type Sheet = SheetRef & {key: string; rows: number; blocks: Set<string>}
 type Book = {splitSource:boolean; lastScanMs?:number; file: string; path: string; workspaceId: number; sheets: Map<string, Sheet>}
@@ -68,7 +72,7 @@ function foldersOf(catalog: Source[]) {
   return {folders,size}
 }
 
-export function SheetTree({catalog,page,query,apply,close}: Props) {
+export function SheetTree({catalog,page,query,apply,close,reread,readingFile,rereadDisabled}: Props) {
   const {folders,size} = useMemo(()=>foldersOf(catalog),[catalog])
   const [filter,setFilter] = useState("")
   const [folded,fold] = useState<Set<number|string>>(new Set())
@@ -151,6 +155,11 @@ export function SheetTree({catalog,page,query,apply,close}: Props) {
       <button className="bare grow" aria-expanded={!folded.has(fileId)} title={book.splitSource?bookHint(book):book.path+" · "+num(all.length)+" 张工作表"} onClick={()=>flip(fileId)}>
         <ChevronDown className={folded.has(fileId)?"closed":""}/>{book.splitSource?<Database className="accent"/>:<FileSpreadsheet className="accent"/>}<span className="grow clip">{book.file}</span>
       </button>
+      {reread&&!book.splitSource&&<button className="icon st-reread" disabled={rereadDisabled||readingFile!==undefined}
+        title={book.path+"\n"+rereadHint} aria-label={"重新读取 "+book.path} aria-busy={readingFile===fileId}
+        onClick={()=>reread({id:fileId,file:book.file,splitSource:book.splitSource})}>
+        <RotateCw className={readingFile===fileId?"spin":""}/>
+      </button>}
     </div>
   }
   function search(value:string) {

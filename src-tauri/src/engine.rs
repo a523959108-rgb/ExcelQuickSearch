@@ -158,8 +158,11 @@ fn summary(c: &Connection) -> Fallible<Stats> {
     let rows = c.query_row("SELECT COALESCE(sum((SELECT count(*) FROM rows r WHERE r.sheet_id=s.id)),0)
         FROM workspaces w JOIN files f ON w.id=f.workspace_id JOIN sheets s ON s.version_id=f.active_version_id
         WHERE w.enabled=1 AND f.state NOT IN('missing','protected')", [], |r| r.get(0))?;
-    let mut q=c.prepare("SELECT root_path,error_msg FROM workspaces WHERE error_msg IS NOT NULL
-         UNION ALL SELECT file_path,error_msg FROM files WHERE error_msg IS NOT NULL AND state!='missing'")?;
+    let mut q = c.prepare(
+        "SELECT root_path,error_msg FROM workspaces WHERE error_msg IS NOT NULL
+         UNION ALL SELECT file_path,error_msg FROM files WHERE error_msg IS NOT NULL
+         AND (state!='missing' OR last_attempt_ms>=missing_since_ms)",
+    )?;
     let issues = q
         .query_map([], |r| {
             Ok(format!(
@@ -375,7 +378,12 @@ fn ingest(
                 "DELETE FROM file_versions WHERE file_id=?1 AND state='staging'",
                 [id],
             )?;
-            tx.execute("UPDATE files SET state='pending' WHERE id=?1", [id])?;
+            // A deleted file may retain its old version for history. Keep it
+            // out of active_rows until a replacement is published successfully.
+            tx.execute(
+                "UPDATE files SET state='pending' WHERE id=?1 AND state!='missing'",
+                [id],
+            )?;
             tx.execute("INSERT INTO file_versions(file_id,state,mtime_ns,size_bytes,rules_revision,built_ms) VALUES(?1,'staging',?2,?3,2,?4)",params![id,mtime,size,now()])?;
             let v = tx.last_insert_rowid();
             bump(&tx)?;
@@ -554,11 +562,18 @@ fn fail(c: &mut Connection, id: i64, message: &str) -> Fallible<()> {
     } else {
         "error"
     };
-    tx.execute("UPDATE files SET state=?1,error_msg=?2,last_attempt_ms=?3,
-        active_version_id=CASE WHEN ?1='protected' THEN NULL ELSE active_version_id END WHERE id=?4",params![state,message,now(),id])?;
-    tx.execute(
+    let staged = tx.execute(
         "DELETE FROM file_versions WHERE file_id=?1 AND state='staging'",
         [id],
+    )? > 0;
+    // A failed stat on an absent file is not a new header problem. A staged
+    // replacement reached the parser and can be repaired in the header editor.
+    tx.execute(
+        "UPDATE files SET state=CASE WHEN state='missing' AND ?1='error' THEN 'missing' ELSE ?1 END,
+         error_msg=CASE WHEN state='missing' AND ?1='error' AND NOT ?5 THEN NULL ELSE ?2 END,
+         last_attempt_ms=?3,
+         active_version_id=CASE WHEN ?1='protected' THEN NULL ELSE active_version_id END WHERE id=?4",
+        params![state, message, now(), id, staged],
     )?;
     bump(&tx)?;
     tx.commit()?;
@@ -654,17 +669,29 @@ fn scan_inner(
         let tx = c.transaction()?;
         if failure.is_none() {
             let mut q = tx.prepare(
-                "SELECT id,path_key FROM files WHERE workspace_id=?1 AND state!='missing'",
+                "SELECT id,path_key,state='missing' FROM files WHERE workspace_id=?1
+                 AND (state!='missing' OR (error_msg IS NOT NULL AND last_attempt_ms>=missing_since_ms))",
             )?;
             let known = q
                 .query_map([w.id], |r| {
-                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, bool>(2)?,
+                    ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            for (id, k) in known {
+            for (id, k, missing) in known {
                 if !seen.contains(&k) {
+                    if missing {
+                        // Only the failed replacement disappeared. Preserve the
+                        // original history and its original deletion date.
+                        tx.execute("UPDATE files SET error_msg=NULL WHERE id=?1", [id])?;
+                        bump(&tx)?;
+                        continue;
+                    }
                     tx.execute(
-                        "UPDATE files SET state='missing',missing_since_ms=?1 WHERE id=?2",
+                        "UPDATE files SET state='missing',missing_since_ms=?1,error_msg=NULL WHERE id=?2",
                         params![now(), id],
                     )?;
                     if !yes(&pref["keepHistory"]) {
@@ -774,11 +801,24 @@ pub fn pin(db: &Path, row_id: i64) -> Res<()> {
 pub fn unpin(db: &Path, pin_id: i64) -> Res<()> {
     command(db, "delete", json!({"kind":"pin","ids":[pin_id]})).map(|_| ())
 }
+pub(crate) fn visit_alignment(
+    db: &Path,
+    args: &Value,
+    limit: usize,
+    visit: &mut dyn FnMut(Hit) -> Res<()>,
+) -> Res<usize> {
+    let mut c = open(db).map_err(err)?;
+    let tx = c.transaction().map_err(err)?;
+    result::visit_alignment(&tx, args, limit, visit).map_err(err)
+}
 pub fn visit_selected(
     db: &Path,
     args: &Value,
     visit: &mut dyn FnMut(Hit) -> Result<(), String>,
 ) -> Res<()> {
+    if let Some(a) = args.get("alignment") {
+        return visit_alignment(db, a, usize::MAX, visit).map(|_| ());
+    }
     let mut c = open(db).map_err(err)?;
     let tx = c.transaction().map_err(err)?;
     let (_, hits) = result::run_with(&tx, args, "select", Some(visit)).map_err(err)?;
@@ -849,7 +889,8 @@ fn exec(db: &Path, op: &str, args: &Value) -> Fallible<Value> {
         "get" | "set" | "workspaces" | "catalog" | "retry" | "toggle" | "rules" | "keys"
         | "preview" | "review" => manage::dispatch(&mut c, op, args),
         "redis" => redis_cache::control(db, args),
-        "search" | "lookup_values" | "batch" | "ids" | "select" | "summarize" => {
+        "search" | "lookup_values" | "profile_values" | "batch" | "ids" | "select"
+        | "summarize" => {
             // Snapshot the generation before opening the read transaction, so an
             // in-flight search cannot repopulate a cache cleared by a pin edit.
             let generation = (op == "search")

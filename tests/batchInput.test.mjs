@@ -34,3 +34,47 @@ test("按序回填检查匹配列和回填列，列名模糊独立支持别名",
  assert.match(match(true,["负责人","负责人"]).returnError,/重名/)
  assert.deepEqual(inspectBatchColumns(catalog,[{name:"客户",columns:["客户编码"]}],"客户",false,[]).matched,["客户编码"])
 })
+
+import {encodeFields,readFields} from "../src/batchInput.ts"
+import {reviewTable,reviewRows} from "../src/batchReview.ts"
+test("按序回填仅显式跳过首行表头，按 Excel 逻辑位置处理缺列、换行、重复和空行",()=>{
+ const raw='\ufeff"客户\r\n序号"\t客户编码\r\n1\t001234\r\n2\t"零,一"\r\n3\r\n4\t\r\n5\t0\r\n6\t001234\r\n'
+ const opts={...options,column:"2",commas:true}
+ const parsed=parseBatch(raw,{...opts,header:true})
+ assert.deepEqual(parsed.entries,["001234","零,一","","","0","001234"])
+ assert.deepEqual(parsed.first,["客户\n序号","客户编码"])
+ assert.equal(parsed.samples[1],"001234")
+ assert.deepEqual(parseBatch(raw,opts).entries,["客户编码",...parsed.entries])
+ assert.deepEqual(parseBatch("编号\t名称\n",{...opts,header:true}).entries,[])
+ assert.deepEqual(parseBatch("A，B\n合同号，C",{...opts,column:"",fill:false,header:true}).entries,["合同号","C"])
+})
+test("回填列选单保留含逗号、分号、双引号、空格的列名，仅列出匹配表中可用字段",()=>{
+ const fields=["金额，元",'客户"英文"名',"负责人;主","回填 来源","0"]
+ assert.deepEqual(readFields(encodeFields(fields)),{fields,error:""})
+ assert.match(readFields('客户名,"金额').error,/引号未闭合/)
+ const catalog=[{headers:["代码",...fields]},{headers:["编号","不相关列"]},{headers:["代码","金额，元"]}]
+ const result=inspectBatchColumns(catalog,[],"代码",true,fields)
+ assert.equal(result.tables,2)
+ assert.deepEqual(result.options,["代码",...fields])
+ assert.equal(result.returnError,"")
+ assert.match(inspectBatchColumns(catalog,[],"代码",true,["0","０"]).returnError,/重名/)
+})
+test("核对异常与重复项独立计数，筛选保留原序号，整列复制保留每个空位",()=>{
+ const rows=["many","one","blank","one","none","many","one"].map((status,i)=>({
+  raw:["001","002","","003","004","001","002"][i],inputRow:i+1,status,duplicate:i>=5,
+  note:i===3?"金额（空值）":"",count:status==="many"?2:status==="one"?1:0,
+  output:status==="one"?["0001",i===3?"":"0"]:[],matched:status==="one"?"客户编码":""
+ }))
+ const groups=reviewRows(rows)
+ const ids=k=>groups[k].map(r=>r.inputRow)
+ assert.deepEqual(ids("review"),[1,3,4,5,6])
+ assert.deepEqual(ids("duplicate"),[6,7])
+ assert.deepEqual(ids("many"),[1,6])
+ assert.deepEqual(ids("incomplete"),[4])
+ assert.deepEqual(ids("ok"),[2,7])
+ const labels=["合同号","金额"]
+ const table=reviewTable([],groups.review,labels)
+ assert.deepEqual(table.rows.map(x=>x[0]),["1","3","4","5","6"])
+ assert.deepEqual(table.rows[2],["4","003","唯一命中","1","0001","","否","客户编码","金额（空值）"])
+ assert.deepEqual(reviewTable([],groups.all,labels,true),{headers:labels,rows:[["",""],["0001","0"],["",""],["0001",""],["",""],["",""],["0001","0"]]})
+})

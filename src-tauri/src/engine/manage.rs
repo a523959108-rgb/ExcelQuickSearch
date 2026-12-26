@@ -1,5 +1,7 @@
 //! Per-database workspace configuration. Rule changes publish with their replacement version.
 use super::*;
+#[cfg(test)]
+mod retry_tests;
 
 pub(super) fn prefs(c: &Connection) -> Fallible<Value> {
     let (db, rev) = revision(c, &Value::Null)?;
@@ -238,7 +240,8 @@ fn workspaces(c: &Connection, catalog: bool) -> Fallible<Value> {
     let mut flat = vec![];
     let mut wr=c.prepare("SELECT id,root_path,enabled,state,ifnull(last_scan_ms,0),ifnull(error_msg,''),path_key GLOB 'eqs:split:*' FROM workspaces ORDER BY id")?;
     let mut rows = wr.query([])?;
-    let mut fq=c.prepare("SELECT f.id,f.file_name,f.file_path,f.path_key,f.state,ifnull(f.error_msg,''),ifnull(v.built_ms,0),
+    let mut fq=c.prepare("SELECT f.id,f.file_name,f.file_path,f.path_key,f.state,
+        CASE WHEN f.state!='missing' OR f.last_attempt_ms>=f.missing_since_ms THEN ifnull(f.error_msg,'') ELSE '' END,ifnull(v.built_ms,0),
         coalesce(f.active_version_id,0) FROM files f LEFT JOIN file_versions v ON f.active_version_id=v.id WHERE workspace_id=?1 ORDER BY f.file_path")?;
     let mut sq=c.prepare("SELECT s.sheet_name,s.block_key,s.headers_json,s.first_column_num,s.last_column_num,s.last_row_num,s.header_row_num,s.header_depth,s.key_columns_json,s.meta_json,(SELECT COUNT(*) FROM rows WHERE sheet_id=s.id) FROM sheets s WHERE version_id=?1 ORDER BY s.id")?;
     while let Some(w) = rows.next()? {

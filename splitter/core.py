@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import threading
 import uuid
 from collections import defaultdict
@@ -45,7 +46,7 @@ def safe_filename(value: object, fallback: str) -> str:
         text = fallback
     if text.split(".", 1)[0].rstrip().upper() in RESERVED_FILENAMES:
         text = f"_{text}"
-    return text[:120]
+    return text[:120].rstrip(". ")
 
 
 def saved_group_matches(path: Path, owner: str) -> bool:
@@ -58,7 +59,14 @@ def saved_group_matches(path: Path, owner: str) -> bool:
     return any(prop.get("name") == EXPORT_OWNER and prop.findtext("{*}lpwstr") == owner for prop in props)
 
 
-def save_group_workbook(workbook, directory: Path, group: tuple[str, str, str], part: int) -> Path:
+def source_paths(rows: Iterable[tuple[str]]) -> set[Path]:
+    # Older tasks may have no source records. Do not open historical source
+    # paths here: an offline or moved library may refer to remote shares.
+    return {Path(os.path.abspath(path)) for (path,) in rows if path}
+
+
+def save_group_workbook(workbook, directory: Path, group: tuple[str, str, str], part: int,
+                        *, sources: set[Path] | None = None) -> Path:
     """Replace only an earlier export of this same group and part."""
     identity = json.dumps([*group, part], ensure_ascii=True).encode("ascii")
     owner = hashlib.sha256(identity).hexdigest()
@@ -69,20 +77,30 @@ def save_group_workbook(workbook, directory: Path, group: tuple[str, str, str], 
         temporary = Path(tmp.name)
     try:
         workbook.save(temporary)
-        candidate = directory / f"{stem}.xlsx"
+        # Worker imports store resolved paths. Check the selected spelling too
+        # for earlier libraries, and reserve the input name even if now absent.
+        parents = {Path(os.path.abspath(directory)), directory.resolve()} if sources else ()
         attempt = 0
         while True:
+            suffix = f"~{owner[:12]}" if attempt else ""
+            if attempt > 1:
+                suffix += f"-{attempt}"
+            attempt += 1
+            candidate = directory / f"{stem}{suffix}.xlsx"
+            if sources and any(parent / candidate.name in sources for parent in parents):
+                continue
             # Reserve a new path exclusively. Never overwrite an unmarked
             # workbook or a different customer's file, even on a later run.
             try:
                 candidate.touch(exist_ok=False)
             except FileExistsError:
-                if saved_group_matches(candidate, owner):
+                # A link may be an alternate name of an imported original.
+                # Leave all links intact, regardless of the saved group tag.
+                existing = candidate.lstat()
+                if (stat.S_ISREG(existing.st_mode) and existing.st_nlink == 1
+                        and saved_group_matches(candidate, owner)):
                     temporary.replace(candidate)
                     return candidate
-                attempt += 1
-                counter = "" if attempt == 1 else f"-{attempt}"
-                candidate = directory / f"{stem}~{owner[:12]}{counter}.xlsx"
                 continue
             try:
                 temporary.replace(candidate)
@@ -255,7 +273,7 @@ class ImportStore:
                     header_values = next(ws.iter_rows(min_row=header_row, max_row=header_row, values_only=True))
                     columns = sheet_columns(header_values)
                     headers = list(columns)
-                    put(("file", file_index, path.name, str(path), ws.title, header_row, columns))
+                    put(("file", file_index, path.name, str(path.resolve()), ws.title, header_row, columns))
                     row_batch: list[tuple[int, str]] = []
                     for row_number, row in enumerate(ws.iter_rows(min_row=header_row + 1, values_only=True), start=header_row + 1):
                         if cancel_event and cancel_event.is_set():
@@ -420,6 +438,9 @@ def parse_date_folder(value: object, fallback: str) -> str:
 
 def _date_part(value: object) -> int | None:
     """Convert a year/month/day cell to an integer without accepting junk."""
+    # True is an int in Python, but is never a valid date part in Excel.
+    if isinstance(value, bool):
+        return None
     if isinstance(value, int):
         return value if 0 < value <= 9999 else None
     try:
@@ -551,7 +572,7 @@ def export_task(
         folder_date, region, _ = key
         target_dir = root / safe_filename(folder_date, default_date) / safe_filename(region, "未分区")
         target_dir.mkdir(parents=True, exist_ok=True)
-        target_file = save_group_workbook(current_workbook, target_dir, key, current_part)
+        target_file = save_group_workbook(current_workbook, target_dir, key, current_part, sources=sources)
         output_count += 1
         if progress:
             progress(f"已生成 {target_file}")
@@ -572,6 +593,7 @@ def export_task(
 
     with store._lock:
         connection = store.connection
+        sources = source_paths(connection.execute("SELECT DISTINCT file_path FROM source_file"))
         connection.execute("DROP TABLE IF EXISTS temp.export_bucket")
         connection.execute("CREATE TEMP TABLE export_bucket (row_id INTEGER PRIMARY KEY, folder_date TEXT NOT NULL, region TEXT NOT NULL, customer TEXT NOT NULL)")
         for row_id, row in store.iter_rows_with_ids(task_id):

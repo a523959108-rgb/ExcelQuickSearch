@@ -24,6 +24,8 @@ export function useSheetEdges(ref:RefObject<HTMLDivElement>,disabled:boolean,top
    reset()
    if(el.scrollLeft+el.clientWidth<el.scrollWidth-1)el.dataset.more="right"
    else delete el.dataset.more
+   if(el.scrollLeft>1)el.dataset.prev="left"
+   else delete el.dataset.prev
    for(const {index,box} of edges){
     const available=Math.max(0,Math.floor(Math.min(r,box.right)-Math.max(l,box.left)))
     const clipped=box.left<l-1
@@ -71,7 +73,7 @@ export function useSheetEdges(ref:RefObject<HTMLDivElement>,disabled:boolean,top
   document.addEventListener("scroll",hide,true)
   update()
   return ()=>{
-   cancelAnimationFrame(frame);obs.disconnect();reset();hide();delete el.dataset.more
+   cancelAnimationFrame(frame);obs.disconnect();reset();hide();delete el.dataset.more;delete el.dataset.prev
    el.removeEventListener("scroll",request);el.removeEventListener("focusin",show);el.removeEventListener("focusout",hide)
    el.removeEventListener("mouseover",show);el.removeEventListener("mouseout",hide)
    document.removeEventListener("scroll",hide,true)

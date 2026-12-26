@@ -6,7 +6,8 @@ from tempfile import TemporaryFile
 
 from openpyxl.cell.text import Text
 from openpyxl.reader.excel import ExcelReader, SHARED_STRINGS
-from openpyxl.worksheet._reader import FORMULA_TAG, ROW_TAG, WorkSheetParser
+from openpyxl.utils.cell import coordinate_to_tuple
+from openpyxl.worksheet._reader import FORMULA_TAG, INLINE_STRING, ROW_TAG, WorkSheetParser
 from openpyxl.xml.constants import SHEET_MAIN_NS
 from openpyxl.xml.functions import iterparse
 
@@ -15,6 +16,7 @@ from core import ExportCancelled
 # Use the uncompressed size, not the often tiny ZIP member size.
 MEMORY_STRINGS_LIMIT = 4 * 1024 * 1024
 STRING_TAG = f"{{{SHEET_MAIN_NS}}}si"
+TEXT_TAG = f"{{{SHEET_MAIN_NS}}}t"
 OFFSET = Struct("<Q")
 BOUNDS = Struct("<QQ")
 
@@ -57,7 +59,8 @@ class _DiskStrings:
         for node in _records(source, STRING_TAG, event):
             # Match openpyxl.reader.strings.read_string_table, including
             # rich text runs and Excel's escape for a literal underscore.
-            text = Text.from_tree(node).content.replace("x005F_", "")
+            text = ((node[0].text or "") if len(node) == 1 and node[0].tag == TEXT_TAG
+                    else Text.from_tree(node).content).replace("x005F_", "")
             self.data.write(text.encode("utf-8"))
             self.offsets.write(OFFSET.pack(self.data.tell()))
             self.count += 1
@@ -111,6 +114,19 @@ class CachedValueParser(WorkSheetParser):
     """Read a cached result and its formula marker in the same XML pass."""
 
     def parse_cell(self, element):
+        # Plain <is><t>…</t></is> is by far the commonest cell in wide
+        # workbooks. Read its text directly in both passes. Leave rich text,
+        # formulas (including missing caches) and typed cells to openpyxl.
+        if (element.get("t") == "inlineStr" and len(element) == 1 and element[0].tag == INLINE_STRING
+                and len(element[0]) == 1 and element[0][0].tag == TEXT_TAG):
+            coordinate = element.get("r")
+            if coordinate:
+                row, self.col_counter = coordinate_to_tuple(coordinate)
+            else:
+                row = self.row_counter
+                self.col_counter += 1
+            return dict(row=row, column=self.col_counter, value=element[0][0].text or "",
+                        data_type="s", style_id=int(element.get("s", 0)))
         cell = super().parse_cell(element)
         if cell["value"] is None and element.find(FORMULA_TAG) is not None:
             if element.get("t") == "str":

@@ -1,4 +1,4 @@
-//! Write all adjacent transitions directly from the comparison pass. No paging
+//! Write selected adjacent transitions directly from the comparison pass. No paging
 //! through the webview and no second in-memory copy of the difference set.
 use super::*;
 use rust_xlsxwriter::{Format, Workbook};
@@ -19,7 +19,7 @@ impl Report {
         let style = Format::new().set_bold().set_background_color(0xe1f2ef);
         for (j, header) in fields.iter().enumerate() {
             let width = match *header {
-                "完整路径" | "原行数据" | "原表列顺序" => 54.0,
+                "完整路径" | "原行数据" | "原表列顺序" | "筛选范围" => 54.0,
                 _ => 23.0,
             };
             ws.set_column_width(j as u16, width)?;
@@ -33,18 +33,14 @@ impl Report {
         sources: &[Source],
         headers: &[String],
         changes: &[Structure],
+        scope: Option<&str>,
     ) -> Fallible<()> {
-        self.add_sheet(
-            "版本来源",
-            &[
-                "版本",
-                "完整路径",
-                "工作表",
-                "表块",
-                "对应主字段",
-                "原表列顺序",
-            ],
-        )?;
+        let mut fields = vec!["版本", "完整路径", "工作表", "表块", "对应主字段"];
+        if scope.is_some() {
+            fields.push("筛选范围");
+        }
+        fields.push("原表列顺序");
+        self.add_sheet("版本来源", &fields)?;
         self.add_sheet(
             "字段修改",
             &[
@@ -109,18 +105,22 @@ impl Report {
             } else {
                 actual.join(" + ")
             };
-            self.push(
-                0,
-                &[
-                    &name,
-                    path,
-                    text(&spec["sheet"]),
-                    text(&spec["block"]),
-                    &fields,
-                    &serde_json::to_string(&original)?,
-                ],
-            )?;
+            let original = serde_json::to_string(&original)?;
+            let mut row = vec![
+                name.as_str(),
+                path,
+                text(&spec["sheet"]),
+                text(&spec["block"]),
+                &fields,
+            ];
+            row.extend(scope);
+            row.push(&original);
+            self.push(0, &row)?;
             self.versions.push(name);
+        }
+        // Schema changes have no row or value to match against.
+        if scope.is_some() {
+            return Ok(());
         }
         for item in changes {
             let i = item.version;
@@ -260,6 +260,12 @@ pub(crate) fn export(
     if !args["dbId"].is_string() || !args["revision"].is_i64() {
         return Err("请先完成版本对比".into());
     }
+    if !args["exportScope"].is_null()
+        && args["exportScope"] != "all"
+        && args["exportScope"] != "filtered"
+    {
+        return Err("请选择导出全部差异或筛选差异".into());
+    }
     let task = ticket();
     let mut book = Report::default();
     {
@@ -268,8 +274,16 @@ pub(crate) fn export(
         compare(&tx, args, task, Some(&mut book)).map_err(err)?;
     }
     check_export()?;
+    if args["exportScope"] == "filtered" && book.counts[1..].iter().all(|n| *n == 0) {
+        return Err("当前筛选没有可导出的差异或待核对记录".into());
+    }
     let mut tmp = NamedTempFile::new_in(path.parent().ok_or("请选择保存目录")?).map_err(err)?;
-    for (i, columns) in [6, 9, 8, 4, 6].into_iter().enumerate() {
+    let metadata_columns = if args["exportScope"] == "filtered" {
+        7
+    } else {
+        6
+    };
+    for (i, columns) in [metadata_columns, 9, 8, 4, 6].into_iter().enumerate() {
         if book.counts[i] > 0 {
             book.book
                 .worksheet_from_index(i)

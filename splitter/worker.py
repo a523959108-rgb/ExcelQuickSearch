@@ -1,29 +1,35 @@
 """One local split operation per process. The query viewer has no write path."""
 from __future__ import annotations
 
+import csv
 import hashlib
 import json
 import os
 import sqlite3
+import stat
 import sys
 import tempfile
 import threading
+import uuid
 from contextlib import closing, nullcontext
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 import duckdb
 import core
-from warehouse import Warehouse, cancelled
+from warehouse import Warehouse, cancelled, file_revision
 
 PLAN = {"db", "selected", "customer", "region", "regionConfig", "start", "end", "names", "output"}
 SOURCE_BYTES = 2 * 1024 * 1024
+EXCEL_JOBS = {"import", "import_preview", "import_checked"}
 REQUESTS = {
     "config": {"customerConfig", "regionConfig"},
     "create": {"db"},
     "info": {"db"},
     "checkpoint": {"db"},
     "import": {"db", "files"},
+    "import_preview": {"db", "files"},
+    "import_checked": {"db", "files", "stamp"},
     "migrate": {"db", "path"},
     "preview": PLAN,
     "export": PLAN | {"stamp"},
@@ -34,7 +40,12 @@ REQUESTS = {
 
 def validate(op, args):
     # No operation accepts row payloads, a search index or a working directory.
-    if op not in REQUESTS or not isinstance(args, dict) or args.keys() != REQUESTS[op]:
+    if op not in REQUESTS or not isinstance(args, dict):
+        raise ValueError("拆分请求类型或参数不正确，请重试。")
+    fields = REQUESTS[op]
+    if op in {"preview", "export"} and "separate" in args:
+        fields = fields | {"separate"}
+    if args.keys() != fields:
         raise ValueError("拆分请求类型或参数不正确，请重试。")
     for key, value in args.items():
         if key in ("files", "names", "selected"):
@@ -43,10 +54,15 @@ def validate(op, args):
         elif key in ("offset", "limit"):
             if type(value) is not int or not 0 <= value < 2**63 or key == "limit" and not 1 <= value <= 200:
                 raise ValueError("查询页码不正确，每页最多 200 行。")
+        elif key == "separate":
+            if type(value) is not bool:
+                raise ValueError("请重新选择交付目录方式。")
         elif not isinstance(value, str):
             raise ValueError("请求中有无效字段。")
     if "db" in args and not args["db"].strip():
         raise ValueError("请先选择拆分库。")
+    if op == "import_checked" and len(args["stamp"]) != 64:
+        raise ValueError("请重新预检后再导入。")
 
 
 def read_rules(path):
@@ -180,7 +196,92 @@ def revision(store, args, rules, today):
     last_batch, _ = store.restore()
     data = [stat.st_ino, stat.st_size, stat.st_mtime_ns, last_batch, rules, today,
             {k: args[k] for k in PLAN}]
+    if args.get("separate"):
+        data.append("separate")
     return hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=True).encode()).hexdigest()
+
+
+INVALID_BATCH = "待交付工作簿或清单缺失、被修改或与本批不一致，本批未发布，请重新导出。"
+
+
+def verify_delivery(root, result, saved, event):
+    """Check the manifest and file identities without decompressing any worksheets."""
+    manifest = result["manifest"]
+    if not result["rows"] or result["files"] != len(saved):
+        raise ValueError(INVALID_BATCH)
+
+    def fail(_=None):
+        raise ValueError(INVALID_BATCH) from None
+
+    try:
+        total = 0
+        initial = manifest.lstat()
+        if not stat.S_ISREG(initial.st_mode):
+            fail()
+        with manifest.open(encoding="utf-8-sig", newline="") as report:
+            reader = csv.reader(report, strict=True)
+            if next(reader, None) != ["相对路径", "明细行数"]:
+                fail()
+            for name, (rows, _) in saved.items():
+                cancelled(event)
+                if next(reader, None) != [name, str(rows)]:
+                    fail()
+                total += rows
+            if next(reader, None) is not None or total != result["rows"]:
+                fail()
+        # Scan only our private directory. Extra files are as dangerous as
+        # missing ones when the user sends an entire delivery folder.
+        for directory, dirs, files in os.walk(root, onerror=fail):
+            cancelled(event)
+            for name in dirs:
+                child = Path(directory) / name
+                if child.is_symlink() or (os.name == "nt" and child.is_junction()):
+                    fail()
+            for name in files:
+                cancelled(event)
+                path = Path(directory) / name
+                if path == manifest:
+                    continue
+                expected = saved.pop(str(path.relative_to(root)), None)
+                actual = path.lstat()
+                if not expected or not stat.S_ISREG(actual.st_mode) or file_revision(actual) != expected[1]:
+                    fail()
+        if saved or file_revision(initial) != file_revision(manifest.lstat()):
+            fail()
+    except (OSError, csv.Error, UnicodeError):
+        fail()
+
+
+def deliver_batch(store, output, options, progress, event):
+    """Publish a complete batch with one same-volume directory rename."""
+    root = Path(output)
+    root.mkdir(parents=True, exist_ok=True)
+    saved = {}
+
+    def record(path, rows):
+        name = str(path.relative_to(staging))
+        try:
+            current = path.lstat()
+        except OSError:
+            raise ValueError(INVALID_BATCH) from None
+        if name in saved or not stat.S_ISREG(current.st_mode) or not current.st_size:
+            raise ValueError(INVALID_BATCH)
+        saved[name] = rows, file_revision(current)
+        progress(f"已生成 {len(saved):,} 份待交付工作簿，整批完成后发布")
+
+    # Cleanup belongs only to this job's private staging directory. Never
+    # glob the chosen output directory, even on cancellation or a failed rename.
+    with tempfile.TemporaryDirectory(prefix=".未完成-请勿交付-", dir=root) as tmp:
+        staging = Path(tmp)
+        result = store.export(staging, *options, event=event, on_saved=record)
+        verify_delivery(staging, result, saved, event)
+        folder = root / f"交付-{datetime.now():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:8]}"
+        if folder.exists():
+            raise FileExistsError("同名交付目录已存在，请重新导出。")
+        cancelled(event)
+        staging.rename(folder)
+    return dict(rows=result["rows"], files=result["files"], output=str(folder),
+                manifest=str(folder / result["manifest"].name))
 
 
 def plan(store, op, args, progress, event):
@@ -201,6 +302,8 @@ def plan(store, op, args, progress, event):
     if op == "export":
         if args["stamp"] != stamp:
             raise ValueError("拆分库、导出条件或分区规则已变化，请重新预览。")
+        if args.get("separate"):
+            return deliver_batch(store, args["output"], options, progress, event)
         result = store.export(args["output"], *options, progress=progress, event=event)
         return dict(rows=result["rows"], files=result["files"], manifest=str(result["manifest"]))
     query, params, _ = store.export_query(*options, today, grouped=True)
@@ -244,14 +347,15 @@ def import_budget_mib(available):
 
 
 def configure_job(db, op, progress):
-    if op not in {"import", "migrate"}:
+    if op not in EXCEL_JOBS and op != "migrate":
         db.execute("SET memory_limit='1GiB'")
         return
     budget = import_budget_mib(available_memory_mib())
     db.execute("SET threads=1")
     db.execute("SET write_buffer_row_group_count=1")
     db.execute(f"SET memory_limit='{budget}MiB'")
-    progress(f"逐份处理 · 单线程写入 · DuckDB 缓冲预算 {budget} MiB")
+    stage = "单线程只读预检" if op == "import_preview" else "单线程写入"
+    progress(f"逐份处理 · {stage} · DuckDB 缓冲预算 {budget} MiB")
 
 
 def dispatch(op, args, progress=lambda message: None, event=None, *, emit=None):
@@ -267,8 +371,9 @@ def dispatch(op, args, progress=lambda message: None, event=None, *, emit=None):
     db = Path(args["db"]).resolve()
     if op == "create":
         create(db)
-    readonly = op not in {"import", "migrate", "checkpoint"}
-    scratch = tempfile.TemporaryDirectory(prefix="eqs-source-") if op == "query_source" else nullcontext()
+    readonly = op not in {"import", "import_checked", "migrate", "checkpoint"}
+    scratch = (tempfile.TemporaryDirectory(prefix="eqs-source-")
+               if op in {"query_source", "import_preview"} else nullcontext())
     with scratch as tmp, closing(Warehouse(db, read_only=readonly, must_exist=True, read_temp=tmp)) as store:
         configure_job(store.db, op, progress)
         if event is not None:
@@ -282,20 +387,25 @@ def dispatch(op, args, progress=lambda message: None, event=None, *, emit=None):
             if op in {"preview", "export"}:
                 return plan(store, op, args, progress, event)
             message = ""
-            if op == "import":
+            if op in EXCEL_JOBS:
                 files = [Path(item).resolve() for item in args["files"]]
                 if not files or len(set(files)) != len(files) or any(
                     p.suffix.lower() not in {".xlsx", ".xlsm"} or not p.is_file() or p.name.startswith("~$")
                     for p in files
                 ):
                     raise ValueError("请明确选取本批次 Excel 文件，不能包含重复、缺失或临时文件。")
+                if op == "import_preview":
+                    return store.preview_import(files, tmp, progress, event)
 
                 def report(text):
                     nonlocal message
                     message = text
                     progress(text)
 
-                store.import_files(files, report, event)
+                if op == "import_checked":
+                    store.import_files(files, report, event, stamp=args["stamp"])
+                else:
+                    store.import_files(files, report, event)
             elif op == "migrate":
                 try:
                     store.migrate_sqlite(args["path"], progress, event)
@@ -363,7 +473,7 @@ def failure_message(exc, op):
         return "临时空间不足。请检查拆分库和系统临时目录所在磁盘的可用空间。"
     if isinstance(exc, (MemoryError, duckdb.OutOfMemoryException)) or "out of memory" in lower:
         # Keep the allocation and used/limit figures but omit generic SQL tips.
-        hint = "重试前请核对库内行数，同一业务日的文件仍需一次选齐。" if op == "import" else ""
+        hint = "重试前请核对库内行数，同一业务日的文件仍需一次选齐。" if op in {"import", "import_checked"} else ""
         return ("内存不足。请关闭占用内存较多的应用，并检查临时磁盘空间。"
                 + hint + "\n" + message.splitlines()[0][:300])
     if isinstance(exc, duckdb.IOException) and "lock" in lower:
@@ -394,7 +504,10 @@ def main():
         if event.is_set():
             error = "任务已停止。"
             if isinstance(request, dict) and request.get("op") == "export":
-                error += "已生成的工作簿可能仍在输出目录中。"
+                if isinstance(request.get("args"), dict) and request["args"].get("separate") is True:
+                    error += "本批未发布，已有交付目录保留。"
+                else:
+                    error += "已生成的工作簿可能仍在输出目录中。"
         else:
             error = failure_message(exc, request.get("op") if isinstance(request, dict) else None)
             if budget and error.startswith("内存不足"):
@@ -417,7 +530,11 @@ def self_test():
             wb.save(root / f"{name}.xlsx")
             wb.close()
         dispatch("create", dict(db=db))
-        dispatch("import", dict(db=db, files=[str(root / "正式批次.xlsx")]))
+        inputs = dict(db=db, files=[str(root / "正式批次.xlsx")])
+        check = dispatch("import_preview", inputs)
+        if check["days"] != [dict(date="2026-01-02", oldRows=0, newRows=1)]:
+            raise AssertionError("拆分库导入预检错误")
+        dispatch("import_checked", dict(inputs, stamp=check["stamp"]))
         count = dispatch("info", dict(db=db))["rows"]
         found = dispatch("lookup", dict(db=db, q="甲", field="", offset=0, limit=10))
         if count != 1 or found["rows"] != [["甲", "001", "2026", "1", "2"]]:

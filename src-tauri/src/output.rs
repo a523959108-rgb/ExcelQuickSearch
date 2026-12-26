@@ -153,7 +153,13 @@ pub fn clipboard(
                 }
                 for value in row {
                     let s = literal(value);
-                    fields.push(tsv(&s));
+                    // A trailing blank record otherwise looks like a line terminator to
+                    // a TSV reader. Plain single-cell copy keeps its literal semantics.
+                    fields.push(if mode == "excel" && row.len() == 1 && s.is_empty() {
+                        "\"\"".to_owned()
+                    } else {
+                        tsv(&s)
+                    });
                     if let Some(h) = &mut html {
                         let digits = s.trim();
                         let protected = s != value.as_str()
@@ -223,6 +229,36 @@ mod tests {
         );
         assert_eq!(literal("  @query"), "'  @query");
         assert_eq!(literal("-12.50"), "-12.50");
+    }
+
+    #[test]
+    fn single_column_excel_retains_blank_records_without_changing_plain_copy() {
+        let headers = ["负责人".to_owned()];
+        let rows = [
+            vec![String::new()],
+            vec!["小林".into()],
+            vec![String::new()],
+        ];
+        let (tsv, html) = clipboard(&headers, &rows, "excel", false).unwrap();
+        assert_eq!(tsv, "\"\"\r\n小林\r\n\"\"");
+        assert_eq!(html.unwrap().matches("<tr>").count(), 3);
+        assert_eq!(
+            clipboard(&headers, &rows[..1], "excel", false).unwrap().0,
+            "\"\""
+        );
+        assert_eq!(
+            clipboard(&headers, &rows[..1], "plain", false).unwrap().0,
+            ""
+        );
+        let pair = ["姓名".into(), "编号".into()];
+        let rows = [
+            vec!["小林".into(), "2".into()],
+            vec![String::new(), String::new()],
+        ];
+        assert_eq!(
+            clipboard(&pair, &rows, "excel", false).unwrap().0,
+            "小林\t2\r\n\t"
+        );
     }
 
     #[test]

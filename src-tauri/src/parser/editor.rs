@@ -51,8 +51,14 @@ pub fn command(db: &Path, op: &str, args: Value) -> Result<Value, String> {
         return crate::output::command(db, op, args);
     }
     let c = database::connect(db)?;
+    // A returned file can need a new header before its old history becomes searchable again.
+    const EDITABLE: &str = "FROM files f JOIN workspaces w ON f.workspace_id=w.id
+        WHERE w.enabled=1 AND w.path_key NOT GLOB 'eqs:split:*' AND f.state!='protected'
+        AND (f.state!='missing' OR (f.error_msg IS NOT NULL AND f.last_attempt_ms>=f.missing_since_ms))";
     if op == "files" {
-        let mut s=c.prepare("SELECT file_path FROM files f JOIN workspaces w ON f.workspace_id=w.id WHERE w.enabled=1 AND w.path_key NOT GLOB 'eqs:split:*' AND f.state NOT IN ('protected','missing') ORDER BY file_path").map_err(err)?;
+        let mut s = c
+            .prepare(&format!("SELECT file_path {EDITABLE} ORDER BY file_path"))
+            .map_err(err)?;
         let paths = s
             .query_map([], |r| r.get::<_, String>(0))
             .map_err(err)?
@@ -61,7 +67,13 @@ pub fn command(db: &Path, op: &str, args: Value) -> Result<Value, String> {
         return Ok(json!(paths));
     }
     let path = args["path"].as_str().ok_or("请先选择来源文件")?;
-    let (id,key):(i64,String)=c.query_row("SELECT f.id,f.path_key FROM files f JOIN workspaces w ON w.id=f.workspace_id WHERE f.file_path=?1 AND f.state NOT IN ('protected','missing') AND w.enabled=1 AND w.path_key NOT GLOB 'eqs:split:*'",[path],|r|Ok((r.get(0)?,r.get(1)?))).map_err(|_|"来源文件不可用，请先同步工作区")?;
+    let (id, key): (i64, String) = c
+        .query_row(
+            &format!("SELECT f.id,f.path_key {EDITABLE} AND f.file_path=?1"),
+            [path],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|_| "来源文件不可用，请先同步工作区")?;
     let rules = engine::load_rules(&c, &key)?;
     drop(c);
     match op {

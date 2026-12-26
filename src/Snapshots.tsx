@@ -2,6 +2,8 @@ import {useState} from "react"
 import {Pin, PanelTop, PanelRight, Maximize2, Minimize2, LayoutGrid, Table, ListChecks, Trash2, ArrowLeftRight, X, FolderPlus, CheckCheck, ExternalLink, SquarePen, Copy, KeyRound, FolderOpen, AlertTriangle} from "lucide-react"
 import {Modal} from "./Chrome"
 import {Text,Tick,Pick} from "./Control"
+import type {SnapshotFieldMapping} from "../contracts/ipc"
+import {hasMissingSnapshotFields,snapshotFields} from "./snapshotFields"
 import {Results,type Board} from "./Results"
 import {sheetLabel,splitOrdinal,isSplitSource,engine,copyText,getValue,unitName,distinct,address,type Compare,type Hit,type Area,type Kind,type Patch,type UI,type Page} from "./data"
 
@@ -26,7 +28,7 @@ export function Detail({hit,area,close,open,pin,collect,edit,keys,problem,notify
   <strong>{hit.file}</strong>
   <p className="path">{location}</p>
   {split?<p>仅手动刷新。{splitOrdinal}</p>:<p>原表第 {hit.row} 行　{metadata.physicalRow&&"物理起始行 "+metadata.physicalRow}　{metadata.hidden&&"原表隐藏行"}</p>}
-  {hit.stale&&<p className="warn">显示的是上次可用版本。请先核对来源。</p>}
+  {hit.stale&&<p className="warn">{snapshot&&hasMissingSnapshotFields(hit)?"已选字段有缺失，请核对对应列后再复制或导出。":"显示的是上次可用版本。请先核对来源。"}</p>}
   {hit.reasons?.length>0&&<p>命中原因　{hit.reasons.join("、")}</p>}
   {(metadata.warnings??[]).map((s:string,i:number)=><p className="warn" key={i}><AlertTriangle/> {s}</p>)}
   <div className="wrap">
@@ -37,6 +39,7 @@ export function Detail({hit,area,close,open,pin,collect,edit,keys,problem,notify
    {!snapshot&&<><button onClick={pin}><Pin/>{hit.pinned?"查看图钉":"固定此行"}</button><button onClick={collect}><FolderPlus/>加入收集</button>
     {!split&&<><button onClick={edit}><SquarePen/>修正表头</button><button onClick={keys}><KeyRound/>识别字段</button></>}</>}
   </div>
+  {hit.meta?.visibleOnly&&<small>仅原表可见区域 · 已将隐藏列的内容留空</small>}
   {snapshot&&<div className="stack pad">
    <small>快照时间　{new Date(hit.capturedMs).toLocaleString()}</small>
    <label>分组<Text value={group} onChange={type}/></label>
@@ -118,32 +121,75 @@ function FindReplacement({before,revision,choose}:{before:Hit;revision:number;ch
   </div></>}
  </details>
 }
-export function CheckList({records,checks,close,notify,refresh,open,revision}:Basic&{records:Hit[];checks:Compare[];refresh:()=>void;open:OpenSource;revision:number}){
+type FieldChoices=Map<string,string|null>
+function MissingFields({plan,choices,update,candidate,pending}:{
+ plan:ReturnType<typeof snapshotFields>;choices:FieldChoices;update:(next:FieldChoices)=>void;candidate:Hit;pending:boolean
+}){
+ const {missing,available,used,count,mappings}=plan
+ if(!missing.length)return null
+ function choose(from:string,value:string){
+  const next=new Map(choices)
+  if(!value)next.delete(from)
+  else next.set(from,value==="drop"?null:available[Number(value)])
+  update(next)
+ }
+ return <fieldset className="pad" style={{minWidth:0}} disabled={pending}>
+  <legend className="warn">已选字段有变化</legend>
+  <small>请为缺失的字段选择对应列。保留同名字段，未选的新列不会加入复制或导出。</small>
+  {missing.map(from=>{
+   const to=choices.get(from)
+   const value=to===undefined?"":to===null?"drop":String(available.indexOf(to))
+   return <label className="line" key={from}>
+    <span className="clip" title={from}>{from}</span>
+    <select aria-label={from+" 的对应字段"} value={value} onChange={e=>choose(from,e.target.value)}>
+     <option value="">请选择对应列</option>
+     {available.map((name,i)=><option key={name} value={i} disabled={used.has(name)&&to!==name}>{name}</option>)}
+     <option value="drop">移除此字段</option>
+    </select>
+    {to&&<small className="clip grow" title={getValue(candidate,to)}>最新值　{getValue(candidate,to)||"（空）"}</small>}
+   </label>
+  })}
+  {mappings.length===missing.length&&<small className={count?"":"warn"} role="status">
+   {count?"更新后保留 "+count+" 个交付字段":"请至少保留一个交付字段，或关闭窗口保留原快照。"}
+  </small>}
+ </fieldset>
+}
+
+export function CheckList({records,checks,close,refresh,open,revision}:Basic&{records:Hit[];checks:Compare[];refresh:(before:Hit,next:Hit,mappings:SnapshotFieldMapping[])=>void;open:OpenSource;revision:number}){
  const [done,mark]=useState<number[]>([]),[error,fail]=useState("")
  const [picked,choose]=useState<Record<number,Hit>>({})
  const [asking,confirm]=useState<string>()
- async function apply(check:Compare,candidate:Hit){
+ const [choices,setChoices]=useState<Record<string,FieldChoices>>({})
+ const [pending,busy]=useState(false)
+ async function apply(check:Compare,before:Hit,candidate:Hit,fieldMappings:SnapshotFieldMapping[]){
   const id=check.id+"-"+candidate.id
   if(asking!==id){confirm(id);return}
+  busy(true);fail("")
   try{
-   await engine("refresh",{id:check.id,candidateId:candidate.id,manual:["missing","ambiguous"].includes(check.status),revision})
-   mark([...done,check.id]);refresh()
-  }catch(e){fail(String(e))}
+   await engine("refresh",{id:check.id,candidateId:candidate.id,manual:["missing","ambiguous"].includes(check.status),revision,fieldMappings})
+   mark(old=>[...old,check.id]);refresh(before,candidate,fieldMappings)
+  }catch(e){fail(String(e))}finally{busy(false);confirm(undefined)}
  }
- return <Modal title="核对原表最新值" close={close} wide>
-  <p>仅核对最近同步的版本。移行、金额或识别字段变化时，请确认新记录无误再替换快照。</p>
+ return <Modal title="核对原表最新值" close={close} wide busy={pending}>
+  <p>仅核对最近同步的版本。位置、金额或识别字段变化时，请确认新记录无误再替换快照。</p>
   {error&&<p className="error">{error}</p>}
   {checks.map(ch=>{
    const before=records.find(h=>h.id===ch.id)
    if(!before)return null
    const manual=ch.status==="missing"||ch.status==="ambiguous"
    const candidates=picked[ch.id]?[picked[ch.id]]:ch.candidates
+   const repair=ch.status==="unchanged"&&hasMissingSnapshotFields(before)
+   const label=repair?"需修正交付字段":checkLabels[ch.status]+(ch.moved&&ch.status!=="moved"?" · 位置变化":"")
    return <div className="review" key={ch.id}>
     <strong>{before.file} · {before.sheet} · {address(before)}　</strong>
-    <span className={done.includes(ch.id)||ch.status==="unchanged"?"accent":"warn"}>{done.includes(ch.id)?"已更新":checkLabels[ch.status]+(ch.moved?" · 已移行":"")}</span>
+    <span className={done.includes(ch.id)||ch.status==="unchanged"&&!repair?"accent":"warn"}>{done.includes(ch.id)?"已更新":label}</span>
     <p>{ch.reason} {ch.changedColumns?.join("、")}</p>
     {!done.includes(ch.id)&&manual&&<FindReplacement before={before} revision={revision} choose={h=>{confirm(undefined);choose(prev=>({...prev,[ch.id]:h}))}}/>}
-    {!done.includes(ch.id)&&candidates.map(c=><details key={c.id} open={candidates.length===1}>
+    {!done.includes(ch.id)&&candidates.map(c=>{
+     const id=ch.id+"-"+c.id
+     const selected=choices[id]??new Map<string,string|null>()
+     const plan=snapshotFields(before,c.headers,selected)
+     return <details key={c.id} open={candidates.length===1}>
      <summary>候选　{c.sheet} · {address(c)}　{c.values.slice(0,3).join(" / ")}</summary>
      <div className="previewtable"><table><thead><tr><th>字段</th><th>快照 · {address(before)}</th><th>最新 · {address(c)}</th></tr></thead>
       <tbody>{distinct([...before.headers,...c.headers]).map(k=>{
@@ -151,13 +197,16 @@ export function CheckList({records,checks,close,notify,refresh,open,revision}:Ba
        return <tr key={k}><th>{k}</th><td>{old??"字段不存在"}</td><td className={old===next?"":"diff"}>{next??"字段不存在"}</td></tr>
       })}</tbody>
      </table></div>
+     <MissingFields plan={plan} choices={selected} candidate={c} pending={pending} update={next=>{
+      confirm(undefined);setChoices(old=>({...old,[id]:next}))
+     }}/>
      <div className="buttons">
-      <button onClick={()=>{close();open(c,"result")}}>打开候选行</button>
-      {ch.status!=="unverified"&&ch.status!=="unchanged"&&<button className="primary" onClick={()=>apply(ch,c)}>
-       {asking===ch.id+"-"+c.id?"确认替换当前快照":manual?"手动关联此记录":"更新为最新值"}
+      <button disabled={pending} onClick={()=>{close();open(c,"result")}}>打开候选行</button>
+      {ch.status!=="unverified"&&(ch.status!=="unchanged"||repair)&&<button className="primary" disabled={pending||!plan.ready} onClick={()=>apply(ch,before,c,plan.mappings)}>
+       {asking===id?"确认替换当前快照":repair?"修正交付字段":manual?"手动关联此记录":"更新为最新值"}
       </button>}
      </div>
-    </details>)}
+    </details>})}
    </div>
   })}
  </Modal>
@@ -170,6 +219,7 @@ export function Snapshots({board,all,group,choose,filter,onFilter,refresh,check,
  const [name,type]=useState(group)
  const closeDialog=()=>show(undefined)
  const selected=items.filter(h=>choice.ids.includes(h.id))
+ const missing=items.filter(h=>h.stale&&hasMissingSnapshotFields(h))
  const options=distinct([...(pins?[]:pref.lists),...all.map(h=>h.groupName)].filter(Boolean))
  async function run(op:string,args:object){try{await engine(op,args);refresh();closeDialog()}catch(e){problem(String(e))}}
  function reorder(h:Hit,target:Hit){
@@ -212,6 +262,7 @@ export function Snapshots({board,all,group,choose,filter,onFilter,refresh,check,
     <button disabled={selected.length<2} title="比较已选记录" className="icon" onClick={()=>show("compare")}><ArrowLeftRight/></button>
     <button disabled={!items.length} title="核对最新索引值（拆分库依据上次手动刷新）" className="icon" onClick={()=>check(selected.length?selected:items)}><CheckCheck/></button>
     <button disabled={!items.length} title="移除所选或清空分组" className="icon" onClick={()=>show("clear")}><Trash2/></button>
+    {!!missing.length&&<button className="bare warn" title="复制或导出前请先核对缺失的已选字段" onClick={()=>check(missing)}><AlertTriangle/>{missing.length} 条缺少已选列，点击核对</button>}
    </div>
    <div className="pinbody">{items.length?<Results {...board} cards={cards} drop={reorder} remove={h=>void run("delete",{ids:[h.id]})}/>:<p>清单为空。可从查询结果选择行或单元格，再点「收集」。</p>}</div>
    {pins&&layout!=="full"&&<span title="拖动调整大小" className="splitter" onMouseDown={resize}/>}

@@ -189,10 +189,10 @@ code {font-family:Consolas,"Microsoft YaHei",monospace;padding:3px 6px;backgroun
 .global .input .lucide:not(button *){width:18px}
 button.active,button.active:hover:enabled{background:var(--soft);color:var(--green);border-color:var(--line)}
 .shortcuts{gap:4px;padding:2px 18px 5px}
-.shortcuts button,.tabs button,.resultbar button,.batchbar button,.totalsBar button,.coverage button{height:28px;font-size:12px}
+.shortcuts button:where(:not(dialog *)),.tabs button,.resultbar button,.batchbar button,.totalsBar button,.coverage button{height:28px;font-size:12px}
 .shortcuts>small{margin-right:8px}
-.shortcuts button{max-width:140px;overflow:hidden;text-overflow:ellipsis}
-.shortcuts .grow,.actions .grow{flex-shrink:10}
+.shortcuts button:where(:not(dialog *)){max-width:140px;overflow:hidden;text-overflow:ellipsis}
+.shortcuts .grow:where(:not(dialog *)),.actions .grow{flex-shrink:10}
 .tabs{background:var(--quiet);height:39px;border-block:1px solid var(--line);padding:0 16px;gap:6px}
 .tabstrip{gap:6px;overflow:auto;height:100%;padding-top:2px;scrollbar-width:thin}
 .tab{flex:none;gap:0;border:1px solid transparent;border-radius:7px;max-width:214px}
@@ -324,7 +324,7 @@ td.diff{background:#fff0cf;color:#6a4200}
  .actions select,.actions button{padding-inline:7px}
  .global,.shortcuts{padding-inline:12px}
  .shortcuts{gap:2px}
- .shortcuts .bare{padding-inline:5px}
+ .shortcuts .bare:where(:not(dialog *)){padding-inline:5px}
  .stage{padding-inline:12px}
  .global .brand{margin-right:0}
  .global .brand strong{font-size:15px}
@@ -370,8 +370,8 @@ td.diff{background:#fff0cf;color:#6a4200}
 .workarea>.stage{flex:1;min-width:0}
 .shortcuts .quickList{flex-wrap:wrap;gap:2px;height:28px;overflow:hidden}
 .shortcuts .quickList small{margin:5px 6px 5px 0}
-.shortcuts select{height:28px;font-size:12px;padding-inline:7px}
-.shortcuts label{font-size:12px;margin:0 5px;gap:5px}
+.shortcuts select:where(:not(dialog *)){height:28px;font-size:12px;padding-inline:7px}
+.shortcuts label:where(:not(dialog *)){font-size:12px;margin:0 5px;gap:5px}
 .paged+.paged{margin-top:10px}
 .group header .pager{flex:none;gap:2px}
 .group header .pager button{width:24px;height:24px}

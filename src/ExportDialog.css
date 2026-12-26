@@ -16,3 +16,14 @@ dialog:has(.eqs-export){width:min(1160px,96vw);max-width:96vw;max-height:94vh}
 .ex-extra{flex-wrap:wrap;gap:9px 14px}
 .ex-templates{padding-top:12px;border-top:1px solid var(--line)}
 .eqs-export p{overflow-wrap:anywhere}
+dialog:has(.eqs-export){scroll-padding-block:68px 58px}
+dialog:has(.eqs-export) header{z-index:3}
+.eqs-export .ex-actions{position:sticky;bottom:0;background:var(--base);padding-block:9px;z-index:2;border-top:1px solid var(--line)}
+@media(max-height:760px){
+ dialog:has(.eqs-export) section{padding-bottom:4px}
+ dialog:has(.eqs-export) header{padding-block:10px}
+ .eqs-export,.ex-detail{gap:8px}
+ .eqs-export .ex-templates{padding-top:8px}
+ .eqs-export p{margin:2px 0}
+ .ex-layout{height:clamp(232px,44vh,325px)}
+}

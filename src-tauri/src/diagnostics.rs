@@ -155,6 +155,7 @@ fn allowed(op: &str) -> bool {
             | "redis"
             | "field_advice"
             | "lookup_values"
+            | "profile_values"
             | "catalog"
             | "versions"
             | "version_catalog"

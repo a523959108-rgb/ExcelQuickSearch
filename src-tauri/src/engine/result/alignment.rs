@@ -1,14 +1,28 @@
 //! One selected block on each side, one snapshot, in original Excel row order.
-//! Store only target keys and row IDs. Duplicate runs are paged arithmetically.
+//! Retain only join keys, optional comparison tuples, and target row IDs.
+//! Duplicate runs are paged arithmetically.
 use super::*;
+pub(super) mod checks;
+mod report;
+use checks::Pick;
 
 pub(super) struct Side {
     pub id: i64,
     pub col: usize,
     pub headers: Vec<String>,
     pub stale: bool,
+    pub hidden: Vec<usize>,
 }
-fn side(c: &Connection, s: &Value) -> Fallible<Side> {
+impl Side {
+    pub fn mask(&self, values: &mut [String]) {
+        for &i in &self.hidden {
+            if let Some(value) = values.get_mut(i) {
+                value.clear();
+            }
+        }
+    }
+}
+fn side(c: &Connection, s: &Value, visible: bool) -> Fallible<Side> {
     let (id, raw, stale): (i64, String, bool) = c
         .query_row(
             "SELECT s.id,s.headers_json,f.state!='ok' OR w.state!='online'
@@ -26,7 +40,29 @@ fn side(c: &Connection, s: &Value) -> Fallible<Side> {
         .iter()
         .position(|h| h == text(&s["column"]))
         .ok_or("比对列不在所选工作表中")?;
+    // Column visibility is constant for an indexed Excel block. Cache it for
+    // page hydration, where only values_json is normally fetched.
+    let mut hidden = vec![];
+    if visible {
+        let raw: Option<String> = c
+            .query_row(
+                "SELECT cell_meta_json FROM rows WHERE sheet_id=?1 ORDER BY excel_row_num LIMIT 1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(raw) = raw {
+            let meta: Value = serde_json::from_str(&raw)?;
+            hidden.extend(
+                list(&meta["hiddenCols"])
+                    .iter()
+                    .filter_map(|v| v.as_u64().map(|i| i as usize))
+                    .filter(|i| *i < headers.len()),
+            );
+        }
+    }
     Ok(Side {
+        hidden,
         id,
         col,
         headers,
@@ -42,8 +78,8 @@ pub(super) fn is_hidden(meta: &Value, col: usize) -> bool {
 }
 
 pub(super) fn sides(c: &Connection, a: &Value) -> Fallible<(Side, Side)> {
-    let left = side(c, &a["source"])?;
-    let right = side(c, &a["target"])?;
+    let left = side(c, &a["source"], yes(&a["visibleOnly"]))?;
+    let right = side(c, &a["target"], yes(&a["visibleOnly"]))?;
     if left.id == right.id {
         return Err("请选择不同的目标表".into());
     }
@@ -55,7 +91,12 @@ pub(super) fn sides(c: &Connection, a: &Value) -> Fallible<(Side, Side)> {
 
 pub(super) fn paging(a: &Value) -> Fallible<(&str, usize, usize)> {
     let filter = text(&a["status"]);
-    if !matches!(filter, "" | "all" | "none" | "blank" | "many" | "one") {
+    if checks::value_filter(filter) && list(&a["checks"]).is_empty() {
+        return Err("请先选择要核对的字段".into());
+    }
+    if !matches!(filter, "" | "all" | "none" | "blank" | "many" | "one")
+        && !checks::value_filter(filter)
+    {
         return Err("未知的比对状态".into());
     }
     let offset = a["offset"].as_u64().unwrap_or(0) as usize;
@@ -63,37 +104,150 @@ pub(super) fn paging(a: &Value) -> Fallible<(&str, usize, usize)> {
     Ok((filter, offset, limit))
 }
 
+#[derive(Default)]
+struct Run {
+    code: u32,
+    ids: Vec<i64>,
+    uses: usize,
+}
+
+// Scan only distinct, qualifying targets, across all pages. In particular a
+// value on a row excluded by "只看差异" must not keep a column visible.
+pub(super) struct Empty<'a> {
+    get: rusqlite::Statement<'a>,
+    candidates: Vec<usize>,
+    any: bool,
+    sheet: i64,
+}
+
+impl<'a> Empty<'a> {
+    pub fn new(c: &'a Connection, right: &Side) -> Fallible<Self> {
+        Ok(Self {
+            get: c.prepare("SELECT values_json FROM rows WHERE sheet_id=?1 AND id=?2")?,
+            candidates: (0..right.headers.len())
+                .filter(|i| !right.hidden.contains(i))
+                .collect(),
+            any: false,
+            sheet: right.id,
+        })
+    }
+    pub fn include(
+        &mut self,
+        ids: &[i64],
+        pick: Pick,
+        sets: &[checks::Group],
+        task: u64,
+    ) -> Fallible<()> {
+        for i in 0..pick.count(ids.len(), sets) {
+            if self.candidates.is_empty() {
+                break;
+            }
+            check(task)?;
+            self.any = true;
+            let id = ids[pick.ordinal(i, sets)];
+            let raw: String = self.get.query_row(params![self.sheet, id], |r| r.get(0))?;
+            let values: Vec<String> = serde_json::from_str(&raw)?;
+            self.candidates.retain(|&col| values[col].trim().is_empty());
+        }
+        Ok(())
+    }
+    pub fn finish(self) -> Vec<usize> {
+        if self.any {
+            self.candidates
+        } else {
+            vec![]
+        }
+    }
+}
+
 pub(crate) fn align(c: &Connection, a: &Value) -> Fallible<Value> {
+    stream(c, a, None, 0).map(|(page, _)| page)
+}
+
+/// Count the entire filtered join, materializing only the requested prefix.
+/// The prefix limit is internal and independent of the on-screen page.
+pub(crate) fn visit(
+    c: &Connection,
+    a: &Value,
+    limit: usize,
+    visitor: &mut dyn FnMut(Hit) -> Res<()>,
+) -> Fallible<usize> {
+    if !a["dbId"].is_string() || !a["revision"].is_i64() {
+        return Err("请先完成批量比对".into());
+    }
+    stream(c, a, Some(visitor), limit).map(|(_, total)| total)
+}
+
+fn stream(
+    c: &Connection,
+    a: &Value,
+    visitor: Option<&mut dyn FnMut(Hit) -> Res<()>>,
+    export_limit: usize,
+) -> Fallible<(Value, usize)> {
     let task = ticket();
     let (_, revision) = revision(c, a)?;
     let (left, right) = sides(c, a)?;
     let visible = yes(&a["visibleOnly"]);
     let (filter, offset, limit) = paging(a)?;
+    let fields = checks::Fields::parse(a, &left, &right)?;
+    let by_value = checks::value_filter(filter);
+    let mut groups = checks::Groups::default();
+    let mut summary = checks::Summary::default();
+    let mut export = visitor
+        .map(|emit| report::Export::new(a, &left, &right, emit))
+        .transpose()?;
+    let (offset, end) = if export.is_some() {
+        (0, export_limit)
+    } else {
+        (offset, offset.saturating_add(limit))
+    };
     let q = Query::parse(text(&a["query"]))?;
     let filters = SourceFilter::parse(a, None)?;
     let pref = manage::prefs(c)?;
     let target_key = linked::alignment_key(&left.headers[left.col], &right.headers[right.col]);
     let source_key = linked::alignment_key(&right.headers[right.col], &left.headers[left.col]);
-    let mut index: HashMap<String, (Vec<i64>, usize)> = HashMap::new();
+    let mut index: HashMap<String, Run> = HashMap::new();
     let mut bytes = 0usize;
-    let mut target=c.prepare("SELECT id,json_extract(values_json,?2),CASE WHEN ?3 THEN cell_meta_json END FROM rows WHERE sheet_id=?1 ORDER BY excel_row_num")?;
-    let mut data = target.query(params![right.id, format!("$[{}]", right.col), visible])?;
+    let mut target = c.prepare(
+        "SELECT id,CASE WHEN ?4 THEN values_json ELSE json_extract(values_json,?2) END,
+        CASE WHEN ?3 THEN cell_meta_json END FROM rows WHERE sheet_id=?1 ORDER BY excel_row_num",
+    )?;
+    let mut data = target.query(params![
+        right.id,
+        format!("$[{}]", right.col),
+        visible,
+        fields.enabled()
+    ])?;
     while let Some(r) = data.next()? {
         check(task)?;
         if visible && is_hidden(&serde_json::from_str(&r.get::<_, String>(2)?)?, right.col) {
             continue;
         }
-        let key = target_key(&r.get::<_, String>(1)?);
+        let raw = r.get_ref(1)?.as_str()?;
+        let (key, values) = if fields.enabled() {
+            let row: Vec<String> = serde_json::from_str(raw)?;
+            (
+                target_key(&row[right.col]),
+                checks::token(&row, &fields.right),
+            )
+        } else {
+            (target_key(raw), vec![])
+        };
         if key.is_empty() {
             continue;
         }
         let n = key.len();
-        let ids = &mut index.entry(key).or_default().0;
-        bytes += if ids.is_empty() { n + 120 } else { 16 };
+        let code = index.len() as u32;
+        let run = index.entry(key).or_insert_with(|| Run {
+            code,
+            ..Run::default()
+        });
+        bytes += if run.ids.is_empty() { n + 120 } else { 16 };
+        groups.add(run.code, values, run.ids.len() as u32, &mut bytes);
         if bytes > 160 * 1024 * 1024 {
-            return Err("比对键占用过多，请改用较短的编号或拆分目标表".into());
+            return Err("比对键或核对字段占用过多，请减少核对字段或拆分目标表".into());
         }
-        ids.push(r.get(0)?);
+        run.ids.push(r.get(0)?);
     }
     let mut source = c.prepare(&format!(
         "SELECT {FIELDS} FROM active_rows a WHERE a.sheet_id=?1 ORDER BY a.excel_row_num"
@@ -107,9 +261,12 @@ pub(crate) fn align(c: &Connection, a: &Value) -> Fallible<Value> {
     let mut reply_bytes = 0usize;
     let unique = yes(&a["uniqueTargets"]);
     let (mut details, mut distinct) = (0usize, 0usize);
+    let mut empty = (export.is_none() && yes(&a["hideEmpty"]))
+        .then(|| Empty::new(c, &right))
+        .transpose()?;
     while let Some(r) = rows.next()? {
         check(task)?;
-        let mut h = read(r, true)?;
+        let mut h = read_scoped(r, true, visible)?;
         if (visible && is_hidden(&h.meta, left.col))
             || !filters.iter().all(|f| f.accepts(&h, &pref, a))
             || !q.accepts(&mut h, &pref, a, false)
@@ -117,8 +274,8 @@ pub(crate) fn align(c: &Connection, a: &Value) -> Fallible<Value> {
             continue;
         }
         let key = source_key(&h.values[left.col]);
-        let ids = index.get_mut(&key);
-        let n = ids.as_ref().map_or(0, |e| e.0.len());
+        let run = index.get_mut(&key);
+        let n = run.as_ref().map_or(0, |e| e.ids.len());
         let status = match n {
             0 if key.is_empty() => {
                 blank += 1;
@@ -137,81 +294,87 @@ pub(crate) fn align(c: &Connection, a: &Value) -> Fallible<Value> {
                 "many"
             }
         };
-        if !matches!(filter, "" | "all") && filter != status {
-            continue;
-        }
-        let ids: &[i64] = if let Some((ids, used)) = ids {
-            *used += 1;
-            details += n;
-            if *used == 1 {
-                distinct += n;
-            } else if unique {
+        let (ids, pick): (&[i64], Pick) = if let Some(run) = run {
+            run.uses += 1;
+            let first = run.uses == 1;
+            let (all, new) = if fields.enabled() {
+                let equal = groups.find(run.code, checks::token(&h.values, &fields.left));
+                summary.select(filter, run.code, first, n, equal, &groups.sets)
+            } else {
+                (Pick::All, if first { Pick::All } else { Pick::None })
+            };
+            if !by_value && !matches!(filter, "" | "all") && filter != status {
                 continue;
             }
-            ids
-        } else if unique {
+            details += all.count(n, &groups.sets);
+            distinct += new.count(n, &groups.sets);
+            if let Some(empty) = &mut empty {
+                empty.include(&run.ids, new, &groups.sets, task)?;
+            }
+            (&run.ids, if unique { new } else { all })
+        } else if unique || (!matches!(filter, "" | "all") && filter != status) {
             continue;
         } else {
-            &[]
+            (&[], Pick::All)
         };
         let start = total;
-        total += n.max(1);
-        for pos in start.max(offset)..total.min(offset.saturating_add(limit)) {
-            let seq = pos - start;
-            let (row, values) = if let Some(id) = ids.get(seq) {
+        total += pick.count(n.max(1), &groups.sets);
+        for pos in start.max(offset)..total.min(end) {
+            check(task)?;
+            let seq = pick.ordinal(pos - start, &groups.sets);
+            let (row, mut values) = if let Some(id) = ids.get(seq) {
                 let (rn, raw): (u32, String) =
                     get.query_row(params![right.id, id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-                reply_bytes += raw.len();
+                if export.is_none() {
+                    reply_bytes += raw.len();
+                }
                 (Some(rn), serde_json::from_str::<Vec<String>>(&raw)?)
             } else {
                 (None, vec![])
             };
+            right.mask(&mut values);
+            if let Some(export) = &mut export {
+                export.push(&h, row, &values, status, &fields)?;
+                continue;
+            }
             reply_bytes += h.values.iter().map(String::len).sum::<usize>();
             if reply_bytes > 12 * 1024 * 1024 {
                 return Err("本页长文本过多，请减少每页行数".into());
             }
-            items.push(
-                json!({"left":h.values,"sourceRow":h.row,"right":values,"targetRow":row,
-                "status":status,"ordinal":seq+1,"count":n}),
-            );
+            let mut item = json!({"left":h.values,"sourceRow":h.row,"right":values,"targetRow":row,
+                "status":status,"ordinal":seq+1,"count":n});
+            fields.annotate(&mut item, &h.values, &values);
+            items.push(item);
         }
+    }
+    if export.is_some() {
+        if a["expectedRows"]
+            .as_u64()
+            .is_some_and(|n| n != total as u64)
+        {
+            return Err("比对结果已变化，请重新比对后导出".into());
+        }
+        return Ok((Value::Null, total));
     }
     // Only materialize source multiplicities for this page. Each matched
     // run is counted across the entire filtered master, even on page one.
     for item in &mut items {
         let key = source_key(text(&item["left"][left.col]));
-        item["sourceCount"] = index.get(&key).map_or(0, |entry| entry.1).into();
+        item["sourceCount"] = index.get(&key).map_or(0, |entry| entry.uses).into();
         item["key"] = key.into();
     }
-    let mut empty = vec![];
-    if yes(&a["hideEmpty"]) && index.values().any(|e| e.1 > 0) {
-        // A nonempty cell on a later page must keep its column on page one.
-        let mut candidates: Vec<_> = (0..right.headers.len()).collect();
-        let mut scan =
-            c.prepare("SELECT id,values_json FROM rows WHERE sheet_id=?1 ORDER BY excel_row_num")?;
-        let mut data = scan.query([right.id])?;
-        while let Some(r) = data.next()? {
-            check(task)?;
-            let values: Vec<String> = serde_json::from_str(&r.get::<_, String>(1)?)?;
-            let id = r.get::<_, i64>(0)?;
-            if index
-                .get(&target_key(&values[right.col]))
-                .is_some_and(|(ids, used)| {
-                    *used > 0 && (!visible || ids.binary_search(&id).is_ok())
-                })
-            {
-                candidates.retain(|&i| values[i].trim().is_empty());
-                if candidates.is_empty() {
-                    break;
-                }
-            }
-        }
-        empty = candidates.into_iter().map(|i| &right.headers[i]).collect();
+    let empty: Vec<_> = empty
+        .into_iter()
+        .flat_map(Empty::finish)
+        .chain(right.hidden.iter().copied())
+        .map(|i| &right.headers[i])
+        .collect();
+    let mut result = json!({"items":items,"total":total,"details":details,"distinct":distinct,"one":one,"many":many,"none":none,"blank":blank,"empty":empty,
+        "revision":revision,"stale":left.stale||right.stale});
+    if fields.enabled() {
+        summary.write(&mut result);
     }
-    Ok(
-        json!({"items":items,"total":total,"details":details,"distinct":distinct,"one":one,"many":many,"none":none,"blank":blank,"empty":empty,
-        "revision":revision,"stale":left.stale||right.stale}),
-    )
+    Ok((result, total))
 }
 
 #[cfg(test)]
@@ -268,3 +431,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+pub(super) mod field_tests;

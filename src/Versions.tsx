@@ -5,6 +5,8 @@ import {ArrowDown,ArrowUp,ArrowLeft,ChevronLeft,ChevronRight,GitCompareArrows,Co
 import {useVirtualizer} from "@tanstack/react-virtual"
 import {isSplitSource,engine,num,distinct,copyTable,type SheetRef} from "./data"
 import {VersionGrid,VersionTimelineButton,type VersionSource as Source,type VersionPage,type Coverage} from "./VersionGrid"
+import {changeCount,copyChanges,rankedChanges,valueView,versionDirectories,versionViews,type VersionView} from "./versionFilters"
+import type {VersionDiffExport} from "../contracts/ipc"
 import "./Versions.css"
 
 type Order="created"|"modified"|"manual"
@@ -309,7 +311,7 @@ function Overview({dbId,revision,session,plans,active,open}:Access&{
     if(!live)return
     try{
      const page=await engine<VersionPage>("versions",{dbId,revision,session,includeHidden:p.sources.some(s=>s.hidden),keys:p.keys,sources:refs(p),limit:1,offset:0})
-     if(live)set(a=>[...a,{page:{...page,rows:[]}}])
+     if(live)set(a=>[...a,{page:{...page,rows:[],headers:[],fieldChanges:[],coverage:[]}}])
     }catch(e){if(live)set(a=>[...a,{error:String(e)}])}
    }
   }
@@ -334,16 +336,31 @@ function Compare({dbId,revision,session,catalog,plan,edit,change,sync,syncing}:A
  catalog:Source[];plan:Plan;edit:()=>void;change:(p:Plan)=>void
 }){
  const {keys,sources,order}=plan
- const [offset,move]=useState(0),[only,toggle]=useState(false)
+ const [offset,move]=useState(0),[view,setView]=useState<VersionView>("all")
+ const [field,setField]=useState<string>()
  const [draft,type]=useState(""),[filter,search]=useState("")
  const [attempt,retry]=useState(0),[info,message]=useState("")
- const width=new Set(sources.flatMap(s=>s.headers)).size
+ const directories=useMemo(()=>versionDirectories(sources),[sources])
+ const width=useMemo(()=>new Set(sources.flatMap(s=>s.headers)).size,[sources])
  const limit=Math.max(1,Math.min(100,Math.floor(20000/Math.max(width,1)),Math.floor(1000000/(Math.max(width,1)*sources.length))))
  const privateData=sources.some(s=>s.memoryOnly)
  const request=useMemo(()=>({dbId,revision,session,includeHidden:sources.some(s=>s.hidden),sources:refs(plan),
-  keys,offset,limit,filter,changesOnly:only}),[dbId,revision,session,plan,offset,limit,filter,only,attempt])
+  keys,offset,limit,filter,changesOnly:view==="differences",changeField:field,
+  changeKind:view==="differences"?"all" as const:view}),[dbId,revision,session,plan,offset,limit,filter,view,field,attempt])
  const [response,set]=useState<{request:typeof request;page?:VersionPage;error?:string}>()
  const {page,error}=response?.request===request?response:{}
+ const changes=useMemo(()=>rankedChanges(page?.fieldChanges??[],view),[page?.fieldChanges,view])
+ const affected=useMemo(()=>changes.filter(c=>changeCount(c,view)>0).length,[changes,view])
+ const activeFilter=!!filter||view!=="all"||!!field
+ const pendingSearch=draft.trim()!==filter
+ function chooseView(next:VersionView){
+  if(!valueView(next))setField(undefined)
+  setView(next);move(0)
+ }
+ function chooseField(name?:string){
+  if(name&&!valueView(view))setView("modified")
+  setField(name);move(0)
+ }
  // Keep the chosen key(s) when switching between compatible sheets. A new
  // schema gets a separate recommendation, shown alongside its summary.
  const perSheet=useRef(new Map<string,Plan>())
@@ -357,7 +374,7 @@ function Compare({dbId,revision,session,catalog,plan,edit,change,sync,syncing}:A
  const [overview,show]=useState(false)
  function switchPlan(next:Plan){
   if(sources.every(s=>s.sheet===sources[0].sheet))perSheet.current.set(id(sources[0]),plan)
-  move(0);search("");type("");change(next)
+  chooseView(view==="differences"?"differences":"all");search("");type("");change(next)
  }
  useEffect(()=>{
   let live=true
@@ -368,7 +385,7 @@ function Compare({dbId,revision,session,catalog,plan,edit,change,sync,syncing}:A
   return ()=>{live=false}
  },[request])
  const stats=page?.stats
- const [saving,save]=useState(false)
+ const [saving,save]=useState<"all"|"filtered">()
  const [trial,propose]=useState<{plan:Plan;coverage?:Coverage[];error?:string}>()
  useEffect(()=>propose(undefined),[request])
  const duplicates=page?.coverage.some(c=>c.duplicate)
@@ -383,26 +400,34 @@ function Compare({dbId,revision,session,catalog,plan,edit,change,sync,syncing}:A
    propose(t=>t?.plan===next?{plan:next,coverage}:t)
   }catch(e){propose(t=>t?.plan===next?{plan:next,error:String(e)}:t)}
  }
- async function exportDiff(){
-  if(!page||privateData)return
-  save(true);message("正在导出当前工作表全部版本差异…")
+ async function exportDiff(exportScope:"all"|"filtered"){
+  const filtered=exportScope==="filtered"
+  if(!page||privateData||saving||syncing||(filtered&&(pendingSearch||!page.matchedDetails)))return
+  save(exportScope);message(filtered?"正在导出所有页的筛选差异…":"正在导出当前工作表全部版本差异…")
   try{
-   const result=await invoke<{path:string;count:number}|null>("export_book",{request:{format:"xlsx",fileName:"版本差异.xlsx",versionDiff:{...request,revision:page.revision}}})
-   message(result?"已导出 "+num(result.count)+" 条差异与待核对记录至 "+result.path:"已取消导出")
+   const output:VersionDiffExport={format:"xlsx",fileName:filtered?"版本差异-筛选.xlsx":"版本差异.xlsx",
+    versionDiff:{...request,revision:page.revision,exportScope}}
+   const result=await invoke<{path:string;count:number}|null>("export_book",{request:output})
+   message(result?"已导出"+(filtered?"筛选":"全部")+"差异 "+num(result.count)+" 条至 "+result.path:"已取消导出")
   }catch(e){message(String(e))}
-  finally{save(false)}
+  finally{save(undefined)}
  }
  async function copy(){
-  if(!page||privateData)return
-  const rows:string[][]=[]
-  for(const row of page.rows)row.cells.forEach((c,i)=>{
-   if(c.count)rows.push([row.key,page.headers[i],String(c.count),...c.values.map(v=>v??"（缺失）")])
-  })
+  if(!page||privateData||pendingSearch)return
+  const rows=copyChanges(page)
+  if(!rows.length)return
   try{
-   await copyTable({headers:[keys.join(" + ")||"行号","字段","修改次数",...sources.map((s,i)=>"V"+(i+1)+" "+s.file)],rows})
+   await copyTable({headers:[keys.join(" + ")||"行号","字段","修改次数",...sources.map((s,i)=>"V"+(i+1)+" "+(directories[i]?directories[i]+"/":"")+s.file)],rows})
    message("已复制 "+num(rows.length)+" 格的变更明细")
   }catch(e){message(String(e))}
  }
+ const hint=pendingSearch?"按 Enter 应用输入的查找条件，或清除输入。":
+  view==="net"?"各版都有这行和这列，且末版值不同于首版。空单元格也参与对比。":
+  view==="restored"?"曾还原指从首版起连续可比，改动后回到首版值。还原后再次修改也计入。":
+  view==="rows"?"悬停行状态查看增删发生在哪两版之间，包括中途删除后恢复的记录。":
+  view==="pending"?"待核对记录的主字段为空或在某版重复，无法确认增删和修改。":
+  view==="modified"?"蓝色标出命中格。"+(privateData?"临时对比不提供复制或导出。":"复制只取本页，筛选导出包含所有页的逐次修改。"):
+  "颜色越深，修改次数越多。时间来自本机文件属性，无法确定在线编辑时刻。"
  return <>
   <div className="line v-config">
    <button onClick={edit}><ArrowLeft/>调整版本与主字段</button>
@@ -413,7 +438,7 @@ function Compare({dbId,revision,session,catalog,plan,edit,change,sync,syncing}:A
   </div>
   {overview&&<Overview key={JSON.stringify(refs(plan))} {...{dbId,revision,session,plans}} active={plan} open={switchPlan}/>}
   <div className="v-strip">{sources.map((s,i)=><div key={id(s)} title={s.path+" · "+region(s)}>
-    <div className="line"><b>V{i+1}</b><strong className="clip">{s.file}</strong></div>
+    <div className="line"><b>V{i+1}</b><strong className="clip">{directories[i]&&directories[i]+"/"}{s.file}</strong></div>
     <small className="clip">{region(s)}</small>
     <small>创建　{date(s.createdMs)}</small>
     <small>修改　{date(s.modifiedMs)}</small>
@@ -431,31 +456,49 @@ function Compare({dbId,revision,session,catalog,plan,edit,change,sync,syncing}:A
    </div>
    {trial&&(trial.coverage?<CoveragePreview trial coverage={trial.coverage}/>:<small>{trial.error||"正在预览候选主字段，原对比尚未更改…"}</small>)}
   </div>}
-  <div className="line v-ops">
-   {stats&&<div className="line v-stats">
-    {stats.ambiguous?<span>可核对部分 · 修改 {num(stats.changes)} 次</span>:<strong>{num(stats.changedCells)} 格 · 修改 {num(stats.changes)} 次</strong>}
+  {stats&&<div className="line v-stats">
+    <small>{stats.ambiguous?"可核对部分":"全表"}</small>
+    <strong>{num(stats.changedCells)} 格 · 修改 {num(stats.changes)} 次</strong>
     <span>新增 {num(stats.added)}</span><span>删除 {num(stats.removed)}</span>
     {!!added.length&&<span title={added.map(v=>"V"+(v.version+1)+" "+v.field).join("\n")}>新增字段 {num(added.length)}</span>}
     {!!removed.length&&<span title={removed.map(v=>"V"+(v.version+1)+" "+v.field).join("\n")}>删除字段 {num(removed.length)}</span>}
-   </div>}
-   <div className="grow"/>
-   <label><input type="checkbox" checked={only} onChange={e=>{toggle(e.target.checked);move(0)}}/>仅看差异</label>
+    {activeFilter&&<span className="v-match">命中 {num(page.total)} 条记录 · {num(page.matchedDetails??0)} 条明细</span>}
+  </div>}
+  <div className="line v-ops">
+   <select aria-label="筛选差异类型" value={view} onChange={e=>chooseView(e.target.value as VersionView)} title={hint}>
+    {Object.entries(versionViews).map(([key,label])=><option key={key} value={key}>{label}</option>)}
+   </select>
+   <select aria-label="筛选修改字段" className="v-field" value={field??""}
+    disabled={!field&&!changes.length} title={field?"仅看「"+field+"」字段的修改":"按全表命中格数排列。选择字段只看该列的改动。"}
+    onChange={e=>chooseField(e.target.value||undefined)}>
+    <option value="">{view==="rows"||view==="pending"?"不限定字段":"全部字段"+(changes.length?" · "+num(affected)+" 列"+(view==="net"||view==="restored"?"命中":"有修改"):"")}</option>
+    {field&&!page&&<option value={field}>{field}</option>}
+    {page&&changes.map(c=>{
+     const name=page.headers[c.column]
+     return <option key={c.column} value={name}>{name} · {num(changeCount(c,view))} 格{view==="net"||view==="restored"?"":" / "+num(c.changes)+" 次"}</option>
+    })}
+   </select>
    <form className="line" onSubmit={e=>{e.preventDefault();search(draft.trim());move(0)}}>
-    <input className="txt" placeholder="查找各版本中的值" aria-label="筛选版本行" value={draft} onChange={e=>type(e.target.value)}/>
+    <input className="txt grow" placeholder="查找各版本中的值" aria-label="筛选版本行" value={draft} onChange={e=>type(e.target.value)}/>
     {(draft||filter)&&<button className="icon" type="button" title="清除筛选" onClick={()=>{search("");type("");move(0)}}><X/></button>}
     <button className="icon" title="查找各版本中的值"><Search/></button>
    </form>
-   {privateData?<small>临时对比 · 不提供复制</small>:<button onClick={copy} disabled={!page?.rows.some(r=>r.cells.some(c=>c.count))} title="按单元格复制本页各版本中的值和修改次数"><Copy/>复制本页变化</button>}
-   {!privateData&&<button disabled={!page||saving||syncing} onClick={exportDiff} title="当前工作表全部版本，不受筛选或分页限制。包含字段修改、整行增删、结构变化和待核对记录。"><FileSpreadsheet/>{saving?"导出中…":"导出全部差异"}</button>}
+   {activeFilter&&<button className="bare" onClick={()=>{chooseView("all");search("");type("")}}>清除条件</button>}
+   <div className="grow"/>
+   {privateData?<small>临时对比 · 不提供复制或导出</small>:<>
+    <button onClick={copy} disabled={pendingSearch||!page?.rows.some(r=>r.cells.some(c=>c.count&&!c.excluded))} title="按单元格复制本页命中字段的各版本值和修改次数"><Copy/>复制本页变化</button>
+    {activeFilter&&<button disabled={!page?.matchedDetails||!!saving||syncing||pendingSearch} onClick={()=>exportDiff("filtered")} title="导出所有页命中的逐次明细，不含整表结构变化。"><FileSpreadsheet/>{saving==="filtered"?"导出中…":"导出筛选差异"}</button>}
+    <button className={activeFilter?"bare":""} disabled={!page||!!saving||syncing} onClick={()=>exportDiff("all")} title="当前工作表全部版本，不受筛选或分页限制。包含字段修改、整行增删、结构变化和待核对记录。">{!activeFilter&&<FileSpreadsheet/>}{saving==="all"?"导出中…":"导出全部差异"}</button>
+   </>}
   </div>
-  {page?<VersionGrid page={page} sources={sources} keys={keys} orderBy={order}/>:error?
+  {page?<VersionGrid page={page} sources={sources} keys={keys} orderBy={order} view={view} field={field} chooseField={chooseField}/>:error?
    <div className="center grow"><p className="error">{error}</p>
     {error.includes("来源有变化")&&<button className="primary" disabled={syncing} onClick={()=>sync().catch(e=>message(String(e)))}>{syncing?"同步中…":"同步后重新对比"}</button>}
     <button onClick={()=>retry(n=>n+1)}>重试</button></div>:
    <div className="center grow"><RefreshCw className="spin"/><p>正在按版本对齐记录…</p>
     <button onClick={()=>engine("cancel").catch(e=>message(String(e)))}>取消</button></div>}
   <div className="line v-bottom">
-   <small className="clip grow" role="status" title={info}>{info||"统计覆盖全表。颜色越深，修改次数越多。时间来自本机文件属性，无法确定在线编辑时刻。"}</small>
+   <small className="clip grow" role="status" title={info||hint}>{info||hint}</small>
    {page&&<><small>{num(page.total)} 条　{page.total?offset+1:0}–{offset+page.rows.length}</small>
     <button className="icon" title="上一页" onClick={()=>move(Math.max(0,offset-limit))} disabled={!offset}><ChevronLeft/></button>
     <button className="icon" title="下一页" onClick={()=>move(offset+limit)} disabled={offset+limit>=page.total}><ChevronRight/></button></>}

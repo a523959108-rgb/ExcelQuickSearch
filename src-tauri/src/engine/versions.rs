@@ -1,7 +1,9 @@
 //! Compare published blocks in the order selected by the user. Never use an
 //! intermediate, retired, unavailable or stale file version for a comparison.
 use super::*;
+use changes::{CellChanges, FieldChanges, Selection};
 use std::sync::Mutex;
+mod changes;
 mod private;
 mod report;
 pub use private::{clear_private, unlock_private};
@@ -182,12 +184,19 @@ fn sources(c: &Connection, a: &Value) -> Fallible<(Vec<Source>, Vec<String>)> {
         return Err("主字段已失效，请重新选择".into());
     }
     let mut sources: Vec<Source> = vec![];
+    let key_names: HashSet<_> = keys.iter().collect();
     for (origin, positions, file) in blocks {
         let columns: Vec<_> = union.iter().map(|k| positions.get(k).copied()).collect();
         let mut shared = vec![];
 
         if let Some(prev) = sources.last() {
             for (col, (&old, &new)) in prev.columns.iter().zip(&columns).enumerate() {
+                // A matched record already has equal trimmed key components.
+                // Keep the source strings for inspection, but don't turn key
+                // padding into a value change or a timeline event.
+                if key_names.contains(&union[col]) {
+                    continue;
+                }
                 if let (Some(i), Some(j)) = (old, new) {
                     shared.push((col, i, j));
                 }
@@ -394,8 +403,9 @@ struct Page<'a> {
     report: Option<&'a mut report::Report>,
     headers: &'a [String],
     sources: &'a [Source],
-    filter: String,
-    changes_only: bool,
+    selection: Selection,
+    field_changes: Vec<FieldChanges>,
+    matched_details: usize,
     offset: usize,
     limit: usize,
     stats: Stats,
@@ -431,13 +441,24 @@ impl Page<'_> {
                 .collect::<Vec<_>>()
                 .join(" · ")
         };
-        let mut counts = HashMap::<usize, usize>::new();
+        let mut counts = HashMap::<usize, CellChanges>::new();
+        let matches = self.selection.matches_text(&key, &values);
+        // A report doesn't return global statistics. Skip nonmatching rows
+        // before allocating any state for their transitions.
+        if self.report.is_some() && !matches {
+            return Ok(());
+        }
+        let rows_selected = matches && self.selection.includes_rows();
+        let mut details = 0;
         let mut changed = false;
         let status = if ambiguous {
-            if let Some(book) = self.report.as_mut() {
-                let row = values[first.version].as_ref().unwrap();
-                let missing = key_parts(source, row).contains(&"");
-                book.pending(&key, first, row, missing)?;
+            if matches && self.selection.includes_pending() {
+                details += 1;
+                if let Some(book) = self.report.as_mut() {
+                    let row = values[first.version].as_ref().unwrap();
+                    let missing = key_parts(source, row).contains(&"");
+                    book.pending(&key, first, row, missing)?;
+                }
             }
             self.stats.ambiguous += 1;
             "ambiguous"
@@ -447,16 +468,22 @@ impl Page<'_> {
                 match (&pair[0], &pair[1]) {
                     (None, None) => {}
                     (None, Some(row)) => {
-                        if let Some(book) = self.report.as_mut() {
-                            book.row(&key, i, true, numbers[i + 1].unwrap(), row)?;
+                        if rows_selected {
+                            details += 1;
+                            if let Some(book) = self.report.as_mut() {
+                                book.row(&key, i, true, numbers[i + 1].unwrap(), row)?;
+                            }
                         }
                         delta.added += 1;
                         self.stats.added += 1;
                         changed = true;
                     }
                     (Some(row), None) => {
-                        if let Some(book) = self.report.as_mut() {
-                            book.row(&key, i, false, numbers[i].unwrap(), row)?;
+                        if rows_selected {
+                            details += 1;
+                            if let Some(book) = self.report.as_mut() {
+                                book.row(&key, i, false, numbers[i].unwrap(), row)?;
+                            }
                         }
                         delta.removed += 1;
                         self.stats.removed += 1;
@@ -467,18 +494,31 @@ impl Page<'_> {
 
                         for &(col, l, r) in &source.shared {
                             if old[l] != new[r] {
-                                if let Some(book) = self.report.as_mut() {
-                                    book.change(
-                                        &key,
-                                        i,
-                                        &self.headers[col],
-                                        &old[l],
-                                        &new[r],
-                                        numbers[i].unwrap(),
-                                        numbers[i + 1].unwrap(),
-                                    )?;
+                                if self.report.is_some() && !self.selection.includes_column(col) {
+                                    continue;
                                 }
-                                *counts.entry(col).or_default() += 1;
+                                let summary = self.field_changes.get_mut(col);
+                                let cell = counts.entry(col).or_insert_with(|| {
+                                    self.selection.cell(col, self.sources, &values, summary)
+                                });
+                                cell.count += 1;
+                                if let Some(field) = self.field_changes.get_mut(col) {
+                                    field.changes += 1;
+                                }
+                                if matches && cell.selected {
+                                    details += 1;
+                                    if let Some(book) = self.report.as_mut() {
+                                        book.change(
+                                            &key,
+                                            i,
+                                            &self.headers[col],
+                                            &old[l],
+                                            &new[r],
+                                            numbers[i].unwrap(),
+                                            numbers[i + 1].unwrap(),
+                                        )?;
+                                    }
+                                }
                                 self.stats.changes += 1;
                                 delta.changed_cells += 1;
                             }
@@ -498,17 +538,12 @@ impl Page<'_> {
             }
         };
         if self.report.is_some()
-            || (self.changes_only && status == "same")
-            || (!self.filter.is_empty()
-                && !query::fold(&key).contains(&self.filter)
-                && !values
-                    .iter()
-                    .flatten()
-                    .flatten()
-                    .any(|s| query::fold(s).contains(&self.filter)))
+            || !matches
+            || (details == 0 && !self.selection.includes_unchanged())
         {
             return Ok(());
         }
+        self.matched_details += details;
         self.total += 1;
         if self.total <= self.offset || self.rows.len() >= self.limit {
             return Ok(());
@@ -524,7 +559,12 @@ impl Page<'_> {
                     .zip(&values)
                     .map(|(s, row)| s.columns[col].and_then(|k| row.as_ref()?.get(k)))
                     .collect();
-                json!({"count":counts.get(&col).copied().unwrap_or_default(),"values":series})
+                let change = counts.get(&col);
+                let mut cell = json!({"count":change.map_or(0,|c| c.count),"values":series});
+                if change.is_some_and(|c| !c.selected) {
+                    cell["excluded"] = true.into();
+                }
+                cell
             })
             .collect::<Vec<_>>();
         let mut record = json!({"key":key,"status":status,"rowNumbers":numbers});
@@ -555,7 +595,19 @@ fn compare(
     check(task)?;
     let (_, revision) = revision(c, a)?;
     let (sources, headers) = sources(c, a)?;
+    let filtered_export = report.is_some() && a["exportScope"] == "filtered";
+    let selection =
+        if (report.is_some() && !filtered_export) || (report.is_none() && yes(&a["previewKeys"])) {
+            // Preserve legacy exports, even if a client passes its entire page
+            // request (including a search, row filters or page offset).
+            Selection::default()
+        } else {
+            Selection::parse(a, &headers)?
+        };
     let changes = structure(&sources, &headers);
+    if filtered_export && selection.includes_unchanged() && text(&a["filter"]).trim().is_empty() {
+        return Err("请先设置记录或字段筛选，再导出筛选差异".into());
+    }
     let mut pool = TextPool::default();
     let groups = groups(c, &sources, task, &mut pool)?;
     let coverage = coverage(&groups, sources.len());
@@ -572,17 +624,28 @@ fn compare(
         Ok(())
     };
     if let Some(book) = report.as_mut() {
-        book.setup(a, &sources, &headers, &changes)?;
+        let scope = filtered_export.then(|| selection.describe(&headers, a));
+        book.setup(a, &sources, &headers, &changes, scope.as_deref())?;
     } else if yes(&a["previewKeys"]) {
         ensure_current()?;
         return Ok(json!({"revision":revision,"coverage":coverage}));
     }
     let mut page = Page {
-        report,
         headers: &headers,
         sources: &sources,
-        filter: query::fold(text(&a["filter"]).trim()),
-        changes_only: yes(&a["changesOnly"]),
+        selection,
+        field_changes: if report.is_some() {
+            vec![]
+        } else {
+            (0..headers.len())
+                .map(|column| FieldChanges {
+                    column,
+                    ..Default::default()
+                })
+                .collect()
+        },
+        report,
+        matched_details: 0,
         offset: a["offset"].as_u64().unwrap_or(0) as usize,
         limit: a["limit"].as_u64().unwrap_or(100).clamp(1, 1000) as usize,
         stats: Stats {
@@ -604,7 +667,12 @@ fn compare(
         }
     }
     ensure_current()?;
-    let mut reply = json!({"revision":revision,"headers":headers,"total":page.total,"stats":page.stats,"coverage":coverage,"structure":changes});
+    if page.report.is_some() {
+        return Ok(Value::Null);
+    }
+    page.field_changes.retain(|f| f.changed_cells > 0);
+    let mut reply = json!({"revision":revision,"headers":headers,"total":page.total,"stats":page.stats,"coverage":coverage,"structure":changes,
+        "fieldChanges":page.field_changes,"matchedDetails":page.matched_details});
     reply["rows"] = Value::Array(page.rows);
     Ok(reply)
 }
@@ -614,7 +682,7 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    fn fixture(data: &[&str]) -> Res<(tempfile::TempDir, PathBuf, Value)> {
+    pub(super) fn fixture(data: &[&str]) -> Res<(tempfile::TempDir, PathBuf, Value)> {
         let dir = tempfile::tempdir().map_err(err)?;
         let root = dir.path().join("source");
         fs::create_dir(&root).map_err(err)?;
@@ -1001,3 +1069,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod filter_tests;

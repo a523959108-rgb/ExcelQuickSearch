@@ -3,11 +3,13 @@ import {
   ArchiveRestore, CalendarDays, CheckCircle2, Columns3, Database, DatabaseZap, FileInput,
   FileSpreadsheet, FolderOpen, History, LoaderCircle, Settings2, UsersRound, X
 } from 'lucide-react'
+import {inQueryFolder} from './outputLocation'
 import {Modal} from './Chrome'
 import {basename, copyText, num} from './data'
 import {version} from '../package.json'
-import {split, cancelSplit, watchSplit, splitPick, type Info, type Plan, type Preview, type SplitResult} from './splitApi'
+import {split, cancelSplit, watchSplit, splitPick, type ImportPreview, type Info, type Plan, type Preview, type SplitResult} from './splitApi'
 import {SplitCalendar, SplitChecks, periodText, type Period} from './SplitControls'
+import {SplitImportReview} from './SplitImportReview'
 import './SplitDesk.css'
 
 type Rules = {customerConfig:string, regionConfig:string}
@@ -28,15 +30,17 @@ const readSettings = (db:string)=>{
 
 // This component owns the entire split session. Pending imports exist only in
 // memory, never in persisted settings, and only originate from the split picker.
-export function SplitDesk() {
+export function SplitDesk({folders}:{folders:string[]}) {
   const [defaults,init]=useState<Defaults>()
   const [db,selectDb]=useState('')
   const [info,update]=useState<Info>(empty)
   const [rules,changeRules]=useState<Rules>(blank)
   const [lists,setLists]=useState<Lists>()
   const [files,setFiles]=useState<string[]>([])
+  const [importPreview,setImportPreview]=useState<ImportPreview>()
   const [legacy,setLegacy]=useState('')
   const [output,destination]=useState('')
+  const [separate,setSeparate]=useState(true)
   const [period,setPeriod]=useState<Period>(allDays)
   const [customer,setCustomer]=useState('')
   const [region,setRegion]=useState('')
@@ -104,10 +108,10 @@ export function SplitDesk() {
   async function mount(path:string,create:boolean,base:Defaults) {
     const data=await split<Info>(create?'create':'info',{db:path})
     const pref=readSettings(path)
-    setFiles([]);setLegacy('');setDraft(undefined);setResult(undefined)
+    setFiles([]);setImportPreview(undefined);setLegacy('');setDraft(undefined);setResult(undefined)
     setHistory(Array.isArray(pref.history)?pref.history:[])
     setLists(undefined);checkNames(new Set())
-    destination(pref.output||base.output)
+    destination(pref.output||base.output);setSeparate(true)
     selectDb(path);populate(data)
     localStorage.setItem('split.db',path)
     window.dispatchEvent(new Event('split-db-changed'))
@@ -148,15 +152,28 @@ export function SplitDesk() {
   function pickFiles() {
     void run('选择文件',async()=>{
       const paths=await splitPick('files')
-      if(paths.length)setFiles(paths)
+      if(paths.length){setFiles(paths);setImportPreview(undefined)}
     })
   }
+  function checkImport() {
+    if(!db||!files.length||lock.current)return
+    void run('预检导入',async()=>{
+      const preview=await split<ImportPreview>('import_preview',{db,files})
+      setImportPreview(preview)
+      log('预检完成，涉及 '+num(preview.dayCount)+' 个业务日，尚未写入拆分库。')
+    })
+  }
+  function cancelImport() {
+    if(lock.current)return
+    setFiles([]);setImportPreview(undefined);close()
+  }
   function importFiles(migrate:boolean) {
-    if(!db||!(migrate?legacy:files.length))return
-    show('');setResult(undefined)
+    if(lock.current||!db||!(migrate?legacy:files.length&&importPreview?.rows))return
+    show('');setResult(undefined);setImportPreview(undefined)
     void run(migrate?'迁移':'导入',async()=>{
       log(migrate?'正在迁移旧拆分库':'正在导入 '+files.length+' 份原始工作簿')
-      const data=await split<Info>(migrate?'migrate':'import',migrate?{db,path:legacy}:{db,files})
+      const data=migrate?await split<Info>('migrate',{db,path:legacy}):
+        await split<Info>('import_checked',{db,files,stamp:importPreview?.stamp})
       setFiles([]);setLegacy('');populate(data,true)
       window.dispatchEvent(new CustomEvent('split-db-changed',{detail:db}))
       log((migrate?'迁移':'导入')+'完成，库内共 '+num(data.rows)+' 行。快速查询中的快照需单独手动刷新。')
@@ -177,6 +194,7 @@ export function SplitDesk() {
   function openDir(path:string) {
     void split('folder',{path}).catch(report)
   }
+  const overlapsQuery=inQueryFolder(output,folders)
   const customers=lists?.customers||[]
   const problem=!db?'请选择拆分库':!info.rows?'请先导入正式拆分数据':!lists?'请在配置维护中重新加载配置':
     files.length?'请先导入或清除待导入文件':!customer?'请选择客户字段':!fields.size?'请至少选择一个输出字段':
@@ -184,7 +202,7 @@ export function SplitDesk() {
   function review() {
     if(problem||lock.current)return
     const plan:Plan={db,selected:info.fields.filter(f=>fields.has(f)),customer,region,regionConfig:rules.regionConfig,
-      start:period[0],end:period[1],names:customers.filter(x=>names.has(x)),output}
+      start:period[0],end:period[1],names:customers.filter(x=>names.has(x)),output,separate}
     setDraft(undefined);show('preview')
     void run('预览',async()=>{
       const preview=await split<Preview>('preview',plan)
@@ -198,15 +216,16 @@ export function SplitDesk() {
     void run('拆分导出',async()=>{
       log('正在导出 '+num(preview.rows)+' 行 · '+periodText(period))
       const saved=await split<SplitResult>('export',{...plan,stamp:preview.stamp})
-      const item={...saved,output:plan.output,when:new Date().toLocaleString('zh-CN')}
+      const item={...saved,output:saved.output||plan.output,when:new Date().toLocaleString('zh-CN')}
       setResult(item);setHistory(prev=>[item,...prev.slice(0,19)])
       log('导出完成，'+num(saved.rows)+' 行 · '+num(saved.files)+' 个文件。清单 '+saved.manifest)
+      if(saved.folderWarning)report(saved.folderWarning)
     })
   }
   function close() {
     show('');setDraft(undefined)
   }
-  const cancellable=['迁移','导入','预览','拆分导出'].includes(busy)
+  const cancellable=['迁移','导入','预检导入','预览','拆分导出'].includes(busy)
   const stopButton=cancellable&&<button disabled={stopping} onClick={cancel}>{stopping?'正在停止…':'停止任务'}</button>
   const status=<div className="line sd-status" role="status">
     {busy&&<><LoaderCircle className="spin"/><strong>正在{busy}…</strong></>}
@@ -297,15 +316,18 @@ export function SplitDesk() {
         {result&&<div className="line sd-result">
           <CheckCircle2/><strong>已导出 {num(result.rows)} 行 · {num(result.files)} 个文件</strong>
           <span className="grow clip" title={result.manifest}>本次清单 · {result.manifest}</span>
-          <button onClick={()=>openDir(result.output)}>打开输出目录</button>
+          <button onClick={()=>openDir(result.output)} title={result.output}>打开输出目录</button>
           <button className="icon" aria-label="关闭导出结果" onClick={()=>setResult(undefined)}><X/></button>
         </div>}
         <div className="sd-bottom line">
           <span className="sd-step">2</span>
           <div className="grow">
-            <div className="line"><strong>输出目录</strong><span className="clip" title={output}>{output}</span></div>
+            <div className="line"><strong>输出目录</strong>{overlapsQuery&&<strong className="warn" title="交付的 Excel 和清单会被快速查询作为普通文件收录，可能重复计数。建议更改目录。">位于查询范围内</strong>}<span className="clip" title={output}>{output}</span></div>
             <small className="clip">{problem||((names.size?num(names.size)+' 位客户':'全部客户')+' · '+num(fields.size)+' 列 · '+(period[0]?dateTitle:'按天')+' / '+(region||'未分区')+' / 客户.xlsx')}</small>
           </div>
+          <label className={separate?'':'warn'} title="取消勾选会沿用原目录，可能覆盖之前的同组工作簿">
+            <input type="checkbox" checked={separate} onChange={e=>setSeparate(e.target.checked)}/>每批新建交付目录
+          </label>
           <button onClick={chooseOutput}><FolderOpen/>更改目录</button>
           <button className="primary" disabled={!!problem} onClick={review}>预览拆分</button>
         </div>
@@ -313,25 +335,36 @@ export function SplitDesk() {
     </fieldset>
     {status}
     {panel==='calendar'&&<SplitCalendar dates={info.dates} period={period} apply={v=>{setPeriod(v);close()}} close={close}/>}
-    {panel==='import'&&<Modal title="导入一批正式明细" close={close} wide>
+    {panel==='import'&&importPreview&&<Modal title="核对本批导入范围" close={cancelImport} wide>
+      {importPreview.undated>0&&<p className="warn">无有效日期的明细仅在再次导入文件内容完全相同的 Excel 时替换。重新保存过的 Excel 或从旧 SQLite 库迁入的无日期明细可能重复，请核对。</p>}
+      <SplitImportReview db={db} files={files} preview={importPreview} back={()=>setImportPreview(undefined)}
+        cancel={cancelImport} submit={()=>importFiles(false)}/>
+    </Modal>}
+    {panel==='import'&&!importPreview&&<Modal title="导入一批正式明细" close={cancelImport} busy={!!busy} wide>
       <div className="sd-note">
         <strong>目标拆分库</strong>　{db}
         <p>只读取本次手动选定文件的第一张工作表。程序在前 30 行中识别表头，按已保存的公式结果读取。快速查询中的表格不会自动加入。</p>
       </div>
-      <div className="line">
+      <fieldset className="line sd-import-pick" disabled={!!busy}>
         {selectFiles}
         <span className="grow">{files.length?'已选 '+files.length+' 份工作簿':'请一次选齐同一批次的所有 Excel 文件'}</span>
         {files.length>0&&<button className="bare" onClick={()=>setFiles([])}>清除待导入文件</button>}
-      </div>
+      </fieldset>
       {files.length>0&&<ol className="sd-queue">{files.map(path=><li key={path} title={path}>{path}</li>)}</ol>}
       <p className="warn">本批次涉及的业务日期会整日替换原有明细，包括未再次提供的客户。当天分在多份表时，请同时选中全部文件。导入失败或提交前停止将回滚本批数据。</p>
       {message}
-      <div className="buttons"><button onClick={close}>返回</button>
-        <button className="primary" disabled={!files.length||!!busy} onClick={()=>importFiles(false)}>确认导入{files.length?' '+files.length+' 份':''}</button>
-      </div>
+      {busy==='预检导入'?<div className="line" role="status">
+        <LoaderCircle className="spin"/><strong>正在只读预检…</strong>
+        <span className="grow clip">{logs[0]}</span>{stopButton}
+      </div>:<div className="buttons">
+        <small className="grow">先核对各日期的原有行数和本批行数，确认后才会写入。</small>
+        <button disabled={!!busy} onClick={cancelImport}>取消导入</button>
+        <button className="primary" disabled={!files.length||!!busy} onClick={checkImport}>预检导入</button>
+      </div>}
     </Modal>}
     {panel==='migrate'&&<Modal title="核对迁移方向" close={close}>
       <p>从原客户拆分工具的旧 SQLite 文件只读迁入历史批次，并核对每月金额。</p>
+      <p className="warn">旧库没有原 Excel 的文件指纹。迁移后再次导入原表时，无有效日期的明细会保留旧记录并追加新记录。</p>
       <strong>旧 SQLite</strong><p>{legacy}</p>
       <strong>目标拆分库</strong><p>{db}</p>
       <div className="buttons"><button onClick={close}>取消</button>
@@ -392,7 +425,12 @@ export function SplitDesk() {
           <strong>来源 · {draft.plan.db}</strong>
           <p>{dateTitle} · 按「{draft.plan.customer}」拆分{region?' · 分区字段「'+region+'」':''} · {draft.plan.names.length?num(draft.plan.names.length)+' 位指定客户':'全部客户'} · {draft.plan.selected.length} 列</p>
           <div>{draft.plan.start?'仅导出日期范围内的明细，没有有效业务日期的行不会导出。':'按天分目录。没有有效业务日期的明细归入今天的目录。'}</div>
-          <span>输出至 {draft.plan.output}</span>
+          <div>输出目录 · {draft.plan.output}</div>
+          {inQueryFolder(draft.plan.output,folders)?<p className="warn" role="alert">此目录在当前快速查询的来源范围内。导出的 Excel 和清单会被当作新文件收录，可能重复计数。建议返回更改目录。</p>:
+           <small>请将交付目录放在快速查询的来源文件夹之外，避免查询时重复计数。</small>}
+          <strong className={draft.plan.separate?'accent':'warn'}>
+            {draft.plan.separate?'本批新建独立交付目录，名称包含导出时间和批次编号。':'兼容模式 · 沿用原目录'}
+          </strong>
           <details><summary>检查输出列和指定客户</summary>
             <div>{draft.plan.selected.join('、')}</div>
             <p>{draft.plan.names.join('、')||'全部客户'}</p>
@@ -411,7 +449,9 @@ export function SplitDesk() {
             </tr>)}</tbody>
           </table>
         </div>:<p>没有符合条件的明细，请返回检查客户字段、名单和日期。</p>}
-        <p>交付时请以本次 CSV 清单为准。输出目录可能保留旧文件，导出中途停止也可能保留已生成的工作簿。</p>
+        {draft.plan.separate?
+          <p>全部工作簿和 CSV 清单生成后，才会发布本批交付目录。停止任务不会影响之前的批次。</p>:
+          <p className="warn">同日期、分区和客户的旧工作簿可能被覆盖。原目录可能保留旧文件，中途停止也可能留下部分工作簿。交付前请核对本次 CSV 清单。</p>}
       </>}
       {message}
       {!busy&&<div className="buttons">
@@ -430,7 +470,7 @@ export function SplitDesk() {
             <strong>{item.when} · {num(item.files)} 个文件 · {num(item.rows)} 行</strong>
             <div>{item.manifest}</div>
           </div>
-          <button onClick={()=>openDir(item.output)}>打开目录</button>
+          <button onClick={()=>openDir(item.output)} title={item.output}>打开目录</button>
         </div>)}
       </div>
       <div className="line"><strong className="grow">本次会话 · 最近 200 条日志</strong>

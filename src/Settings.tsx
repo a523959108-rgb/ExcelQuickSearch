@@ -1,9 +1,10 @@
+import {SheetEditor} from "./DeferredDialogs"
 import {useEffect,useState,useRef,type ReactNode} from 'react'
 import {Cpu,ScrollText,Database,FolderOpen,FolderPlus,HardDriveDownload,LockKeyhole,ShieldCheck,Settings2,RefreshCw,CheckCircle2,RotateCw,TriangleAlert,FileSpreadsheet,Search,ArrowRight,ShieldOff,KeyRound,Trash2} from 'lucide-react'
 import {invoke} from '@tauri-apps/api/core'
 import {listen} from '@tauri-apps/api/event'
 import {Welcome,Modal} from './Chrome'
-import {SheetEditor} from './SheetEditor'
+import {rereadFile,rereadHint} from './rereadFile'
 import {engine,num,basename,isSplitSource,type Root} from './data'
 import type {OpenSplitSource} from './SplitSource'
 import {Acceleration} from './Acceleration'
@@ -15,7 +16,7 @@ type Options={startup:boolean,watch:boolean,minutes:number,backupDir:string|null
 type Info={settings:Options,encrypted:boolean,portable:boolean,size:number,main:number,free:number,compactIndex:boolean,warning:string}
 type Folder=Root&{enabled:boolean,state:string,lastScanMs:number,files:number,rows:number,error:string}
 type Doc={splitSource?:boolean,id:number,workspaceId:number,file:string,path:string,state:string,rows:number,lastGoodMs:number,error:string,blocks:{sheet:string,block:string,warnings:string[]}[]}
-type Health={roots:Folder[],files:Doc[]}
+type Health={roots:Folder[],files:Doc[],dbId:string,revision:number}
 type Mode='new'|'unlock'|'rekey'|'restore'|'private'
 type Opened={path:string,protected?:boolean,name:string}
 type Row=[string,number,string[]]
@@ -23,7 +24,11 @@ const admin=<T,>(op:string,args:object={})=>invoke<T>("admin",{op,args})
 const date=(n:number)=>n?new Date(n).toLocaleString('zh-CN',{hour12:false}):'暂无记录'
 const mb=(n:number)=>(n/1048576).toLocaleString('zh-CN',{maximumFractionDigits:2})+' MiB'
 const statuses:Record<string,string>={ok:'正常',offline:'离线',missing:'已删除',protected:'需密码',error:'读取失败',pending:'等待中',warn:'待复核',locked:'占用'}
-const state=(d:Doc)=>d.state==='ok'&&d.blocks.some(b=>b.warnings?.length)?'warn':d.state==='error'&&/占用|独占/.test(d.error)?'locked':d.state
+const state=(d:Doc)=>{
+ if(d.state==='ok'&&d.blocks.some(b=>b.warnings?.length))return 'warn'
+ if(d.state==='error'||d.state==='missing'&&d.error)return /占用|独占/.test(d.error)?'locked':'error'
+ return d.state
+}
 const nav=[['资料库',Database],['来源与表头',FolderOpen],['同步与偏好',Settings2],['诊断与日志',ScrollText],['计算与缓存',Cpu]] as const
 
 function Secret({mode,title,busy,error,submit,close}:{mode:Mode,title:string,busy:string,error:string,submit:(key:string)=>void,close:()=>void}){
@@ -61,7 +66,7 @@ function PrivateView({rows,close}:{rows:Row[],close:()=>void}){
 export function Settings({library,close,onLibrary,onRefresh,addSource}:Props){
  const [tab,pick]=useState(0),[id,folder]=useState(0),[status,filter]=useState(''),[q,query]=useState(''),[max,limit]=useState(60)
  const [busy,wait]=useState(''),[error,fail]=useState(''),[note,tip]=useState(''),[title,name]=useState('')
- const [info,set]=useState<Info>(),[health,list]=useState<Health>({roots:[],files:[]}),[keepHistory,keep]=useState(false)
+ const [info,set]=useState<Info>(),[health,list]=useState<Health>({roots:[],files:[],dbId:"",revision:0}),[keepHistory,keep]=useState(false)
  const [mode,modeSet]=useState<Mode>(),[source,edit]=useState<Doc>(),[doc,file]=useState(0),[rows,show]=useState<Row[]>()
  const [diagnostic,showLog]=useState(false)
  const [confirm,ask]=useState<{text:string,yes:()=>void}>()
@@ -108,6 +113,12 @@ export function Settings({library,close,onLibrary,onRefresh,addSource}:Props){
  }
  function apply(job:()=>Promise<unknown>,message='已更新'){
    perform('正在处理…',async()=>{await job();await reload();onRefresh();tip(message)})
+ }
+ function reread(d:Doc){
+   perform('正在重新读取「'+d.file+'」…',async()=>{
+     const target={id:d.id,file:d.file,splitSource:isSplitSource(d)}
+     tip(await rereadFile(target,health,engine,()=>{onRefresh();return reload()}))
+   })
  }
  const splitSource=(path?:string)=>addSource(path,()=>perform('读取来源…',async()=>{
    await reload();tip('只读快照已保存，可在工作表树中勾选或用于左右联查。')
@@ -163,9 +174,10 @@ export function Settings({library,close,onLibrary,onRefresh,addSource}:Props){
    {!visible.length&&<p>{health.roots.length?'未找到符合条件的文件。':'可添加存放 Excel 或 CSV 的文件夹，也可单独加入拆分库的只读快照。'}</p>}
    {visible.slice(0,max).map(d=><div className="file-row" key={d.id}>
      <div className="line"><FileSpreadsheet/><b className="clip grow" title={d.path}>{d.file}</b><span className={state(d)==='ok'?'accent':'warn'}>{statuses[state(d)]||d.state}</span>
-     {isSplitSource(d)?<small>只读快照</small>:<><button title="强制重读此文件" onClick={()=>apply(()=>engine('retry',{fileId:d.id}))}><RotateCw/>重试</button>
-     {d.state==='protected'?<button disabled={!/\.xlsx$/i.test(d.file)} onClick={()=>{file(d.id);dialog('private',d.file)}}>临时查阅</button>:<button disabled={d.state==='missing'} onClick={()=>edit(d)}>修正表头</button>}</>}</div>
-     <small>{d.blocks.length} 个表块 · {num(d.rows)} 行 · 上次成功读取 {date(d.lastGoodMs)}</small>
+     {isSplitSource(d)?<small>只读快照</small>:<><button title={d.path+"\n"+rereadHint} aria-label={"重新读取 "+d.path}
+       disabled={!health.roots.some(r=>r.id===d.workspaceId&&r.enabled)} onClick={()=>reread(d)}><RotateCw/>重新读取</button>
+     {d.state==='protected'?<button disabled={!/\.xlsx$/i.test(d.file)} onClick={()=>{file(d.id);dialog('private',d.file)}}>临时查阅</button>:<button disabled={state(d)==='missing'} onClick={()=>edit(d)}>修正表头</button>}</>}</div>
+     <small>{d.blocks.length} 个表块 · {d.rows>0&&d.state!=='ok'&&(d.state==='missing'?'历史记录 ':'旧版 ')}{num(d.rows)} 行 · 上次成功读取 {date(d.lastGoodMs)}</small>
      {d.error&&<div className="warn">{d.error}</div>}
      {d.blocks.map(b=>b.warnings?.length?<div key={b.sheet+b.block} className="warn">{b.sheet} / {b.block} · {b.warnings.join('，')}</div>:null)}
     </div>)}

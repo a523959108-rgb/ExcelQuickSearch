@@ -111,6 +111,26 @@ class XlsxInputTests(unittest.TestCase):
                 self.assertEqual((number, len(row)), (84, 16384))
                 self.assertIs(row[-1], False)
 
+    def test_plain_inline_text_matches_openpyxl_and_preserves_implicit_coordinates(self):
+        write_source(self.source, extra="""
+            <row r="84">
+              <c r="B84" t="inlineStr" s="1"><is><t xml:space="preserve"> 空 格 &amp; _x005F_X </t></is></c>
+              <c t="inlineStr"><is><t/></is></c>
+              <c t="inlineStr"><is><r><t>富</t></r><r><t>文本</t></r></is></c>
+              <c t="inlineStr"><is><t>尾列</t></is></c>
+              <c><v>12</v></c>
+            </row>
+        """)
+        with self.source.open("rb") as handle, open_input(handle, self.spill, None) as book:
+            ws = book.worksheets[0]
+            ws.reset_dimensions()
+            expected = list(ws.iter_rows(min_row=84, values_only=True))[0]
+            with ws._get_source() as xml:
+                number, row = list(worksheet_rows(ws, xml))[-1]
+            self.assertEqual(number, 84)
+            self.assertEqual(tuple(row), expected)
+            self.assertEqual(row, [None, " 空 格 & _x005F_X ", "", "富文本", "尾列", 12])
+
     def test_cancel_and_bad_string_id_release_temp_files(self):
         write_source(self.source, large=True, extra='<row r="99"><c r="A99" t="s"><v>999999</v></c></row>')
         event = threading.Event()

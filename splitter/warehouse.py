@@ -6,10 +6,12 @@ import csv
 import gzip
 import hashlib
 import json
+import os
 import sqlite3
 import tempfile
 import threading
 import uuid
+from collections import Counter
 from contextlib import closing, contextmanager, suppress
 from datetime import date, datetime
 from decimal import Decimal, localcontext
@@ -28,6 +30,8 @@ from core import ExportCancelled, field_choices, json_value, normalize_field, pa
 # retain text codes, booleans and numbers without guessing from the first rows.
 CELL = "UNION(s VARCHAR, i BIGINT, m DECIMAL(38,12), n DOUBLE, b BOOLEAN)"
 FORMAT = "excel-customer-splitter/1"
+STALE_IMPORT = "Excel 文件或拆分库已变化，请重新预检后再导入。"
+PREVIEW_DAYS = 366
 DDL = """
 CREATE TABLE library_format(version VARCHAR);
 CREATE TABLE batches(id VARCHAR, committed_at TIMESTAMP, input_rows BIGINT, replaced_rows BIGINT, overlap_days INTEGER);
@@ -103,33 +107,40 @@ class Utf8CsvOutput:
         return self.binary.write(record.encode("utf-8"))
 
 
-def spool_rows(path, columns, rows, event, audit=False):
+def snapshot_rows(columns, rows, event):
+    """The preflight and the actual writer must agree on blanks, dates and trailing columns."""
     keys = list(columns)
     date_positions = [keys.index(k) if k in columns else None for k in ("年", "月", "日")]
     dated = None not in date_positions
+    for index, (row_number, values) in enumerate(rows):
+        if index % 1024 == 0:
+            cancelled(event)
+        values = list(values)
+        if len(values) > len(keys):
+            expanded = sheet_columns([*columns.values(), *([None] * (len(values) - len(keys)))])
+            columns.update(expanded)
+            keys = list(columns)
+        values += [None] * (len(keys) - len(values))
+        if not any(v is not None and str(v).strip() for v in values):
+            continue
+        day = parse_date_parts(*(values[i] for i in date_positions)) if dated else None
+        yield row_number, values, day
+
+
+def spool_rows(path, columns, rows, event, audit=False):
     money = [monetary(name) for name in columns.values()]
     total = longest = 0
     audit_totals = {}
     with gzip.open(path, "wb", compresslevel=1) as file:
         writer = csv.writer(Utf8CsvOutput(file), lineterminator="\r\n")
-        for row_number, values in rows:
-            if total % 1024 == 0:
-                cancelled(event)
-            values = list(values)
-            if len(values) > len(keys):
-                expanded = sheet_columns([*columns.values(), *([None] * (len(values) - len(keys)))])
-                columns.update(expanded)
-                keys = list(columns)
+        for row_number, values, day in snapshot_rows(columns, rows, event):
+            if len(money) != len(columns):
                 money = [monetary(name) for name in columns.values()]
-            values += [None] * (len(keys) - len(values))
-            if not any(v is not None and str(v).strip() for v in values):
-                continue
-            day = parse_date_parts(*(values[i] for i in date_positions)) if dated else None
             cells = [wire(v, m) for v, m in zip(values, money)]
             longest = max(longest, writer.writerow([row_number, day, *cells]))
             if audit:
                 month = day.strftime("%Y-%m") if day else ""
-                count, sums = audit_totals.setdefault(month, [0, [Decimal(0) for _ in keys]])
+                count, sums = audit_totals.setdefault(month, [0, [Decimal(0) for _ in columns]])
                 audit_totals[month][0] = count + 1
                 for i, token in enumerate(cells):
                     if money[i] and token[:1] in ("i", "m", "n"):
@@ -138,17 +149,38 @@ def spool_rows(path, columns, rows, event, audit=False):
     return total, audit_totals, longest
 
 
-def spool_excel(item, workdir, event):
-    index, path = item
-    output = Path(workdir) / f"source-{index}.csv.gz"
+def file_revision(stat):
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
+def input_revisions(paths):
+    return [(str(p), file_revision(os.stat(p))) for p in paths]
+
+
+def check_batch_file(seen, index, fingerprint, total):
+    # Only compare complete Excel files within this selection. Repeated
+    # business rows and subsequent replays of a snapshot are legitimate.
+    if not total:
+        raise ValueError(f"第 {index} 份文件的首张工作表没有可导入的明细，请检查文件和表头后重新预检。")
+    previous = seen.setdefault(fingerprint, index)
+    if previous != index:
+        raise ValueError(f"第 {index} 份与第 {previous} 份文件内容完全相同，请移除重复副本后重新预检。")
+
+
+@contextmanager
+def excel_rows(path, workdir, event):
     digest = hashlib.sha256()
+    original = file_revision(os.stat(path))
     with open(path, "rb") as handle:
+        before = file_revision(os.fstat(handle.fileno()))
         for block in iter(lambda: handle.read(1024 * 1024), b""):
             cancelled(event)
             digest.update(block)
         handle.seek(0)
         try:
             with open_input(handle, workdir, event) as wb:
+                if not wb.worksheets:
+                    raise ValueError("没有可读取的工作表。")
                 ws = wb.worksheets[0]
                 # Read physical cells so incorrect worksheet dimensions or unlabelled
                 # trailing columns cannot truncate an otherwise valid snapshot.
@@ -168,10 +200,19 @@ def spool_excel(item, workdir, event):
                             break
                     columns = sheet_columns(labels)
                     remaining = chain(((p, v) for p, v in prefix if p > header), rows)
-                    total, _, longest = spool_rows(output, columns, remaining, event)
-                return output, str(path), ws.title, digest.hexdigest(), columns, total, longest
+                    yield ws.title, len(wb.worksheets), header, digest.hexdigest(), columns, remaining
         except ValueError as exc:
             raise ValueError(f"{path}：{exc}") from exc
+        if before != file_revision(os.fstat(handle.fileno())) or original != file_revision(os.stat(path)):
+            raise ValueError(STALE_IMPORT)
+
+
+def spool_excel(item, workdir, event):
+    index, path = item
+    output = Path(workdir) / f"source-{index}.csv.gz"
+    with excel_rows(path, workdir, event) as (sheet, _, _, fingerprint, columns, rows):
+        total, _, longest = spool_rows(output, columns, rows, event)
+    return output, str(Path(path).resolve()), sheet, fingerprint, columns, total, longest
 
 
 class Warehouse:
@@ -366,7 +407,88 @@ class Warehouse:
                 "CREATE OR REPLACE VIEW analysis_details AS SELECT " + ", ".join(projection) + " FROM details"
             )
 
-    def import_files(self, paths, progress=None, cancel_event=None):
+    def import_revision(self, paths):
+        last = self.db.execute("SELECT id FROM batches ORDER BY rowid DESC LIMIT 1").fetchone()
+        return str(self.path), file_revision(self.path.stat()), last, input_revisions(paths)
+
+    def import_stamp(self, paths, before, fingerprints):
+        # Each request has a new worker. Bind the confirmation to this library,
+        # its last committed batch and the ordered, full-file Excel digests.
+        if self.import_revision(paths) != before:
+            raise ValueError(STALE_IMPORT)
+        return hashlib.sha256(json.dumps([before, fingerprints]).encode()).hexdigest()
+
+    def preview_import(self, paths, workdir, progress, event):
+        # DuckDB's read-only connection keeps TEMP objects private. Only date
+        # counters enter this table, never cell values or customer names.
+        with self.lock, interruptible(event):
+            before = self.import_revision(paths)
+            self.db.execute("CREATE OR REPLACE TEMP TABLE preview_counts(day DATE, n BIGINT)")
+            counts = Counter()
+            sheets, fingerprints, seen = [], [], {}
+
+            def flush():
+                if counts:
+                    self.db.execute("INSERT INTO preview_counts SELECT unnest(?::DATE[]),unnest(?::BIGINT[])",
+                                    [list(counts), list(counts.values())])
+                    counts.clear()
+
+            for index, path in enumerate(paths, 1):
+                cancelled(event)
+                label = f"文件 {index}/{len(paths)}"
+                progress(f"正在读取{label} · 只读预检")
+                total = undated = 0
+                with excel_rows(path, workdir, event) as (sheet, sheet_count, header, fingerprint, columns, rows):
+                    for _, _, day in snapshot_rows(columns, rows, event):
+                        total += 1
+                        if total % 10000 == 0:
+                            progress(f"{label} 已预检 {total:,} 行")
+                        if day is None:
+                            undated += 1
+                        else:
+                            counts[day] += 1
+                            if len(counts) >= 4096:
+                                flush()
+                check_batch_file(seen, index, fingerprint, total)
+                fingerprints.append(fingerprint)
+                sheets.append(dict(sheet=sheet, sheetCount=sheet_count, headerRow=header, columns=len(columns),
+                                   rows=total, undated=undated, hasDateFields={"年", "月", "日"} <= columns.keys()))
+                progress(f"{label} 预检完成，{total:,} 行，无有效日期 {undated:,} 行")
+            cancelled(event)
+            flush()
+            progress("正在核对已有业务日期和无日期明细")
+            self.db.execute("""
+                CREATE OR REPLACE TEMP TABLE preview_days AS
+                SELECT day,coalesce(row_count,0) AS prior,incoming
+                FROM (SELECT day,sum(n)::BIGINT AS incoming FROM preview_counts GROUP BY day)
+                LEFT JOIN calendar USING(day)
+            """)
+            day_count, overlap, replaced, shrinking = self.db.execute("""
+                SELECT count(*),count(*) FILTER (WHERE prior>0),coalesce(sum(prior),0),
+                       count(*) FILTER (WHERE prior>incoming)
+                FROM preview_days
+            """).fetchone()
+            days = self.db.execute("""
+                SELECT day,prior,incoming FROM preview_days
+                ORDER BY (prior>incoming) DESC,(prior>0) DESC,day LIMIT ?
+            """, [PREVIEW_DAYS]).fetchall()
+            # Replay replaces only the matching files' undated rows. Skip
+            # scanning the detail columns for a previously unseen batch.
+            undated_replaced = 0
+            matches = "SELECT id FROM sources WHERE fingerprint IN (SELECT unnest(?::VARCHAR[]))"
+            if self.db.execute(matches + " LIMIT 1", [fingerprints]).fetchone():
+                undated_replaced = self.db.execute(
+                    f"SELECT count(*) FROM details WHERE business_date IS NULL AND source_id IN ({matches})",
+                    [fingerprints],
+                ).fetchone()[0]
+            cancelled(event)
+            return dict(sheets=sheets, rows=sum(s["rows"] for s in sheets), dayCount=day_count,
+                        overlapDays=overlap, replacedRows=replaced, shrinkingDays=shrinking,
+                        undated=sum(s["undated"] for s in sheets), undatedReplaced=undated_replaced,
+                        days=[dict(date=str(day), oldRows=prior, newRows=incoming) for day, prior, incoming in days],
+                        stamp=self.import_stamp(paths, before, fingerprints))
+
+    def import_files(self, paths, progress=None, cancel_event=None, *, stamp=None):
         if not paths:
             raise ValueError("请选择 Excel 文件")
         with (
@@ -374,19 +496,25 @@ class Warehouse:
             interruptible(cancel_event),
             tempfile.TemporaryDirectory(prefix=".split-import-", dir=self.path.parent) as tmp,
         ):
-            files = []
+            before = self.import_revision(paths) if stamp is not None else None
+            files, seen = [], {}
             for index, path in enumerate(paths):
                 cancelled(cancel_event)
                 label = f"文件 {index + 1}/{len(paths)}"
                 if progress:
                     progress(f"正在读取{label}")
                 file = spool_excel((index, path), tmp, cancel_event)
+                check_batch_file(seen, index + 1, file[3], file[5])
                 shape = f"{file[5]:,} 行、{len(file[4]):,} 列"
                 files.append((file, label, shape))
                 if progress:
                     progress(f"{label} 解析完成，{shape}")
             cancelled(cancel_event)
             with self.transaction():
+                if stamp is not None:
+                    fingerprints = [item[0][3] for item in files]
+                    if stamp != self.import_stamp(paths, before, fingerprints):
+                        raise ValueError(STALE_IMPORT)
                 batch = uuid.uuid4().hex
                 catalog = self.prepare_columns((item[0][4] for item in files), cancel_event)
                 for file, label, shape in files:
@@ -398,6 +526,8 @@ class Warehouse:
                     file[0].unlink()
                     if progress:
                         progress(f"已读取{label}，{shape} 已写入，等待提交")
+                if before is not None and input_revisions(paths) != before[-1]:
+                    raise ValueError(STALE_IMPORT)
                 message = self.publish(batch, cancel_event)
             if progress:
                 progress(message)
@@ -532,11 +662,18 @@ class Warehouse:
         # Use the same whitespace categories for customer selection and region matching.
         self.db.execute("CREATE OR REPLACE TEMP TABLE region_map(k VARCHAR, region VARCHAR)")
         mapping = {}
-        for rule in rules:
+        folders = {"未分区": ("未分区", "默认未分区")}
+        for index, rule in enumerate(rules, 1):
+            area = str(rule.get("name") or rule.get("code") or "未分区")
+            if region:
+                # Distinct logical groups must never share a delivery directory
+                # after Windows name cleanup, truncation or case folding.
+                folder = core.safe_filename(area, "未分区").casefold()
+                previous, label = folders.setdefault(folder, (area, f"第 {index} 项"))
+                if previous != area:
+                    raise ValueError(f"分区规则第 {index} 项与{label}在 Windows 下会生成同名目录，请修改分区名称后重新预览。")
             for value in rule.get("matchValues", []):
-                mapping.setdefault(
-                    normalize_field(value), str(rule.get("name") or rule.get("code") or "未分区")
-                )
+                mapping.setdefault(normalize_field(value), area)
         if mapping:
             self.db.executemany("INSERT INTO region_map VALUES (?,?)", list(mapping.items()))
 
@@ -585,13 +722,17 @@ class Warehouse:
         """
         return query, [folder or today, *params], [choices[label][0] for label in selected]
 
-    def export(self, output, selected, customer, region, rules, start, end, names, progress=None, event=None):
+    def export(self, output, selected, customer, region, rules, start, end, names, progress=None, event=None,
+               *, on_saved=None):
         with self.lock, interruptible(event):
             cancelled(event)
             today = date.today().isoformat()
             query, params, headers = self.export_query(
                 selected, customer, region, rules, start, end, names, today
             )
+            # Grab paths before opening the streaming detail cursor. Include
+            # earlier imports even after a newer batch replaced their rows.
+            sources = core.source_paths(self.db.execute("SELECT DISTINCT path FROM sources").fetchall())
             cursor = self.db.execute(query, params)
 
             def records():
@@ -621,7 +762,9 @@ class Warehouse:
                     def save():
                         nonlocal files
                         cancelled(event)
-                        path = core.save_group_workbook(workbook, directory, key, part)
+                        path = core.save_group_workbook(workbook, directory, key, part, sources=sources)
+                        if on_saved:
+                            on_saved(path, count)
                         writer.writerow([str(path.relative_to(root)), count])
                         files += 1
                         if progress:

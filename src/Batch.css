@@ -1,0 +1,34 @@
+.batch-editor .stack{min-width:0}
+.batch-editor select{max-width:41%;text-overflow:ellipsis}
+.batch-editor textarea{resize:vertical;max-height:19vh;min-height:46px;tab-size:8}
+.batch-editor .batch-split{gap:8px;min-height:30px}
+.batch-split select{height:28px}
+.batch-editor label{flex-shrink:0}
+.batch-scope{gap:4px}
+.batch-scope .bare{max-width:32%;padding-inline:3px}
+.batch-scope .txt{height:29px}
+.batchbar .within{max-width:240px}
+.batch-editor .line>.txt{min-width:0;flex:1}
+.batch-review .review-tabs{flex-wrap:wrap;gap:6px}
+.review-tabs button,.batch-review .previewtable button{height:27px;padding:2px 8px;font-size:12px}
+.batch-review p{margin:9px 0}
+.batch-review .previewtable{max-height:min(49vh,calc(100vh - 290px))}
+.batch-review .previewtable td{max-width:320px;text-overflow:ellipsis;white-space:pre;overflow:hidden}
+.batch-review td.batch-fields{min-width:300px;max-width:395px;white-space:normal}
+.batch-fields button{max-width:100%;margin:2px;font-size:12px;justify-content:flex-start}
+.batch-fields span,.batch-fields small{max-width:100%;overflow:hidden;text-overflow:ellipsis}
+.batch-fields small{color:var(--muted)}
+.batch-review .batch-note{display:block;margin-top:9px}
+.batch-review .buttons{margin-top:12px;flex-wrap:wrap;gap:7px}
+.batch-review .previewtable td:first-child{position:sticky;left:0;background:var(--wash);z-index:1}
+.batch-review .previewtable th{z-index:2}
+.batch-review .previewtable th:first-child{z-index:3}
+.batch-review .batch-links{position:sticky;right:0;background:var(--wash);box-shadow:-1px 0 var(--line)}
+.batch-review td.batch-links{z-index:1}
+.batch-review th.batch-links{z-index:3}
+.batch-review td:has(button){padding:3px 6px}
+@media(max-width:1140px){
+ .desk .batch-editor{padding-inline:10px;gap:12px}
+ .batch-editor .line{gap:6px}
+ .batch-editor .line label{font-size:12px;gap:3px}
+}
