@@ -2,6 +2,8 @@
 
 ## 0.6.0-beta.3 · 批量查漏、字段差异与拆分交付
 
+[Windows 下载](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.6.0-beta.3) · [六个场景与复审图解](docs/beta6/review-063.md) · [双工作台图解](docs/beta6/workbenches.md) · [构建与测试](https://github.com/a523959108-rgb/ExcelQuickSearch/actions/runs/51945317522) · [Windows 测试报告](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.3/Windows-tests.md) · [百万行压测数据](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.3/Windows-benchmark.csv) · [构建提交](https://github.com/a523959108-rgb/ExcelQuickSearch/commit/7145000d8d538b9e2c1e31f30c000d61f0f2fc9b)
+
 ### 快速查询
 
 - 左侧选择多张工作表后，无筛选浏览用索引统计各来源并直接取当页。三种视图均保留原行序、图钉与空列判断，统计不会把末页才有值的列当成空列。再次浏览同一版本时复用每个表块的空列标记。标记只在当前打开的查询库中有效，没有单元格内容，不写入磁盘。
