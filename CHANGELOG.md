@@ -2,7 +2,7 @@
 
 ## 0.6.0-beta.4 · 27 项复审修复
 
-[Windows 下载](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.6.0-beta.4) · [27 项修复与回归用例](docs/beta6/review-064.md) · [Windows 测试报告](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.4/Windows-tests.md) · [百万行压测数据](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.4/Windows-benchmark.csv) · [构建与测试](https://github.com/a523959108-rgb/ExcelQuickSearch/actions/workflows/windows.yml)
+[Windows 下载](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.6.0-beta.4) · [27 项修复与回归用例](docs/beta6/review-064.md) · [交互验收清单和 19 本样表](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.4/ExcelQuickSearch-Beta4-27-checks.zip) · [Windows 测试报告](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.4/Windows-tests.md) · [百万行压测数据](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.4/Windows-benchmark.csv) · [构建与测试](https://github.com/a523959108-rgb/ExcelQuickSearch/actions/runs/52106803352) · [构建提交](https://github.com/a523959108-rgb/ExcelQuickSearch/commit/37e8fa3ca6740c76147aa18b28716a14df1454f3)
 
 - **交付范围（S01–S04、C01、P01）**　客户按原名分开。空客户、0、布尔值与同名占位文字独立。名单格式错误阻止继续。同名列按字段标识恢复，无法判定时重新确认。收集行右键复制只输出已收集的可见字段，手动重关联遵守原来的可见范围。
 - **停止与回执（S08、S09）**　按任务标识接收提前或延迟的停止请求。提交前取消保留原批次。提交后据实返回结果，刷新失败提示核对。补测在四种停止时机后重新打开正式库核验。
