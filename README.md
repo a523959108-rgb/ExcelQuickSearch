@@ -2,19 +2,46 @@
 
 Windows 本地表格检索、批量对账、图钉对照和带列头导出。数据保存在本机，日常搜索和导出无需安装办公软件。以 Windows 11 x64 为主，支持调用 Excel 和 WPS 表格。
 
-## 0.6.0-beta.3 · 核对签约与收款，导入前先看影响范围
+## 0.6.0-beta.4 · 拆分按选定客户交付，跨表核对保留原选择
 
-[下载 Windows x64 安装包](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.3/ExcelQuickSearch-0.6.0-beta.3-x64-setup.exe) · [下载便携版](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.3/ExcelQuickSearch-0.6.0-beta.3-x64-portable.zip) · [样表 05–10](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.3/ExcelQuickSearch-0.6.0-beta.3-samples.zip) · [发布说明和校验值](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.6.0-beta.3) · [稳定版 0.4.0](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.4.0)
+[下载 Windows x64 安装包](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.4/ExcelQuickSearch-0.6.0-beta.4-x64-setup.exe) · [下载便携版](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.4/ExcelQuickSearch-0.6.0-beta.4-x64-portable.zip) · [样表 05–10](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.4/ExcelQuickSearch-0.6.0-beta.4-samples.zip) · [发布说明和校验值](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.6.0-beta.4) · [稳定版 0.4.0](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.4.0)
 
-[六个场景与复审图解](https://github.com/a523959108-rgb/ExcelQuickSearch/blob/beta/docs/beta6/review-063.md) · [双工作台图解](https://github.com/a523959108-rgb/ExcelQuickSearch/blob/beta/docs/beta6/workbenches.md) · [构建与测试](https://github.com/a523959108-rgb/ExcelQuickSearch/actions/runs/51945317522) · [Windows 测试报告](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.3/Windows-tests.md) · [百万行压测数据](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.3/Windows-benchmark.csv) · [构建提交](https://github.com/a523959108-rgb/ExcelQuickSearch/commit/7145000d8d538b9e2c1e31f30c000d61f0f2fc9b)
+[27 项修复与回归用例](https://github.com/a523959108-rgb/ExcelQuickSearch/blob/v0.6.0-beta.4/docs/beta6/review-064.md) · [交互验收清单和 19 本样表](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.4/ExcelQuickSearch-Beta4-27-checks.zip) · [Windows 测试报告](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.4/Windows-tests.md) · [百万行压测数据](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.4/Windows-benchmark.csv) · [构建与测试](https://github.com/a523959108-rgb/ExcelQuickSearch/actions/runs/52106803352) · [构建提交](https://github.com/a523959108-rgb/ExcelQuickSearch/commit/37e8fa3ca6740c76147aa18b28716a14df1454f3)
 
-这里保留稳定版源码。双工作台、逐字段比对、预检与 GitHub 更新请使用 [Beta 分支](https://github.com/a523959108-rgb/ExcelQuickSearch/tree/beta)。
+默认分支 `main` 保留 0.4.0 稳定版源码。双工作台与本次 27 项修复请查看 [Beta 分支](https://github.com/a523959108-rgb/ExcelQuickSearch/tree/beta) 或 [Beta 4 发布源码](https://github.com/a523959108-rgb/ExcelQuickSearch/tree/v0.6.0-beta.4)。
 
-- 签约与收款逐笔对照，多笔收款不会覆盖。第 10 组样表中 6 条收款能查出 3 条差异。[试用步骤](https://github.com/a523959108-rgb/ExcelQuickSearch/blob/beta/samples/10_签约收款核对/说明.txt)
-- 从左侧切换宽表时加快无条件浏览的统计和跳页，保留跨页空列判断。
-- 批量查找保留原序和重复项，筛选可按值勾选，下载可只保留通过筛选的已选行。多版本可以查找曾还原的值。
-- 旧库导入宽表提示内存不足时，在「数据拆分 → 配置维护」另存低内存副本，核对行数与批次后切换，再重新选择同日全部文件预检。原库和查询快照不变。
-- 数据拆分先预检日期和行数，再确认同日整日替换。默认每批单独输出。已有库继续使用，临时查询表不会送去拆分。
+**从旧版升级**　先备份正式拆分库。如果以前有漏行或表头识别问题，在工作表树点受影响文件的「重新读取」。文件较多时可在设置中点「强制重建」。手动规则、图钉和收集记录会保留。快速查询中的拆分库快照仍由你手动刷新。
+
+| 你要做的事 | 这版怎样操作 |
+| --- | --- |
+| 只给一个客户发文件 | 名单里 `A B`、`AB` 和 `ab` 分开勾选。名单配置错误、分区冲突或旧列名有歧义时先核对。选择「不分区」后下批沿用 |
+| 停止同日导入 | 提交前停止会保留旧批次。已提交时以回执为准，若提示读取失败，请先核对批次，避免重复导入 |
+| 按客户名查混合列 | 在「左右联查 → 批量比对」选择「客户」和「客户名称/编码」。看预览中「甲公司 / A001 → 甲公司」，也可切到取编码或整格。手选目标列只查该列 |
+| 检查另一个 Sheet 的变化 | 已确认的主字段能唯一对应时沿用，调序不计为修改。缺少对应列时先确认主字段，按行号须明确选择 |
+| 只复制或下载选中的明细 | 图钉和收集清单按已选且通过筛选的行交付。右键复制遵守收集字段。半选框表示只选了部分单元格。若所选字段都被隐藏，请先恢复列 |
+
+历史交付文件不会自动改写。若之前使用过相似客户名、同名金额列或停止过同日替换，请核对已有文件和批次，再继续分发。
+
+### 签约与收款示例
+
+[六个场景与复审图解](https://github.com/a523959108-rgb/ExcelQuickSearch/blob/v0.6.0-beta.4/docs/beta6/review-063.md) · [双工作台图解](https://github.com/a523959108-rgb/ExcelQuickSearch/blob/v0.6.0-beta.4/docs/beta6/workbenches.md) · [变更记录](CHANGELOG.md)
+
+在测试库中仅加入 [10 签约收款核对 / 查询用表](https://github.com/a523959108-rgb/ExcelQuickSearch/blob/v0.6.0-beta.4/samples/10_签约收款核对/说明.txt)，按下面的步骤复核。样表均为虚构数据。
+
+| 要解决的问题 | 怎么操作 | 预期结果 |
+| --- | --- | --- |
+| 客户名单有表头、空行和重复编码 | 搜 `file:签约`，在批量查询粘贴样表内的「待查客户.txt」，勾选首行是列名，取第 2 列并用作匹配列，按原序回填 | 6 个位置。第 1、2、6 行均有多条命中，第 5 行未找到。点原序号可单独核查和下载对应明细 |
+| 两本账列名不同，同一合同可能收了两笔 | 左右联查 → 批量比对。用合同编号匹配合同编码，再点「核对字段」，分别对照金额与经办人 | 6 条收款明细中 3 条有差异、2 条一致、1 条两边全空。合同 HT-004 没有收款。每条都保留，金额不自动相加 |
+| 筛选后想导出北区，担心选中过的南区也被带出 | 全部合并展示，先选中 12 行，再按分区勾选北区。下载时核对被筛选隐藏的行数 | 「已选全部」保留 12 行，点「仅下载已选且通过筛选的行」只剩 2 行。列头按当前可见列和顺序导出 |
+| 找回先改后还原的值 | 用第 06 组多版本样表，按合同编号对齐，筛「曾还原」，悬停查看原值和修改时间 | 可发现 100 → 120 → 100 → 130。下载「筛选差异」包含所有命中页的明细，下载「全部差异」忽略筛选 |
+
+**切换宽表**　在左侧树勾选同名工作表也能分清来源。直接浏览时先出首批，再用索引统计并定位分页。隐藏全空列会核对未显示的页，末页才有值的列也会保留。反复切换时复用本次打开期间核对过的空列标记，索引更新后重新核对。详见[宽表切换实测](https://github.com/a523959108-rgb/ExcelQuickSearch/blob/v0.6.0-beta.4/docs/beta6/review-063.md#点开第二张宽表等待时间花在哪里)。
+
+**核对规则**　核对字段只去首尾空白，`001` 与 `1`、`100` 与 `100.00` 均标为不同。先检查一对多、未匹配和双方全空，再汇总金额。列筛选可按值勾选，结果为零时也能从顶部修改。宽表左右边缘的箭头可移出被固定列遮挡的内容。
+
+**拆分交付**　先在拆分工作台「预检导入」，逐日检查旧行数、替换后行数和无日期行，确认同日文件已选齐。预检后文件或库变化需重做。默认「每批新建交付目录」，在整批写完并核对清单后才生成本次交付文件夹。临时查询资料不参加正式拆分。
+
+**旧库内存不足**　遇到 1 GiB 的分配错误，可在报错旁点「另存低内存副本」。校验通过后由你决定是否切换，原库保留。详见[操作步骤](#导入一份-excel-也报内存不足时)。
 
 同一个窗口顶部切换工作台，切换时保留各自的进度，重启后回到上次的工作台。已有 Beta 用户打开安装包点「更新」。便携版解压到新目录，保留 `npu`、`splitter` 和 `portable.flag`，启动 `ExcelQuickSearchBeta.exe`。无需安装 Python、DuckDB 或 Office。Windows 程序未使用 Authenticode 签名，需要 WebView2。稳定版和 Beta 可并装，避免同时打开同一数据库。
 
@@ -53,7 +80,7 @@ Windows 本地表格检索、批量对账、图钉对照和带列头导出。数
 ### 让拆分库和临时 Excel 一起查
 
 1. 在「快速查询」添加临时表所在文件夹。点底部「拆分库」，选择当前库或其他 `.duckdb`，确认「加入查询来源」。也可以从「只读查拆分库」进入。只做预览时不会建立快照。
-2. 在工作表树中勾选「拆分明细（只读）」和临时表，进入「左右联查」。任选一边作主表，指定对应列，点击单元格查明细，或按整列批量比对。试用[双工作台样表](https://github.com/a523959108-rgb/ExcelQuickSearch/tree/beta/samples/09_双工作台隔离)时可用「客户名称」关联。
+2. 在工作表树中勾选「拆分明细（只读）」和临时表，进入「左右联查」。任选一边作主表，指定对应列，点击单元格查明细，或按整列批量比对。试用[双工作台样表](https://github.com/a523959108-rgb/ExcelQuickSearch/blob/v0.6.0-beta.4/samples/09_双工作台隔离)时可用「客户名称」关联。
 3. 在本次运行中正式导入或迁移后，已加入该库的快速查询会提醒刷新。可以先继续核对，保存需要的结果后再点「刷新快照」。重启、文件夹同步和重建不会自动替换快照。使用外部工具更新后也请手动刷新。
 
 **保存范围**　加入时会把该库全部已提交的正式明细持久保存到当前查询资料库，预览筛选不限制复制范围。请留足磁盘空间，敏感数据建议使用加密查询库。快照序号仅在当前快照内有效。可在「来源与表头」停用或移除，已保存的图钉和备份独立保留。以上操作均不会修改拆分库、切换拆分目标或把临时表送去拆分。
@@ -62,15 +89,15 @@ Windows 本地表格检索、批量对账、图钉对照和带列头导出。数
 
 - 0.6.0-beta.1 及以后版本可在应用内更新，更早版本请运行上方安装包。两个工作台右上角都有「Beta 更新」，启动后和常驻每 24 小时自动检查，可关闭或手动检查。发现新版会显示「有更新」和变更摘要。只跟随本仓库的 Windows x64 Beta，稳定版不受影响。
 - 保存工作后点「更新并重启」，程序下载完整安装包，检查更新清单的 Ed25519 签名、目标版本、文件大小和 SHA-256，再交给安装器原地升级。同步、拆分和导出等任务未结束时会阻止安装。便携版和未注册的副本会下载已校验的 ZIP 并定位文件，退出后请解压到新目录，保留原数据。
-- 只有检查和下载更新需要访问 GitHub，无需登录，不上传工作簿、路径、搜索词或数据库。更新失败时可继续使用当前版本，或在 Release 手动下载。更新签名用于应用内校验，Windows 仍可能提示未知发布者。详见[发布与签名流程](https://github.com/a523959108-rgb/ExcelQuickSearch/blob/beta/docs/Beta-updates.md)。
+- 只有检查和下载更新需要访问 GitHub，无需登录，不上传工作簿、路径、搜索词或数据库。更新失败时可继续使用当前版本，或在 Release 手动下载。更新签名用于应用内校验，Windows 仍可能提示未知发布者。详见[发布与签名流程](https://github.com/a523959108-rgb/ExcelQuickSearch/blob/v0.6.0-beta.4/docs/Beta-updates.md)。
 
 ### 从原客户拆分工具继续工作
 
 1. 退出[原工具](https://github.com/a523959108-rgb/excel-customer-splitter)并备份旧库。进入「数据拆分」点「打开库」，选择原 `splitter.duckdb` 即可继续。更早的 `splitter.sqlite3` 请新建空拆分库，从「配置维护」执行「迁移旧 SQLite」，按成功批次核对行数和分月金额。快速查询原有的 SQLite / SQLCipher 库、图钉和配置保持独立。拆分库沿用原 DuckDB 格式，不继承查询库的密码保护。
 2. 导入只读取每份 `.xlsx` 或 `.xlsm` 的首张工作表，前 30 行识别表头。使用已保存的公式值，缺少缓存请先用 Excel / WPS 重算并保存。**同一业务日期的所有文件须一次选齐。** 新批次实际包含的日期会整日替换旧明细，导入失败或提交前停止会回滚。未出现的日期原样保留。
 3. 在「配置维护」加载原有 `customer_config.json` 和 `regions.json`。选择客户字段、可选分区和日期，勾选客户与输出列。无名单时覆盖全部客户。选日期范围会合并区间内明细，清除日期时按天输出，无有效日期的记录归入当天。
-4. 预览核对库路径、行数、客户和文件数，再确认导出。文件按「日期或范围 / 分区 / 客户.xlsx」保存，超限自动分卷。库或规则变化需重新预览。建议将输出目录放在查询监听目录外。重复导出可能替换同名文件或留下旧分卷，交付请以本次 CSV 清单为准。
-5. 验证两边没有混入数据，见 [09 双工作台隔离](https://github.com/a523959108-rgb/ExcelQuickSearch/blob/beta/samples/09_双工作台隔离/说明.txt)。两边同一天都有“示例青禾科技”，只有正式库的 FORMAL-001 应进入该客户文件。详见[拆分引擎、旧库和样本说明](https://github.com/a523959108-rgb/ExcelQuickSearch/blob/beta/splitter/README.md)。
+4. 预览核对库路径、行数、客户和文件数，再确认导出。文件按「日期或范围 / 分区 / 客户.xlsx」保存，超限自动分卷。库或规则变化需重新预览。建议将输出目录放在查询监听目录外。默认每批独立交付。关闭后，同组同分卷的历史导出可能被替换，旧分卷可能保留，交付请以本次 CSV 清单为准。
+5. 验证两边没有混入数据，见 [09 双工作台隔离](https://github.com/a523959108-rgb/ExcelQuickSearch/blob/v0.6.0-beta.4/samples/09_双工作台隔离/说明.txt)。两边同一天都有“示例青禾科技”，只有正式库的 FORMAL-001 应进入该客户文件。详见[拆分引擎、旧库和样本说明](https://github.com/a523959108-rgb/ExcelQuickSearch/blob/v0.6.0-beta.4/splitter/README.md)。
 
 ## 快速查询使用示例（延续 0.5.0-beta.3）
 
