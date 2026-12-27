@@ -1,0 +1,26 @@
+name: Wide tables
+on:
+  push:
+    branches: [perf/wide-100]
+    paths:
+      - '.github/workflows/wide.yml'
+permissions:
+  contents: read
+jobs:
+  capacity:
+    strategy:
+      matrix:
+        platform: [windows-2022, ubuntu-24.04]
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - name: Report storage for synthetic fixtures
+        shell: pwsh
+        run: |
+          Get-PSDrive -PSProvider FileSystem | Select-Object Name,Root,Used,Free | Format-Table -AutoSize
+          if ($IsWindows) {
+            Get-CimInstance Win32_ComputerSystem | Select-Object TotalPhysicalMemory,NumberOfLogicalProcessors
+          } else {
+            df -h /mnt
+            free -h
+          }
+
