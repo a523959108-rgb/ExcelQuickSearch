@@ -12,9 +12,9 @@ import tempfile
 import threading
 import uuid
 from collections import Counter
-from contextlib import closing, contextmanager, suppress
+from contextlib import closing, contextmanager, nullcontext, suppress
 from datetime import date, datetime
-from decimal import Decimal, localcontext
+from decimal import Decimal, Inexact, localcontext
 from itertools import chain, groupby
 from pathlib import Path
 from time import monotonic
@@ -25,7 +25,7 @@ from openpyxl.cell import WriteOnlyCell
 
 import core
 from xlsx_input import open_input, worksheet_rows
-from core import ExportCancelled, field_choices, json_value, normalize_field, parse_date_parts, sheet_columns
+from core import ExportCancelled, field_choices, json_value, parse_date_parts, sheet_columns
 
 # All five members are native, compressed columns. Mixed Excel columns can
 # retain text codes, booleans and numbers without guessing from the first rows.
@@ -169,6 +169,47 @@ def snapshot_rows(columns, rows, event):
         yield row_number, values, day
 
 
+def audit_row(months, day, amounts):
+    """Count and sum the same numeric types on both sides of a migration."""
+    month = day.isoformat()[:7] if day else "无日期"
+    if month not in months:
+        months[month] = [0, [0] * len(amounts), [Decimal(0)] * len(amounts)]
+    month_data = months[month]
+    month_data[0] += 1
+    _, counts, totals = month_data
+    for i, value in enumerate(amounts):
+        if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+            continue
+        # JSON floats and DuckDB DOUBLEs use the same shortest round-trip
+        # decimal. Never round a DOUBLE to the fixed 12-place storage type.
+        counts[i] += 1
+        totals[i] += Decimal(str(value))
+
+
+def verify_migration(db, file_id, physical, converted, expected, task, source, event):
+    metrics = [(label, col) for col, (label, (name, _)) in zip(physical, field_choices(converted).items())
+               if monetary(name)]
+    projection = ",".join(["business_date", *(col for _, col in metrics)])
+    # Stream just the audit columns using native types. Memory use for the
+    # two ledgers is proportional to months and metrics, not to detail rows.
+    records = db.sql(f"SELECT {projection} FROM details WHERE source_id=?", params=[file_id])
+    actual = {}
+    for index, row in enumerate(iter(records.fetchone, None)):
+        if index % 1024 == 0:
+            cancelled(event)
+        audit_row(actual, row[0], row[1:])
+    for month in sorted(expected.keys() | actual.keys()):
+        context = f"旧库对账失败，批次 {task}，{source}，{month}"
+        old_rows, old_counts, old_sums = expected.get(month, (0, [], []))
+        rows, counts, sums = actual.get(month, (0, [], []))
+        if old_rows != rows:
+            raise ValueError(f"{context}，旧库 {old_rows} 行，迁入 {rows} 行。")
+        for i, (label, _) in enumerate(metrics):
+            if old_counts[i] != counts[i] or old_sums[i] != sums[i]:
+                raise ValueError(f"{context}，列「{label}」旧库 {old_counts[i]} 个数值、合计 {old_sums[i]}，"
+                                 f"迁入 {counts[i]} 个数值、合计 {sums[i]}。")
+
+
 def spool_rows(path, columns, rows, event, audit=False, *, progress=None, label=""):
     money = [monetary(name) for name in columns.values()]
     tick = row_progress(progress, f"{label} 已解析")
@@ -182,12 +223,7 @@ def spool_rows(path, columns, rows, event, audit=False, *, progress=None, label=
             cells = [wire(v, m) for v, m in zip(values, money)]
             longest = max(longest, writer.writerow([row_number, day, *cells]))
             if audit:
-                month = day.strftime("%Y-%m") if day else ""
-                count, sums = audit_totals.setdefault(month, [0, [Decimal(0) for _ in columns]])
-                audit_totals[month][0] = count + 1
-                for i, token in enumerate(cells):
-                    if money[i] and token[:1] in ("i", "m", "n"):
-                        sums[i] += Decimal(token[1:])
+                audit_row(audit_totals, day, [v for v, m in zip(values, money) if m])
             total += 1
             tick(total)
     return total, audit_totals, longest
@@ -307,11 +343,19 @@ class Warehouse:
             raise
 
     @contextmanager
-    def transaction(self):
+    def transaction(self, event=None):
         self.db.execute("BEGIN")
         try:
             yield
-            self.db.execute("COMMIT")
+            # The last cancellation check, COMMIT and receipt form one
+            # boundary with the worker's stdin listener. Once committed,
+            # interrupts must never reach the following catalogue reads.
+            with getattr(event, "commit_lock", nullcontext()):
+                cancelled(event)
+                self.db.execute("COMMIT")
+                if event is not None:
+                    event.committed = True
+                    event.store = None
         except BaseException:
             # An interrupted query or failed COMMIT may have already aborted it.
             with suppress(duckdb.Error):
@@ -554,7 +598,7 @@ class Warehouse:
                 if progress:
                     progress(f"{label} 解析完成，{shape}")
             cancelled(cancel_event)
-            with self.transaction():
+            with self.transaction(cancel_event):
                 if stamp is not None:
                     fingerprints = [item[0][3] for item in files]
                     if stamp != self.import_stamp(paths, before, fingerprints):
@@ -573,9 +617,10 @@ class Warehouse:
                 if before is not None and input_revisions(paths) != before[-1]:
                     raise ValueError(STALE_IMPORT)
                 message = self.publish(batch, cancel_event)
+                fields = list(self.fields())
             if progress:
                 progress(message)
-            return batch, list(self.fields())
+            return batch, fields
 
     def migrate_sqlite(self, path, progress=None, cancel_event=None):
         uri = Path(path).resolve().as_uri() + "?mode=ro"
@@ -583,11 +628,14 @@ class Warehouse:
             self.lock,
             interruptible(cancel_event),
             closing(sqlite3.connect(uri, uri=True)) as old,
-            self.transaction(),
+            self.transaction(cancel_event),
             tempfile.TemporaryDirectory(dir=self.path.parent) as tmp,
             localcontext() as ctx,
         ):
-            ctx.prec = 60
+            # All finite binary64 exponents, plus headroom for summing up
+            # to BIGINT rows. A loss of precision must fail the transaction.
+            ctx.prec = 660
+            ctx.traps[Inexact] = True
             if cancel_event is not None:
                 old.set_progress_handler(cancel_event.is_set, 10000)
             old.execute("BEGIN")
@@ -665,25 +713,7 @@ class Warehouse:
                     file_id, physical = self.load_file(
                         batch, (spool, source, sheet, fingerprint, converted, total, longest), catalog
                     )
-                    metrics = [
-                        (i, c)
-                        for i, (c, name) in enumerate(zip(physical, converted.values()))
-                        if monetary(name)
-                    ]
-                    sums = [
-                        f"coalesce(sum(coalesce(union_extract({c},'m'),union_extract({c},'i')::DECIMAL(38,12),try_cast(union_extract({c},'n') as DECIMAL(38,12)))),0)"
-                        for _, c in metrics
-                    ]
-                    select = ",".join(["coalesce(strftime(business_date,'%Y-%m'),'')", "count(*)", *sums])
-                    actual = self.db.execute(
-                        f"SELECT {select} FROM details WHERE source_id=? GROUP BY 1", [file_id]
-                    ).fetchall()
-                    for month, count, *amounts in actual:
-                        expected_n, expected_sums = audit.pop(month)
-                        if count != expected_n or amounts != [expected_sums[i] for i, _ in metrics]:
-                            raise ValueError(f"旧库对账失败：{source} {month}")
-                    if audit:
-                        raise ValueError(f"旧库存在未迁移月份：{source}")
+                    verify_migration(self.db, file_id, physical, converted, audit, task, source, cancel_event)
                     verified += total
                 original = old.execute(
                     "SELECT count(*) FROM staging_row WHERE task_id=?", (task,)
@@ -705,9 +735,8 @@ class Warehouse:
         def column(label):
             return f"f{columns[choices[label][1]]}"
 
-        # Use the same whitespace categories for customer selection and region matching.
         self.db.execute("CREATE OR REPLACE TEMP TABLE region_map(k VARCHAR, region VARCHAR)")
-        mapping = {}
+        mapping = core.region_mapping(rules) if region else {}
         folders = {"未分区": ("未分区", "默认未分区")}
         for index, rule in enumerate(rules, 1):
             area = str(rule.get("name") or rule.get("code") or "未分区")
@@ -718,30 +747,26 @@ class Warehouse:
                 previous, label = folders.setdefault(folder, (area, f"第 {index} 项"))
                 if previous != area:
                     raise ValueError(f"分区规则第 {index} 项与{label}在 Windows 下会生成同名目录，请修改分区名称后重新预览。")
-            for value in rule.get("matchValues", []):
-                mapping.setdefault(normalize_field(value), area)
         if mapping:
             self.db.executemany("INSERT INTO region_map VALUES (?,?)", list(mapping.items()))
 
         def text_value(label):
             c = column(label)
             return f"""CASE union_tag({c}) WHEN 's' THEN union_extract({c},'s')
-                WHEN 'b' THEN CASE WHEN union_extract({c},'b') THEN 'True' ELSE 'False' END
-                WHEN 'm' THEN union_extract({c},'m')::DOUBLE::VARCHAR
-                ELSE {c}::VARCHAR END"""
+                WHEN 'b' THEN CASE union_extract({c},'b') WHEN true THEN 'True' WHEN false THEN 'False' END
+                WHEN 'm' THEN rtrim(rtrim(union_extract({c},'m')::VARCHAR,'0'),'.')
+                WHEN 'i' THEN union_extract({c},'i')::VARCHAR
+                WHEN 'n' THEN CASE WHEN union_extract({c},'n')=0 THEN '0'
+                                  ELSE union_extract({c},'n')::VARCHAR END END"""
 
         spaces = r"[\s\p{Z}\x1c-\x1f\x{0085}]"
 
         def normalized(expr):
             return f"lower(regexp_replace({expr},'{spaces}+','','g'))"
 
-        c = column(customer)
-        cust_text = f"""CASE WHEN union_extract({c},'i')=0 OR union_extract({c},'n')=0
-                        OR union_extract({c},'m')=0 OR union_extract({c},'b')=false THEN NULL
-                        ELSE {text_value(customer)} END"""
-        name_expr = (
-            f"coalesce(nullif(regexp_replace({cust_text},'^{spaces}+|{spaces}+$','','g'),''),'未识别客户')"
-        )
+        # Preserve the exact customer text for selection, grouping and file
+        # ownership. A genuinely missing/blank customer remains SQL NULL.
+        name_expr = f"nullif(regexp_replace({text_value(customer)},'^{spaces}+$',''),'')"
         region_expr = normalized(f"coalesce({text_value(region)},'')") if region else "NULL::VARCHAR"
         params = []
         filters = []
@@ -753,8 +778,8 @@ class Warehouse:
         else:
             folder = None
         if names:
-            filters.append(normalized(name_expr) + " IN (SELECT unnest(?))")
-            params.append([normalize_field(n) for n in names])
+            filters.append(name_expr + " IN (SELECT unnest(?))")
+            params.append(names)
         where = " WHERE " + " AND ".join(filters) if filters else ""
         # Preview uses the exact export predicates and grouping expressions,
         # without sorting the full projected detail rows or reading unused fields.

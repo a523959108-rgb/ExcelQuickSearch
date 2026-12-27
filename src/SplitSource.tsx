@@ -47,8 +47,12 @@ export function SplitSourceDialog({library,initial,close,updated}:{
   if(busy||!db||!sources?.dbId||current?.enabled===false)return
   wait(true);fail('');report(undefined);stop(false)
   try{
-   await invoke<Stats>('index_split_source',{db,dbId:sources.dbId})
-   if(live.current)updated((current?'已刷新':'已加入')+'只读快照 · '+basename(db)+'。可在工作表树中勾选来源，或进入左右联查。')
+   const stats=await invoke<Stats>('index_split_source',{db,dbId:sources.dbId})
+   // The picker can return another path to an existing source. Only the
+   // engine can establish whether the newly published workspace was reused.
+   const saved=stats.roots.find(r=>r.splitSource&&r.path===db)
+   const refreshed=sources.roots.some(r=>r.id===saved?.id)
+   if(live.current)updated((refreshed?'已刷新':'已加入')+'只读快照 · '+basename(db)+'。可在工作表树中勾选来源，或进入左右联查。')
   }catch(e){fail(String(e))}
   finally{wait(false)}
  }

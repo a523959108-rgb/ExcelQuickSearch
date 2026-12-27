@@ -1,5 +1,9 @@
 //! Read-only spreadsheet import. Coordinates are always one-based, including after splitting a sheet.
 mod editor;
+mod recognition;
+#[cfg(test)]
+mod regression;
+use recognition::{header, is_label, Boundary};
 mod private_grid;
 pub(crate) use private_grid::private_blocks;
 mod source;
@@ -88,55 +92,6 @@ pub(crate) fn letters(mut n: u32) -> String {
     }
     s
 }
-fn is_label(v: &str) -> bool {
-    !v.is_empty()
-        && v.parse::<f64>().is_err()
-        && chrono::NaiveDate::parse_from_str(v, "%Y-%m-%d").is_err()
-}
-fn header(rows: &[Vec<String>]) -> (usize, usize) {
-    let width = rows[0].len();
-    let mut chosen = None;
-    let mut best = 0.0;
-    for (r, row) in rows.iter().take(15).enumerate() {
-        let cells: Vec<_> = row
-            .iter()
-            .map(|v| v.trim())
-            .filter(|v| !v.is_empty())
-            .collect();
-        let count = cells.len();
-        let unique = cells.iter().collect::<HashSet<_>>().len();
-        if count == 0 || (width > 1 && unique <= 1) {
-            continue;
-        }
-        let text = cells.iter().filter(|v| is_label(v)).count() as f32 / count as f32;
-        if text < 0.5 {
-            continue;
-        }
-        let score =
-            0.40 * count as f32 / width as f32 + 0.30 * text + 0.20 * unique as f32 / count as f32
-                - 0.035 * r as f32
-                + if rows
-                    .get(r + 1)
-                    .is_some_and(|next| next.iter().any(|v| !v.is_empty() && !is_label(v)))
-                {
-                    0.08
-                } else {
-                    0.
-                };
-        if score > best {
-            best = score;
-            chosen = Some(r);
-        }
-        if count == width && unique == width && text == 1.0 {
-            break;
-        }
-    }
-    match chosen {
-        Some(i) => (i, 1),
-        None => (0, 0),
-    }
-}
-
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct Rules {
@@ -203,7 +158,7 @@ pub(crate) fn stream(
 
 impl Grid {
     // A blank row may simply separate two records. Only split at a plausible new text header.
-    fn regions(&self) -> Vec<Rule> {
+    fn regions(&mut self) -> Vec<Rule> {
         let mut parts = Vec::new();
         let mut previous = 0;
         let mut filled = 0;
@@ -215,20 +170,17 @@ impl Grid {
                 continue;
             }
             if !self.csv && blank && filled >= 2 && i + 1 < self.data.len() {
-                let labels = self
-                    .data
-                    .iter()
-                    .skip(i)
-                    .take(3)
-                    .find(|r| r.iter().filter(|s| !s.trim().is_empty()).count() >= 2);
-                if labels.is_some_and(|r| {
-                    r.iter()
-                        .filter(|s| !s.trim().is_empty())
-                        .all(|s| is_label(s))
-                }) {
-                    self.gutters(previous, i, &mut parts);
-                    previous = i;
-                    filled = 0;
+                match recognition::boundary(&self.data[previous..i], &self.data[i..]) {
+                    Boundary::Split => {
+                        self.gutters(previous, i, &mut parts);
+                        previous = i;
+                        filled = 0;
+                    }
+                    Boundary::Preserve if self.warnings.len() < 8 => self.warnings.push(format!(
+                        "第 {} 行可能是另一张表的开头，已按数据保留，请核对表块范围",
+                        self.top + i as u32
+                    )),
+                    _ => (),
                 }
             }
             if count >= 2 {
@@ -379,6 +331,13 @@ impl Grid {
                     && (end - c + 1) * 5 > width as u32 * 3
                     && end > c
                     && !(manual && r - top < reg.depth)
+                    && !(r == last
+                        && recognition::parent_group(
+                            &grid,
+                            (r - top) as usize,
+                            (c - left) as usize,
+                            (end - left) as usize,
+                        ))
                 {
                     continue;
                 }
@@ -441,6 +400,11 @@ impl Grid {
                 return Err(format!("表块 {key} 的识别字段已改变，请重新选择"));
             }
             let mut warnings = self.warnings.clone();
+            if !manual && start > 0 {
+                warnings.push(format!(
+                    "识别到表头从第 {header_row} 行开始，前 {start} 行未纳入明细，请核对原始预览"
+                ));
+            }
             if !manual && depth == 0 {
                 warnings.push("未能确定表头，已保留全部数据行".into())
             }

@@ -1,5 +1,17 @@
 # ExcelQuickSearch 变更记录
 
+## 0.6.0-beta.4 · 27 项复审修复
+
+[Windows 下载](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.6.0-beta.4) · [27 项修复与回归用例](docs/beta6/review-064.md) · [Windows 测试报告](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.4/Windows-tests.md) · [百万行压测数据](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.4/Windows-benchmark.csv) · [构建与测试](https://github.com/a523959108-rgb/ExcelQuickSearch/actions/workflows/windows.yml)
+
+- **交付范围（S01–S04、C01、P01）**　客户按原名分开。空客户、0、布尔值与同名占位文字独立。名单格式错误阻止继续。同名列按字段标识恢复，无法判定时重新确认。收集行右键复制只输出已收集的可见字段，手动重关联遵守原来的可见范围。
+- **停止与回执（S08、S09）**　按任务标识接收提前或延迟的停止请求。提交前取消保留原批次。提交后据实返回结果，刷新失败提示核对。补测在四种停止时机后重新打开正式库核验。
+- **联查和版本（L01、L02、V01、B01）**　手动匹配按表块和列位置绑定，避免全半角相似列误命中。混合字段支持取值预览、名称、编码或整格。切换同名 Sheet 优先沿用已确认的主键映射，无法沿用时暂停。批量查询切换模式保留指定输入列。
+- **表格读取（F01–F05）**　保留空行后的员工、横排周期下的首家门店。识别成对的制表和审核说明、宽合并父级，保留数值长编码的精度提示。对历史索引请重新读取受影响的文件。
+- **拆分规则与旧库（S05–S07）**　记住「不分区」，拒绝成员分区冲突。迁移金额的对账不再预先舍入到 12 位小数，真正的差异仍阻止提交。
+- **快照和勾选（P02、P03、C02–C04、Q01、Q02）**　核对结果与变更提示一致，识别同一授权拆分库的路径别名。筛后默认交付已选且通过筛选的行，零行或无可用列给出处理方式。清空记录同步清零计数，Ctrl 追加保留整行，局部选区显示半选。
+- **自动回归**　将 27 项问题纳入 Python、Rust、Node 和浏览器回归。在云端用 Edge 操作正式前端并连接临时测试库，覆盖 34 个界面场景，含真实 XLSX 回读。浏览器测试工具不随安装包分发。
+
 ## 0.6.0-beta.3 · 批量查漏、字段差异与拆分交付
 
 [Windows 下载](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.6.0-beta.3) · [六个场景与复审图解](docs/beta6/review-063.md) · [双工作台图解](docs/beta6/workbenches.md) · [构建与测试](https://github.com/a523959108-rgb/ExcelQuickSearch/actions/runs/51945317522) · [Windows 测试报告](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.3/Windows-tests.md) · [百万行压测数据](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.3/Windows-benchmark.csv) · [构建提交](https://github.com/a523959108-rgb/ExcelQuickSearch/commit/7145000d8d538b9e2c1e31f30c000d61f0f2fc9b)

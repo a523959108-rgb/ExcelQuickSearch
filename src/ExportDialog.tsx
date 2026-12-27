@@ -2,11 +2,11 @@ import {useEffect,useState} from 'react'
 import {invoke} from '@tauri-apps/api/core'
 import {ChevronUp,ChevronDown,FileDown,GripVertical,LoaderCircle,Save,Trash2} from 'lucide-react'
 import {Modal} from './Chrome'
-import {address,isSplitSource,num,type Hit,type UI} from './data'
+import {address,isSplitSource,num,type Hit,type ExportSource,type ColumnRestore} from './data'
 import './ExportDialog.css'
 
-type Source={filteredOut?:number,id:string,label:string,rows?:Hit[]|(()=>Promise<Hit[]>),args?:object,total?:number}
-type Props={sources:Source[],columns?:UI['columns'],source:boolean,close:()=>void,onSaved:(path:string,count:number)=>void}
+type Source=Pick<ExportSource,"id"|"label"|"warning"|"filteredOut">&{rows?:Hit[]|(()=>Promise<Hit[]>),args?:object,total?:number}
+type Props={sources:Source[],restoreColumns?:(restore:ColumnRestore)=>void,source:boolean,close:()=>void,onSaved:(path:string,count:number)=>void}
 type Settings={format:'xlsx'|'csv',merged:boolean,extras:string[],order:Record<string,string[]>,rename:Record<string,Record<string,string>>,names:Record<string,string>,mergedName:string}
 type Template={name:string,settings:Settings}
 type Group={id:string,name:string,count:number,headers:string[],sample:Hit[]}
@@ -48,11 +48,11 @@ function previewData(p:Preview,g:Group,s:Settings){
  return {problem,titles:[...titles],rows}
 }
 
-export function ExportDialog({sources,source,close,onSaved}:Props) {
+export function ExportDialog({sources,source,close,onSaved,restoreColumns}:Props) {
  const [idx,setIdx]=useState(0)
  const [group,setGroup]=useState(0)
  const [tick,reload]=useState(0)
- const [data,setData]=useState<{preview:Preview,payload:object,protected:boolean}>()
+ const [data,setData]=useState<{preview:Preview,payload:object,protected:boolean,filteredOut?:number}>()
  const [s,set]=useState(defaults)
  const [name,rename]=useState('')
  const [templates,setTemplates]=useState<Template[]>([])
@@ -74,6 +74,8 @@ export function ExportDialog({sources,source,close,onSaved}:Props) {
    setData(undefined);setIdx(next)
  }
  const src=sources[idx]
+ const warning=src?.warning
+ const filteredOut=typeof src?.filteredOut==='number'?src.filteredOut:data?.filteredOut
  const alignment=(src?.args as {alignment?:{status:string,uniqueTargets:boolean,checks?:unknown[]}}|undefined)?.alignment
  const resultName=alignment?(alignment.status==='different'?'核对差异':'批量比对'):
   src?.id==='main'?'回填表':src?.id==='detail'?'按序明细':
@@ -85,9 +87,13 @@ export function ExportDialog({sources,source,close,onSaved}:Props) {
  useEffect(()=>{
     if(!src)return
     let live=true
-    setData(undefined);setGroup(0);setError('');setBusy(src.id==='detail'?'正在核对明细行数，超过 200 万行需分批导出':'正在统计全部数据');setHint('');rename('')
+    setData(undefined);setGroup(0);setError('');setHint('');rename('')
+    if(src.warning?.blocked){setBusy('');return}
+    setBusy(src.id==='detail'?'正在核对明细行数，超过 200 万行需分批导出':'正在统计全部数据')
     void (async()=>{
       try{
+        const excluded=typeof src.filteredOut==='function'?await src.filteredOut():src.filteredOut
+        if(!live)return
         const rows=src.args?undefined:typeof src.rows==='function'?await src.rows():src.rows
         if(!live)return
         const payload=src.args?{args:src.args}:{rows}
@@ -98,7 +104,7 @@ export function ExportDialog({sources,source,close,onSaved}:Props) {
         settings.extras=[...(source&&src.id!=='main'?extras.slice(0,4):[]),...(p.hasKeywords?['命中关键词']:[]),
           ...(p.hasNotes||src.label.includes('图钉')?['备注']:[]),...(detail?['原序号']:[])]
         settings.order=Object.fromEntries(p.groups.map(g=>[g.id,g.headers]))
-        set(settings);setData({preview:p,payload,protected:!!rows?.some(h=>h.memoryOnly)})
+        set(settings);setData({preview:p,payload,protected:!!rows?.some(h=>h.memoryOnly),filteredOut:excluded})
       }catch(e){if(live)setError(String(e))}
       finally{if(live)setBusy('')}
     })()
@@ -139,7 +145,7 @@ export function ExportDialog({sources,source,close,onSaved}:Props) {
    }catch(e){setError(String(e))}
  }
  const save=async()=>{
-   if(!data)return
+   if(!data||warning?.blocked)return
    setBusy('正在导出');setError('')
    try{
      const out=await invoke<{path:string,count:number}|null>('export_book',{request:{...data.payload,stamp:data.preview.stamp,settings:s,format:s.format,fileName:resultName+'.'+s.format}})
@@ -170,10 +176,14 @@ export function ExportDialog({sources,source,close,onSaved}:Props) {
     当前筛选有 {num(p.total)} 行，{csv?'直接用 Excel 打开 CSV 可能只显示部分行。':'XLSX 将拆成 '+num(Math.ceil(p.total/xlsxDataRows))+' 张工作表。'}
     {alignment.uniqueTargets?'建议缩小主表筛选范围，分批导出。':'建议先按目标行汇总，或缩小主表筛选范围后分批导出。'}
    </p>}
-   {!!src?.filteredOut&&<div className="line warn" role="status">
-    <span>有 {num(src.filteredOut)} 行已选数据被筛选隐藏，{src.id.endsWith('-visible')?'本次不导出这些行。':'本次仍会导出这些行。'}</span>
+   {!!filteredOut&&<div className="line warn" role="status">
+    <span>有 {num(filteredOut)} 行已选数据被筛选隐藏，{src.id.endsWith('-visible')?'本次不导出这些行。':'本次仍会导出这些行。'}</span>
     {!src.id.endsWith('-visible')&&sources.some(x=>x.id===src.id+'-visible')&&
       <button className="bare accent" disabled={!!busy} onClick={()=>chooseSource(sources.findIndex(x=>x.id===src.id+'-visible'))}>仅下载已选且通过筛选的行</button>}
+   </div>}
+   {warning&&<div className="line warn" role={warning.blocked?'alert':'status'}>
+    <p className="grow">{warning.message}</p>
+    {warning.restore&&restoreColumns&&<button disabled={!!busy} onClick={()=>restoreColumns(warning.restore!)}>{warning.restore.label}</button>}
    </div>}
    {p&&g&&table&&<div className="ex-layout">
      <div className="ex-fields">
@@ -234,7 +244,7 @@ export function ExportDialog({sources,source,close,onSaved}:Props) {
    <div className="line ex-actions">
      <span className="grow">{busy?<span className="line"><LoaderCircle className="spin"/>{busy}… {written>0&&p?num(written)+" / "+num(p.total)+" 行":""}</span>:<small>导出的文件不继承库加密。请选择新文件名，已有文件会保留。</small>}</span>
      <button onClick={busy?cancel:close}>{busy?'取消任务':'取消'}</button>
-     <button className="primary" disabled={!data||!!busy||!!table?.problem} onClick={()=>void save()}><FileDown/>另存为 {s.format.toUpperCase()}</button>
+     <button className="primary" disabled={!data||!!busy||!!table?.problem||warning?.blocked} onClick={()=>void save()}><FileDown/>另存为 {s.format.toUpperCase()}</button>
    </div>
  </div>
  </Modal>

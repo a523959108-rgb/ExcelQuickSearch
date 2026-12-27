@@ -105,6 +105,14 @@ jobs:
           $exe = Resolve-Path 'src-tauri/target/release/ExcelQuickSearchBeta.exe'
           $run = Start-Process -FilePath $exe.Path -ArgumentList '--self-test' -Wait -PassThru
           if ($run.ExitCode -ne 0) { throw 'Executable self-test failed' }
+      - name: Exercise selection, downloads, linked queries and versions in Edge
+        timeout-minutes: 8
+        env:
+          EQS_UI_PROFILE: release
+        run: |
+          cargo build --manifest-path src-tauri/Cargo.toml --release --features custom-protocol --locked --example review_bridge
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm run test:ui
       - name: Verify isolated Beta update and block downgrades
         timeout-minutes: 5
         run: python src-tauri/windows/verify-update.py

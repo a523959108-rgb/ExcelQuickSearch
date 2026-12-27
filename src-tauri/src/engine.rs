@@ -874,6 +874,10 @@ fn exec(db: &Path, op: &str, args: &Value) -> Fallible<Value> {
             let tx = c.transaction()?;
             result::accelerated::dispatch(db, &tx, op, args)
         }
+        "align_preview" => {
+            let tx = c.transaction()?;
+            result::align_preview(&tx, args)
+        }
         "align" => {
             let tx = c.transaction()?;
             result::align(&tx, args)
@@ -916,7 +920,14 @@ fn exec(db: &Path, op: &str, args: &Value) -> Fallible<Value> {
                 Ok(reply)
             }
         }
-        "snapshots" | "add" | "edit" | "reorder" | "delete" | "check" | "refresh" => {
+        "snapshots"
+        | "snapshot_candidates"
+        | "add"
+        | "edit"
+        | "reorder"
+        | "delete"
+        | "check"
+        | "refresh" => {
             let response = snapshot::dispatch(&mut c, op, args)?;
             if matches!(op, "add" | "edit" | "delete" | "refresh") {
                 redis_cache::invalidate(db);

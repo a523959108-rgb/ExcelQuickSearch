@@ -350,7 +350,7 @@ class SplitWorkerTests(unittest.TestCase):
         config = self.root / "客户名单.json"
         config.write_text('{"customers":[{"name":"星河"},"星 河","远航"]}', encoding="utf-8")
         lists = dispatch("config", dict(customerConfig=str(config), regionConfig=self.plan["regionConfig"]))
-        self.assertEqual(lists["customers"], ["星河", "远航"])
+        self.assertEqual(lists["customers"], ["星河", "星 河", "远航"])
         self.assertIn("华东区", lists["regions"])
         selected = dict(self.plan, names=["星河"], start="2026-01-01", end="2026-01-02")
         preview = dispatch("preview", selected)

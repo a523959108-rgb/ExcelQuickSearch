@@ -2,11 +2,27 @@
 
 Windows 本地表格检索、批量对账、图钉对照和带列头导出。数据保存在本机，日常搜索和导出无需安装办公软件。以 Windows 11 x64 为主，支持调用 Excel 和 WPS 表格。
 
-## 0.6.0-beta.3 · 核对签约与收款，导入前先看影响范围
+## 0.6.0-beta.4 · 拆分按选定客户交付，跨表核对保留原选择
 
-[下载 Windows x64 安装包](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.3/ExcelQuickSearch-0.6.0-beta.3-x64-setup.exe) · [下载便携版](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.3/ExcelQuickSearch-0.6.0-beta.3-x64-portable.zip) · [样表 05–10](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.3/ExcelQuickSearch-0.6.0-beta.3-samples.zip) · [发布说明和校验值](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.6.0-beta.3) · [稳定版 0.4.0](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.4.0)
+[下载 Windows x64 安装包](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.4/ExcelQuickSearch-0.6.0-beta.4-x64-setup.exe) · [下载便携版](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.4/ExcelQuickSearch-0.6.0-beta.4-x64-portable.zip) · [样表 05–10](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.4/ExcelQuickSearch-0.6.0-beta.4-samples.zip) · [发布说明和校验值](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.6.0-beta.4) · [稳定版 0.4.0](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.4.0)
 
-[六个场景与复审图解](docs/beta6/review-063.md) · [双工作台图解](docs/beta6/workbenches.md) · [构建与测试](https://github.com/a523959108-rgb/ExcelQuickSearch/actions/runs/51945317522) · [Windows 测试报告](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.3/Windows-tests.md) · [百万行压测数据](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.3/Windows-benchmark.csv) · [构建提交](https://github.com/a523959108-rgb/ExcelQuickSearch/commit/7145000d8d538b9e2c1e31f30c000d61f0f2fc9b)
+[27 项修复与回归用例](docs/beta6/review-064.md) · [Windows 测试报告](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.4/Windows-tests.md) · [百万行压测数据](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.4/Windows-benchmark.csv) · [构建与测试](https://github.com/a523959108-rgb/ExcelQuickSearch/actions/workflows/windows.yml)
+
+**从旧版升级**　先备份正式拆分库。如果以前有漏行或表头识别问题，在工作表树点受影响文件的「重新读取」。文件较多时可在设置中点「强制重建」。手动规则、图钉和收集记录会保留。快速查询中的拆分库快照仍由你手动刷新。
+
+| 你要做的事 | 这版怎样操作 |
+| --- | --- |
+| 只给一个客户发文件 | 名单里 `A B`、`AB` 和 `ab` 分开勾选。名单配置错误、分区冲突或旧列名有歧义时先核对。选择「不分区」后下批沿用 |
+| 停止同日导入 | 提交前停止会保留旧批次。已提交时以回执为准，若提示读取失败，请先核对批次，避免重复导入 |
+| 按客户名查混合列 | 在「左右联查 → 批量比对」选择「客户」和「客户名称/编码」。看预览中「甲公司 / A001 → 甲公司」，也可切到取编码或整格。手选目标列只查该列 |
+| 检查另一个 Sheet 的变化 | 已确认的主字段能唯一对应时沿用，调序不计为修改。缺少对应列时先确认主字段，按行号须明确选择 |
+| 只复制或下载选中的明细 | 图钉和收集清单按已选且通过筛选的行交付。右键复制遵守收集字段。半选框表示只选了部分单元格。若所选字段都被隐藏，请先恢复列 |
+
+历史交付文件不会自动改写。若之前使用过相似客户名、同名金额列或停止过同日替换，请核对已有文件和批次，再继续分发。
+
+### 签约与收款示例
+
+[六个场景与复审图解](docs/beta6/review-063.md) · [双工作台图解](docs/beta6/workbenches.md) · [变更记录](CHANGELOG.md)
 
 在测试库中仅加入 [10 签约收款核对 / 查询用表](samples/10_签约收款核对/说明.txt)，按下面的步骤复核。样表均为虚构数据。
 
@@ -198,6 +214,8 @@ Windows 本地表格检索、批量对账、图钉对照和带列头导出。数
 推送到 main、beta 或向这两个分支发起 PR 会触发 [Windows x64 工作流](.github/workflows/windows.yml)，仅文档变化除外。可从 [Actions](https://github.com/a523959108-rgb/ExcelQuickSearch/actions/workflows/windows.yml) 手动运行。工作流核对数据契约和样表，运行原拆分工具和双库隔离测试，打包、校验独立拆分组件，构建 Tauri 桌面程序，检查 EXE 的运行库依赖，执行 Rust 测试和实际 EXE 的 `--self-test`。随后上传待验证的程序、安装包、便携包、构建号和 SHA-256 清单供并行试机。再生成百万行测试数据，分别验证普通与加密库。另测 1,000 个未变文件跳过和导入单张 50 万行 XLSX 时的并发检索。以全部测试通过后的 Release 为下载入口。
 
 ## 开发
+
+[浏览器回归步骤](docs/beta6/review-064.md#怎样复跑)覆盖筛选交付、选区、批量查询、联查与多版本切换。GitHub Actions 在 Windows 使用 Edge 执行这些操作，并回读导出的 XLSX。
 
 Windows 需 Node.js 22、Rust stable MSVC、Visual Studio C++ 工具、Perl、NASM 和 WebView2。Beta 构建还需 Python、CMake 和 PowerShell 7。在仓库根目录执行 `npm ci`、`pwsh -File npu/prepare.ps1`、`pwsh -File splitter/prepare.ps1`、`npm run tauri dev`。准备脚本下载并校验固定版本的 OpenVINO，构建独立推理程序并收集许可声明。批量输入测试见 `node --experimental-strip-types --test tests/batchInput.test.mjs`。核心测试见 `cargo test --locked --manifest-path src-tauri/Cargo.toml --lib`。生成压力样本后执行 `cargo test --release --locked --manifest-path src-tauri/Cargo.toml --lib engine::validation::million_rows -- --ignored --exact --nocapture`，环境变量 `EQS_BENCH_ENCRYPTED=1` 启用加密。测试计时范围为引擎调用，界面和办公套件需另测。3.1 为目标需求版本，桌面实现的调用接口见 src/data.ts 和 src-tauri/src/desktop.rs。
 

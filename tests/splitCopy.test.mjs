@@ -4,7 +4,7 @@ import {saveCompactCopy,sameSplitScope} from "../src/splitApi.ts"
 
 const source="D:\\客户拆分\\原批次.duckdb"
 const target="E:\\业务副本\\本月 交付.duckdb"
-const info={rows:2,batches:1,fields:["客户","金额"],dates:["2026-06-05"],bytes:400000,blockBytes:32768}
+const info={rows:2,batches:1,fields:["客户","金额"],fieldKeys:["客户","金额"],dates:["2026-06-05"],bytes:400000,blockBytes:32768}
 
 function bridge(t, picker, response) {
   const events=[]
@@ -43,6 +43,6 @@ test("校验失败不交付副本路径，也不切库",async t=>{
 test("副本只改变块大小和文件体积时保留拆分范围，字段、日期或批次改变时要求重新选择",()=>{
   assert.equal(sameSplitScope({...info,blockBytes:262144,bytes:950000},info),true)
   for (const changed of [{fields:["金额","客户"]},{fields:["客户"]},{fields:["客户","金额","新增"]},
-    {dates:["2026-06-06"]},{dates:[]},{rows:3},{batches:2}])
+    {fieldKeys:["客户","@2:金额"]},{dates:["2026-06-06"]},{dates:[]},{rows:3},{batches:2}])
     assert.equal(sameSplitScope(info,{...info,...changed}),false)
 })

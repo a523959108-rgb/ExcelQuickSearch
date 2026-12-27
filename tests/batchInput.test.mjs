@@ -10,9 +10,24 @@ test("Excel 从逻辑行取关键词，保留空行、重复、引号、单元�
  assert.deepEqual(parseBatch(encodeBatch(saved),{...options,commas:true}).entries,saved)
  assert.deepEqual(parseBatch("001\n\n001\n",options).entries,["001","","001"])
  assert.deepEqual(parseBatch('001,002;"003,004"',{...options,commas:true,semi:true}).entries,["001","002","003,004"])
- assert.deepEqual(parseBatch("001\t002,003",{...options,fill:false,commas:true}).entries,["001\t002","003"])
- assert.deepEqual(parseBatch("001\t002,003",{...options,fill:false,tabs:true,commas:true}).entries,["001","002","003"])
+ assert.deepEqual(parseBatch("001\t002,003",{...options,fill:false,commas:true}).entries,["001"])
+ assert.deepEqual(parseBatch("001\t002,003",{...options,fill:false,column:"all",commas:true}).entries,["001","002,003"])
  assert.deepEqual(parseBatch('001,002\t注释\n003\t2',{...options,commas:true}).entries,["001,002","003"])
+})
+test("B01 查所有相关行与按原序回填双向切换，选列、预览和实际关键词一致",()=>{
+ const raw='编号\t公司\r\nHT-001\t甲公司\r\nHT-999\t乙公司'
+ for(const fill of [true,false,true]){
+  const read=column=>parseBatch(raw,{...options,fill,header:true,column})
+  assert.equal(read("").pick,true)
+  assert.match(read("").error,/请选择关键词列/)
+  assert.deepEqual(read("1").samples,["HT-001","甲公司"])
+  assert.deepEqual(read("1").entries,["HT-001","HT-999"])
+  assert.deepEqual(read("2").entries,["甲公司","乙公司"])
+  assert.deepEqual(read("row").entries,["HT-001\t甲公司","HT-999\t乙公司"])
+  assert.deepEqual(read("all").entries,["HT-001","甲公司","HT-999","乙公司"])
+  assert.deepEqual(parseBatch('甲\t"一\n二"\n乙\t三',{...options,fill,column:"2"}).entries,["一\n二","三"])
+  assert.deepEqual(read("3").entries,[])
+ }
 })
 test("坏引号中止且指出行列，修正尾号保留关键词列，删列提示重选",()=>{
  for(const raw of ['001\tA\n002\t"B','001\tA\n002\t"B"意外']){

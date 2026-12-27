@@ -1,6 +1,6 @@
 import type {Alias,Source} from "./data"
 
-type Options={fill:boolean;column:string;tabs:boolean;commas:boolean;semi:boolean;header?:boolean}
+type Options={column:string;commas:boolean;semi:boolean;header?:boolean}
 type Parsed={entries:string[];width:number;error:string;pick:boolean;first:string[];samples:string[]}
 
 // One spreadsheet cell may span several physical lines. A trailing row
@@ -36,17 +36,15 @@ export function parseBatch(raw:string,o:Options):Parsed{
   const width=rows.reduce((max,r)=>Math.max(max,r.length),1)
   const pick=choose&&(width>1||+o.column>width)
   const index=Number(o.column)-1
-  const error=parsed.error||(!pick?"":index>=width?"原第 "+o.column+" 列不存在，请重新选列":
+  const whole=o.column==="row", all=o.column==="all"
+  const error=parsed.error||(!pick||whole||all?"":index>=width?"原第 "+o.column+" 列不存在，请重新选列":
    !Number.isInteger(index)||index<0?"请选择关键词列":"")
   const data=o.header?rows.slice(1):rows
   return {width,pick,error,first:rows[0]??[],samples:data[0]??[],
-    entries:error?[]:pick?data.map(r=>r[index]??""):data.flat()}
+    entries:error?[]:!pick||all?data.flat():whole?data.map(r=>r.join("\t")):data.map(r=>r[index]??"")}
  }
  // A rectangular Excel paste takes precedence over optional text delimiters.
  // Otherwise a comma in a pasted business code would silently shift the output.
- if(!o.fill){
-  return result(readCells(text,(o.tabs?"\t":"")+extra),false)
- }
  const first=readCells(text,"\t")
  if(extra&&!text.includes("\t")&&!(+o.column>1))return result(readCells(text,extra),false)
  return result(first,true)

@@ -241,9 +241,11 @@ pub fn locate(
 ) -> Res<String> {
     let c = database::connect(db)?;
     let cond = if snapshot {
-        "JOIN snapshots s ON s.path_key=a.path_key AND s.sheet_name=a.sheet_name AND s.block_key=a.block_key
-         AND s.excel_row_num=a.excel_row_num AND s.first_column_num=a.first_column_num AND s.row_digest=a.row_digest
-         AND s.schema_hash=a.schema_hash WHERE s.id=?1"
+        concat!(
+            "JOIN snapshots p ON ",
+            include_str!("../engine/snapshot/matches.sql"),
+            " WHERE p.id=?1"
+        )
     } else {
         "WHERE a.row_id=?1"
     };

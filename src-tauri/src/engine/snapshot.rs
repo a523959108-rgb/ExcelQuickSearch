@@ -11,12 +11,11 @@ fn kind(a: &Value) -> Fallible<&str> {
     }
 }
 fn read(c: &Connection, filter: &str, params: impl rusqlite::Params) -> Fallible<Vec<Hit>> {
+    let matches = include_str!("snapshot/matches.sql");
     let mut q=c.prepare(&format!("SELECT p.id,p.file_path,p.sheet_name,p.block_key,p.excel_row_num,p.first_column_num,
     p.headers_json,p.values_json,p.cell_meta_json,p.matched_keywords_json,p.key_columns_json,p.note,p.group_name,p.projection_json,
     p.schema_hash,p.kind,p.captured_ms,ifnull(f.id,0),ifnull(f.workspace_id,0),ifnull(f.state,'missing'),
-    NOT EXISTS(SELECT 1 FROM active_rows a WHERE a.path_key=p.path_key AND a.sheet_name=p.sheet_name AND a.block_key=p.block_key
-    AND a.file_state='ok' AND a.workspace_state='online' AND a.excel_row_num=p.excel_row_num
-    AND a.first_column_num=p.first_column_num AND a.row_digest=p.row_digest AND a.schema_hash=p.schema_hash)
+    NOT EXISTS(SELECT 1 FROM active_rows a WHERE a.file_state='ok' AND a.workspace_state='online' AND {matches})
     FROM snapshots p LEFT JOIN files f ON f.path_key=p.path_key WHERE {filter} ORDER BY p.sort_order,p.id"))?;
     let mut rows = q.query(params)?;
     let mut out = vec![];
@@ -192,10 +191,52 @@ fn add(c: &Connection, a: &Value) -> Fallible<Value> {
     }
     Ok(json!({"added":added,"skipped":skipped,"conflicts":conflicts}))
 }
+// Build a fresh search in the snapshot's transaction. Client options must
+// never widen the source or visibility policy, even on subsequent pages.
+fn manual_candidates(c: &Connection, a: &Value) -> Fallible<Value> {
+    let h = read(c, "p.id=?1", [number(&a["id"])?])?
+        .pop()
+        .ok_or("快照不存在")?;
+    // A missing file ID or empty sheet would be a wildcard in a normal search.
+    if h.file_id <= 0 || h.sheet.is_empty() || h.state != "ok" {
+        return Err("请恢复来源文件并同步后重新关联".into());
+    }
+    if yes(&h.meta["splitSource"]) {
+        return Err("拆分库明细仅支持核对唯一相同的记录".into());
+    }
+    let scope = json!({
+        "query":text(&a["query"]), "limit":a["limit"], "offset":a["offset"],
+        "fileId":h.file_id, "sheet":h.sheet, "onlineOnly":true,
+        "visibleOnly":yes(&h.meta["visibleOnly"])
+    });
+    Ok(result::run(c, &scope, "search")?.0)
+}
+
 fn compare(c: &Connection, h: &Hit) -> Fallible<Value> {
     let mut out = json!({"id":h.id,"status":"unverified","reason":"来源不可用，暂不能核对","moved":false,"changedColumns":[],"candidates":[]});
-    let Some((state,online,enabled,stamp,size))=c.query_row("SELECT f.state,w.state='online',w.enabled,ifnull(v.mtime_ns,0),ifnull(v.size_bytes,0) FROM files f JOIN workspaces w ON f.workspace_id=w.id LEFT JOIN file_versions v ON f.active_version_id=v.id WHERE f.id=?1",
-        [h.file_id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?,r.get::<_,bool>(2)?,r.get::<_,i64>(3)?,r.get::<_,i64>(4)?))).optional()? else{return Ok(out)};
+    let Some((state, online, enabled, stamp, size, path, path_key)) = c
+        .query_row(
+            "SELECT f.state,w.state='online',w.enabled,ifnull(v.mtime_ns,0),ifnull(v.size_bytes,0),
+                f.file_path,f.path_key
+         FROM files f JOIN workspaces w ON f.workspace_id=w.id
+         LEFT JOIN file_versions v ON f.active_version_id=v.id WHERE f.id=?1",
+            [h.file_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, bool>(1)?,
+                    r.get::<_, bool>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                ))
+            },
+        )
+        .optional()?
+    else {
+        return Ok(out);
+    };
     if !online || !enabled {
         return Ok(out);
     }
@@ -204,10 +245,20 @@ fn compare(c: &Connection, h: &Hit) -> Fallible<Value> {
         out["reason"] = "来源文件已删除".into();
         return Ok(out);
     }
-    if state != "ok" || signature(Path::new(&h.path)).ok() != Some((stamp, size)) {
+    let split = yes(&h.meta["splitSource"]);
+    // read() resolved h.file_id by the immutable snapshot path_key. Keep its
+    // historical path for display, but verify the latest authorized spelling.
+    let current = if state != "ok" {
+        None
+    } else if split {
+        split_source::current_signature(&path, &path_key)
+    } else {
+        signature(Path::new(&h.path)).ok()
+    };
+    if current != Some((stamp, size)) {
         out["reason"] = if state == "protected" {
             "来源已加密"
-        } else if yes(&h.meta["splitSource"]) {
+        } else if split {
             "拆分库已变化或不可用，请先刷新只读快照"
         } else {
             "来源未同步，请先重试同步"
@@ -215,7 +266,7 @@ fn compare(c: &Connection, h: &Hit) -> Fallible<Value> {
         .into();
         return Ok(out);
     }
-    if yes(&h.meta["splitSource"]) {
+    if split {
         // A split row number is its ordinal within a snapshot, never an Excel
         // row address or a durable record ID. Only identical content is safe.
         let candidates = result::fetch(
@@ -297,6 +348,10 @@ fn compare(c: &Connection, h: &Hit) -> Fallible<Value> {
         out["reason"] = "".into();
         out["status"] = if !changed.is_empty() {
             "modified"
+        } else if h.headers != next.headers {
+            out["reason"] =
+                "列顺序已调整，按字段名核对的值一致。确认后更新快照，保留已选字段。".into();
+            "reordered"
         } else if moved {
             "moved"
         } else {
@@ -416,6 +471,7 @@ pub(super) fn dispatch(c: &mut Connection, op: &str, a: &Value) -> Fallible<Valu
                 params![kind(a)?, text(&a["groupName"])]
             )?)
         }
+        "snapshot_candidates" => response = manual_candidates(&tx, a)?,
         "add" => response = add(&tx, a)?,
         "edit" => {
             let id = number(&a["id"])?;

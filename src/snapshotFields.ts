@@ -1,5 +1,5 @@
 import type {SnapshotFieldMapping} from "../contracts/ipc"
-import type {Choice,Hit} from "./data"
+import type {Choice,Compare,Hit} from "./data"
 
 type Snapshot=Pick<Hit,"headers"|"projection">
 
@@ -7,6 +7,16 @@ export function hasMissingSnapshotFields(row:Snapshot){
  if(!row.projection?.length)return false
  const names=new Set(row.headers)
  return row.projection.some(name=>!names.has(name))
+}
+
+const checkLabels={unchanged:"一致",moved:"位置变化",modified:"内容有变化",reordered:"结构变化 · 列顺序调整",missing:"原记录缺失",ambiguous:"无法唯一确认",unverified:"暂不能核对"}
+export function snapshotReview(before:Snapshot,{status,moved}:Pick<Compare,"status"|"moved">){
+ const manual=status==="missing"||status==="ambiguous"
+ const repair=status==="unchanged"&&hasMissingSnapshotFields(before)
+ const label=repair?"需修正交付字段":checkLabels[status]+(moved&&status!=="moved"?" · 位置变化":"")
+ const action=repair?"修正交付字段":manual?"手动关联此记录":status==="reordered"?"确认新列顺序":
+  status==="modified"||status==="moved"?"更新为最新值":undefined
+ return {manual,repair,label,action}
 }
 
 // Some older pins have no explicit projection. Restrict them to their original

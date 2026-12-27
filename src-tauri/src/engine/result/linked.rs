@@ -6,7 +6,19 @@ use super::*;
 mod opportunity;
 use opportunity::Opportunity;
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ColumnRef {
+    file_id: i64,
+    sheet: String,
+    block: String,
+    index: usize,
+    name: String,
+}
+
 pub(super) struct LinkedCell {
+    specific: Option<Vec<ColumnRef>>,
+    last_block: (i64, String, String),
     file_id: i64,
     sheet: String,
     block: String,
@@ -23,7 +35,7 @@ fn normalized(s: &str) -> String {
 }
 
 #[derive(Copy, Clone, PartialEq)]
-enum Role {
+pub(super) enum Role {
     Code,
     Name,
 }
@@ -83,12 +95,43 @@ impl Field {
 }
 
 #[derive(Clone, Copy)]
-enum Part {
+pub(super) enum Part {
     Whole,
     Pair { code_first: bool, requested: Role },
 }
 
+// Only compound headers are split. Plain cells, including codes containing a
+// slash, always remain literal. Unknown roles must be resolved by the user.
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Auto,
+    Whole,
+    Extract(Role),
+}
+impl Mode {
+    fn parse(a: &Value) -> Fallible<Self> {
+        match text(&a["keyMode"]) {
+            "" | "auto" => Ok(Self::Auto),
+            "whole" => Ok(Self::Whole),
+            "name" => Ok(Self::Extract(Role::Name)),
+            "code" => Ok(Self::Extract(Role::Code)),
+            _ => Err("请选择自动、整格、取名称或取编码".into()),
+        }
+    }
+}
+fn implied_role(name: &str) -> Option<Role> {
+    let label = normalized(name);
+    Field::parse(&label)
+        .map(|f| f.first)
+        .or_else(|| match label.as_str() {
+            "客户" | "公司" | "项目" | "名称" | "供应商" | "企业" => Some(Role::Name),
+            "编码" | "编号" | "id" => Some(Role::Code),
+            _ => None,
+        })
+}
+
 struct Columns {
+    mode: Mode,
     source: String,
     field: Option<Field>,
     explicit: HashSet<String>,
@@ -99,6 +142,7 @@ impl Columns {
         let field = Field::parse(&source);
         Self {
             source,
+            mode: Mode::Auto,
             field,
             explicit,
         }
@@ -107,20 +151,46 @@ impl Columns {
     // A combined source normally identifies its entity by code. A manually
     // selected pure name column opts in to matching the name instead.
     fn role(&self, source: &Field) -> Role {
+        if let Mode::Extract(r) = self.mode {
+            return r;
+        }
         if !source.paired {
             source.first
         } else if !self.explicit.is_empty()
-            && self
-                .explicit
-                .iter()
-                .all(|name| Field::parse(name).is_some_and(|f| !f.paired && f.first == Role::Name))
+            && self.explicit.iter().all(|name| {
+                implied_role(name) == Some(Role::Name)
+                    && !Field::parse(&normalized(name)).is_some_and(|f| f.paired)
+            })
         {
             Role::Name
         } else {
             Role::Code
         }
     }
+    fn ambiguous(&self) -> bool {
+        if self.mode != Mode::Auto || self.explicit.is_empty() {
+            return false;
+        }
+        if self.field.as_ref().is_some_and(|f| f.paired) {
+            let plain: Vec<_> = self
+                .explicit
+                .iter()
+                .filter(|n| !Field::parse(&normalized(n)).is_some_and(|f| f.paired))
+                .map(|n| implied_role(n))
+                .collect();
+            plain.iter().any(|r| r.is_none() || r != &plain[0])
+        } else {
+            implied_role(&self.source).is_none()
+                && self
+                    .explicit
+                    .iter()
+                    .any(|n| Field::parse(&normalized(n)).is_some_and(|f| f.paired))
+        }
+    }
     fn source_part(&self) -> Part {
+        if self.mode == Mode::Whole {
+            return Part::Whole;
+        }
         self.field
             .as_ref()
             .filter(|f| f.paired)
@@ -132,7 +202,7 @@ impl Columns {
     fn target(&self, header: &str) -> Option<Part> {
         let name = normalized(header);
         let manual = !self.explicit.is_empty();
-        if manual && !self.explicit.contains(&name) {
+        if manual && !self.explicit.contains(header) {
             return None;
         }
         if name == self.source && self.field.is_none() {
@@ -144,9 +214,20 @@ impl Columns {
         };
         let requested = match &self.field {
             Some(source) if manual || source.subject == dest.subject => self.role(source),
-            None if manual => Role::Code,
+            None if manual
+                || (self.source == dest.subject && implied_role(&self.source).is_some()) =>
+            {
+                if let Mode::Extract(r) = self.mode {
+                    r
+                } else {
+                    implied_role(&self.source).unwrap_or(Role::Code)
+                }
+            }
             _ => return None,
         };
+        if dest.paired && self.mode == Mode::Whole {
+            return Some(Part::Whole);
+        }
         if dest.paired {
             Some(Part::Pair {
                 code_first: dest.first == Role::Code,
@@ -248,7 +329,14 @@ impl Part {
         }
     }
 
-    fn label(self) -> &'static str {
+    pub(super) fn key(self, raw: &str) -> String {
+        let value = normalized(raw);
+        match self {
+            Part::Whole => value,
+            _ => self.extract(&value).to_owned(),
+        }
+    }
+    pub(super) fn label(self) -> &'static str {
         match self {
             Self::Whole => "原值",
             Self::Pair {
@@ -266,11 +354,9 @@ impl Part {
 pub(crate) fn linked_preview(a: &Value) -> Value {
     let column = text(&a["column"]);
     let names = strings(&a["names"]);
-    let manual: HashSet<_> = strings(&a["targets"])
-        .iter()
-        .map(|n| normalized(n))
-        .collect();
-    let columns = Columns::new(normalized(column), manual);
+    let manual: HashSet<_> = strings(&a["targets"]).into_iter().collect();
+    let mut columns = Columns::new(normalized(column), manual);
+    columns.mode = Mode::parse(a).unwrap_or(Mode::Auto);
     let source = columns.source_part();
     let value = normalized(text(&a["value"]));
     let rules: Vec<_> = names
@@ -281,18 +367,32 @@ pub(crate) fn linked_preview(a: &Value) -> Value {
                 .map(|p| json!({"name":n,"rule":p.label()}))
         })
         .collect();
-    json!({"key":source.extract(&value),"rule":source.label(),"targets":rules})
+    json!({"key":source.extract(&value),"rule":source.label(),"targets":rules,"requiresMode":columns.ambiguous()})
 }
 
-pub(super) fn alignment_key(column: &str, header: &str) -> impl Fn(&str) -> String {
-    let part = Columns::new(normalized(header), HashSet::from([normalized(column)])).source_part();
-    move |raw| {
-        let value = normalized(raw);
-        match part {
-            Part::Whole => value,
-            _ => part.extract(&value).to_owned(),
-        }
+pub(super) fn alignment_parts(a: &Value, left: &str, right: &str) -> Fallible<(Part, Part, bool)> {
+    let mut columns = Columns::new(normalized(left), HashSet::from([right.to_owned()]));
+    columns.mode = Mode::parse(a)?;
+    Ok((
+        columns.source_part(),
+        columns.target(right).ok_or("目标列无效")?,
+        columns.ambiguous(),
+    ))
+}
+
+pub(super) fn alignment_keys(
+    a: &Value,
+    left: &str,
+    right: &str,
+) -> Fallible<(impl Fn(&str) -> String, impl Fn(&str) -> String)> {
+    let (source, target, ambiguous) = alignment_parts(a, left, right)?;
+    if ambiguous {
+        return Err("混合列取值不明确，请选择整格、取名称或取编码".into());
     }
+    Ok((
+        move |raw: &str| source.key(raw),
+        move |raw: &str| target.key(raw),
+    ))
 }
 
 impl LinkedCell {
@@ -324,11 +424,31 @@ impl LinkedCell {
         if !targets.is_null() && !targets.is_array() {
             return Err("联查目标列无效".into());
         }
-        let fields: HashSet<_> = list(targets).iter().map(|v| normalized(text(v))).collect();
-        if fields.contains("") {
+        let specific: Option<Vec<ColumnRef>> = serde_json::from_value(input["targetRefs"].clone())?;
+        let fields: HashSet<_> = match &specific {
+            Some(refs) => {
+                if refs.is_empty()
+                    || refs.iter().any(|r| {
+                        r.file_id <= 0
+                            || r.sheet.is_empty()
+                            || r.block.is_empty()
+                            || r.name.trim().is_empty()
+                    })
+                {
+                    return Err("指定的联查目标已失效，请重新选择对应列".into());
+                }
+                refs.iter().map(|r| r.name.clone()).collect()
+            }
+            None => list(targets).iter().map(|v| text(v).to_string()).collect(),
+        };
+        if fields.iter().any(|n| n.trim().is_empty()) {
             return Err("联查目标列名不能为空".into());
         }
-        let columns = Columns::new(column, fields);
+        let mut columns = Columns::new(column, fields);
+        columns.mode = Mode::parse(input)?;
+        if columns.ambiguous() {
+            return Err("混合列取值不明确，请选择整格、取名称或取编码".into());
+        }
         let value = columns.source_part().extract(&value).to_owned();
         if value.is_empty() {
             return Err("没有可联查的编码或名称，请检查混合列取值".into());
@@ -347,6 +467,8 @@ impl LinkedCell {
             value,
             exact,
             last_schema: String::new(),
+            last_block: (0, String::new(), String::new()),
+            specific,
             targets: Vec::new(),
         }))
     }
@@ -358,6 +480,33 @@ impl LinkedCell {
         clauses: &mut Vec<String>,
         params: &mut Vec<String>,
     ) -> Fallible<()> {
+        if let Some(refs) = &self.specific {
+            let mut get=c.prepare("SELECT s.headers_json FROM files f JOIN sheets s ON s.version_id=f.active_version_id
+                WHERE f.id=?1 AND s.sheet_name=?2 AND s.block_key=?3")?;
+            let mut headers = HashMap::new();
+            for r in refs {
+                let key = (r.file_id, &r.sheet, &r.block);
+                let names: &Vec<String> = match headers.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        let raw: Option<String> = get
+                            .query_row(params![r.file_id, r.sheet, r.block], |row| row.get(0))
+                            .optional()?;
+                        e.insert(serde_json::from_str(raw.as_deref().unwrap_or("[]"))?)
+                    }
+                };
+                if names.get(r.index) != Some(&r.name) {
+                    return Err("手动指定的目标列位置或表头已变化，请重新选择对应列".into());
+                }
+            }
+            clauses.push("(a.file_id,a.sheet_name,a.block_key) IN (SELECT json_extract(value,'$.fileId'), json_extract(value,'$.sheet'), json_extract(value,'$.block') FROM json_each(?))".into());
+            params.push(serde_json::to_string(
+                &headers
+                    .keys()
+                    .map(|(id, s, b)| json!({"fileId":id,"sheet":s,"block":b}))
+                    .collect::<Vec<_>>(),
+            )?);
+        }
         // Empty explicit selection means no destination, unlike the ordinary
         // global search. Never silently broaden it to all workbooks.
         if (!scope.is_null() && list(scope).is_empty())
@@ -387,7 +536,7 @@ impl LinkedCell {
                 .iter()
                 .any(|name| matches!(self.columns.target(name), Some(Part::Pair { .. }))));
         }
-        if self.columns.field.is_none() {
+        if self.columns.field.is_none() && implied_role(&self.columns.source).is_none() {
             return Ok(false);
         }
         // Only inspect current target schemas. An unrelated workbook or a
@@ -428,15 +577,35 @@ impl LinkedCell {
     pub fn accepts(&mut self, h: &mut Hit, pref: &Value, scope: &Value) -> bool {
         // The scan typically walks thousands of rows with identical headers.
         // Resolve aliases once per run. Never cache values or visibility rules.
-        if h.schema.is_empty() || h.schema != self.last_schema {
+        if h.schema.is_empty()
+            || h.schema != self.last_schema
+            || (self.specific.is_some()
+                && (h.file_id != self.last_block.0
+                    || h.sheet != self.last_block.1
+                    || h.block != self.last_block.2))
+        {
+            self.last_block = (h.file_id, h.sheet.clone(), h.block.clone());
             self.last_schema.clone_from(&h.schema);
             self.targets.clear();
-            self.targets.extend(
-                h.headers
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, name)| self.columns.target(name).map(|part| (i, part))),
-            );
+            if let Some(refs) = &self.specific {
+                self.targets.extend(
+                    refs.iter()
+                        .filter(|r| {
+                            r.file_id == h.file_id
+                                && r.sheet == h.sheet
+                                && r.block == h.block
+                                && h.headers.get(r.index) == Some(&r.name)
+                        })
+                        .filter_map(|r| self.columns.target(&r.name).map(|part| (r.index, part))),
+                );
+            } else {
+                self.targets.extend(
+                    h.headers
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, name)| self.columns.target(name).map(|part| (i, part))),
+                );
+            }
         }
         for &(i, part) in &self.targets {
             let Some(value) = h.values.get(i) else {
@@ -464,6 +633,142 @@ impl LinkedCell {
 mod tests {
     use super::*;
     use rust_xlsxwriter::Workbook;
+
+    #[test]
+    fn l01_explicit_columns_bind_workbook_block_raw_name_and_position() -> Fallible<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("book");
+        fs::create_dir(&root)?;
+        fs::write(root.join("主.csv"), "合同ID,名称\nHT-001,甲\n")?;
+        for (name, row) in [
+            ("对照", "HT-999,HT-001"),
+            ("收款", "HT-001,HT-999"),
+            ("无关", "HT-001,HT-001"),
+        ] {
+            fs::write(
+                root.join(format!("{name}.csv")),
+                format!("合同ID,合同ＩＤ\n{row}\n"),
+            )?;
+        }
+        let db = temp.path().join("t.db");
+        init(&db)?;
+        sync(&db, Some(&root), |_, _, _| {})?;
+        let cat = command(&db, "catalog", json!({}))?;
+        let side = |name: &str| {
+            list(&cat)
+                .iter()
+                .find(|v| v["file"] == name)
+                .unwrap()
+                .clone()
+        };
+        let pick = |name: &str, i: usize| {
+            let mut s = side(name);
+            s["index"] = i.into();
+            s["name"] = s["headers"][i].clone();
+            s
+        };
+        let mut a = json!({"linkedCell":{"source":side("主.csv"),"column":"合同ID","value":"HT-001","matchMode":"exact"}});
+        assert_eq!(command(&db, "search", a.clone())?["total"], 3);
+        let ascii = pick("收款.csv", 0);
+        let full = pick("对照.csv", 1);
+        for (refs, total, expected) in [
+            (json!([ascii, pick("对照.csv", 0)]), 1, "合同ID"),
+            (json!([full, pick("收款.csv", 1)]), 1, "合同ＩＤ"),
+            (json!([full, ascii]), 2, ""),
+        ] {
+            a["linkedCell"]["targetRefs"] = refs;
+            let page = command(&db, "search", a.clone())?;
+            assert_eq!(page["total"], total);
+            let hits = selected(&db, a.clone())?;
+            assert_eq!(hits.len(), total);
+            assert!(hits.iter().all(|h| h.file != "无关.csv"
+                && h.matched_columns.len() == 1
+                && (expected.is_empty() || h.matched_columns[0] == expected)));
+        }
+        a["linkedCell"]["targetRefs"] = json!([ascii]);
+        a["linkedCell"]["targetRefs"][0]["index"] = 1.into();
+        assert!(command(&db, "search", a.clone()).is_err());
+        a["linkedCell"]["targetRefs"] = json!([]);
+        assert!(command(&db, "search", a.clone()).is_err());
+        a["linkedCell"]["targetRefs"] = Value::Null;
+        a["linkedCell"]["targets"] = json!(["合同ID"]);
+        assert_eq!(command(&db, "search", a)?["total"], 2);
+        Ok(())
+    }
+
+    #[test]
+    fn l02_compound_preview_and_alignment_share_rules_and_filtered_samples() -> Fallible<()> {
+        let _session = super::super::accelerated::TEST_SESSION.lock().unwrap();
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("books");
+        fs::create_dir(&root)?;
+        let mut book = Workbook::new();
+        book.add_worksheet()
+            .set_name("客户")?
+            .write_row(0, 0, ["客户", "客户名称", "其他", "分区"])?
+            .write_row(1, 0, ["乙公司", "乙公司", "B001", "南区"])?
+            .write_row(2, 0, ["甲公司", "甲公司", "A001", "北区"])?;
+        book.add_worksheet()
+            .set_name("商机")?
+            .write_row(0, 0, ["客户名称/编码", "合同"])?
+            .write_row(1, 0, ["隐藏公司 / A001", "隐藏记录"])?
+            .set_row_hidden(1)?
+            .write_row(2, 0, ["甲公司 / A001", "HT-001"])?;
+        book.save(root.join("混合列.xlsx"))?;
+        let db = temp.path().join("t.db");
+        init(&db)?;
+        sync(&db, Some(&root), |_, _, _| {})?;
+        let cat = command(&db, "catalog", json!({}))?;
+        let info = command(&db, "get", json!({}))?;
+        let side = |name: &str| {
+            list(&cat)
+                .iter()
+                .find(|v| v["sheet"] == name)
+                .unwrap()
+                .clone()
+        };
+        let mut a = json!({"dbId":info["dbId"],"revision":info["revision"],"source":side("客户"),"target":side("商机"),
+            "visibleOnly":true,"sourceFilters":[{"column":"分区","values":["北区"]}]});
+        a["target"]["column"] = "客户名称/编码".into();
+        for (col, mode, count, key) in [
+            ("客户", "auto", 1, "甲公司"),
+            ("客户名称", "name", 1, "甲公司"),
+            ("客户", "name", 1, "甲公司"),
+            ("客户", "whole", 0, "甲公司 / a001"),
+            ("客户", "code", 0, "a001"),
+            ("其他", "code", 1, "a001"),
+        ] {
+            a["source"]["column"] = col.into();
+            a["keyMode"] = mode.into();
+            let v = command(&db, "align_preview", a.clone())?;
+            assert_eq!(v["requiresMode"], false);
+            assert_eq!(v["target"]["samples"][0]["key"], key);
+            assert_eq!(list(&v["source"]["samples"]).len(), 1);
+            assert_eq!(v["source"]["samples"][0]["row"], 3);
+            assert!(!v.to_string().contains("隐藏公司"));
+            let plain = command(&db, "align", a.clone())?;
+            assert_eq!(plain["one"], count);
+            let plan = command(&db, "align_prepare", a.clone())?;
+            let mut b = a.clone();
+            b["planId"] = plan["planId"].clone();
+            assert_eq!(
+                command(&db, "align_page", b.clone())?["items"],
+                plain["items"]
+            );
+            b["keyMode"] = "changed".into();
+            assert!(command(&db, "align_page", b).is_err());
+            let q = json!({"visibleOnly":true,"linkedCell":{"source":side("客户"),"column":col,"value":v["source"]["samples"][0]["raw"],
+              "matchMode":"exact","keyMode":mode,"targets":["客户名称/编码"]}});
+            assert_eq!(command(&db, "search", q)?["total"], count);
+        }
+        a["keyMode"] = "auto".into();
+        assert_eq!(
+            command(&db, "align_preview", a.clone())?["requiresMode"],
+            true
+        );
+        assert!(command(&db, "align", a).is_err());
+        Ok(())
+    }
 
     #[test]
     fn linked_lookup_excludes_all_source_blocks_and_matches_literal_cells() -> Res<()> {
@@ -550,7 +855,7 @@ mod tests {
         let page = command(&db, "search", args.clone())?;
         assert_eq!(page["total"], 2);
         assert_eq!(page["items"][0]["matchedColumns"], json!(["订单ＩＤ"]));
-        args["linkedCell"]["targets"] = json!(["旧订单ＩＤ", "备注"]);
+        args["linkedCell"]["targets"] = json!(["旧订单ID", "备注"]);
         args["groupBy"] = "union".into();
         args["offset"] = 0.into();
         let page = command(&db, "search", args.clone())?;

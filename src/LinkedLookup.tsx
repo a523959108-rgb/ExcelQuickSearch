@@ -8,8 +8,23 @@ import {LookupSource} from "./LookupSource"
 import {scopedCatalog} from "./PrimaryDialog"
 import {isSplitSource,distinct,engine,getValue,num,type Source,type View,type Query,type UI,type Lookup,type BlockRef,type Patch,type Hit,type Page} from "./data"
 import "./LinkedLookup.css"
+import {bindFields,fieldId,keyModes,linkedRules,optionsFor} from "./linkedFields"
+import type {KeyMode} from "./data"
 
-// Keep explicit checkboxes in sync with Rust query::fold (width and case).
+function ModeSelect({mode,set}:{mode:KeyMode;set:(mode:KeyMode)=>void}){
+ return <label>混合列取值<select aria-label="联查混合列取值" value={mode} onChange={e=>set(e.target.value as KeyMode)}>
+  {Object.entries(keyModes).map(([id,text])=><option key={id} value={id}>{text}</option>)}
+ </select></label>
+}
+function TargetOption({item,checked,select,hint}:{item:ReturnType<typeof optionsFor>[number];checked:boolean;select:(v:boolean)=>void;hint?:string}){
+ const {field,source}=item
+ return <label title={source.path+" / "+source.sheet+" · "+source.block+" · 第 "+(field.index+1)+" 列"}>
+  <input type="checkbox" checked={checked} onChange={e=>select(e.target.checked)}/>
+  <strong className="clip">{field.name}</strong><small className="grow clip">{label(source)} · 第 {field.index+1} 列</small><small>{hint}</small>
+ </label>
+}
+
+// Width folding helps find candidates but never identifies a chosen field.
 const headerKey=(s:string)=>Array.from(s.trim().replace(/　/g," ").replace(/[！-～]/g,c=>String.fromCharCode(c.charCodeAt(0)-0xfee0)),c=>c.toLowerCase()).join("")
 type Preview={key:string;rule:string;targets:{name:string;rule:string}[]}
 export function lookupView(query:Query,catalog:Source[],pref:UI):View{
@@ -49,6 +64,7 @@ export function LookupTools({lookup,query,catalog,page,change,pref,patch,revisio
  const [dialog,show]=useState<"targets"|"fields"|"align"|"preset">()
  const [filter,search]=useState("")
  const [chosen,pick]=useState<string[]>([])
+ const [mode,setMode]=useState<KeyMode>("auto")
  const others=useMemo(()=>catalog.filter(s=>blockId(s)!==blockId(lookup.source)),[catalog,lookup.source])
  const targets=useMemo(()=>targetCatalog(others,lookup,query),[others,lookup,query])
  const n=useMemo(()=>sheets(targets).length,[targets])
@@ -67,27 +83,22 @@ export function LookupTools({lookup,query,catalog,page,change,pref,patch,revisio
  },[request,column])
  const ready=preview?.request===request
  const auto=ready?preview.matched:[]
- const manual=!!cell?.targets?.length
- const grouped=useMemo(()=>{
-  const groups=new Map<string,string[]>()
-  for(const name of names){
-   const key=headerKey(name)
-   const group=groups.get(key)
-   if(group)group.push(name)
-   else groups.set(key,[name])
-  }
-  return groups
- },[names])
- const equivalent=(name:string)=>grouped.get(headerKey(name))??[]
- const actual=manual?distinct(cell!.targets!.flatMap(equivalent)):auto
- const description=!cell?"":actual.length?actual.join("、"):!manual&&!ready?"正在识别目标列…":
+ const manual=!!cell&&(!!cell.targets?.length||!!cell.targetRefs)
+ const fields=useMemo(()=>optionsFor(targets),[targets])
+ const selectedIds=cell?.targetRefs&&new Set(cell.targetRefs.map(fieldId))
+ const choices=fields.filter(f=>selectedIds?selectedIds.has(f.id):(manual?cell?.targets??[]:auto).includes(f.field.name))
+ const actual=choices.map(f=>f.field.name)
+ const chosenSet=new Set(chosen)
+ const kept=fields.filter(f=>chosenSet.has(f.id)).map(f=>f.field)
+ const actualNames=distinct(actual)
+ const description=!cell?"":actual.length?actualNames.join("、"):!manual&&!ready?"正在识别目标列…":
   !manual&&preview?.failed?"无法预览对应列，可手动选择":"当前范围未找到对应列，请手动选择"
  const restrict=headerKey(filter)
  const close=()=>show(undefined)
  function apply(next:Lookup){
-  const targets=Object.hasOwn(next.mappings,column)?next.mappings[column]:undefined
+  const rules=linkedRules(next,column)
   change({...query,sheetScope:next.blocks?sheets(next.blocks):undefined,filters:undefined,sort:undefined,
-   linkedCell:cell?{...cell,blocks:next.blocks,matchMode:next.matchMode,targets}:undefined},next)
+   linkedCell:cell?{...cell,blocks:next.blocks,matchMode:next.matchMode,...rules}:undefined},next)
   close()
  }
  return <>
@@ -95,7 +106,7 @@ export function LookupTools({lookup,query,catalog,page,change,pref,patch,revisio
    <FileSpreadsheet/>目标表 · {num(n)} 张</button>
   <button title="保存或复用主表、目标表块、筛选与显示列" onClick={()=>show("preset")}>联查方案</button>
   <button title={description||"点击左侧单元格后可指定对应的目标列"} disabled={!cell}
-   onClick={()=>{pick(actual);search("");show("fields")}}><Columns3/>
+   onClick={()=>{pick(choices.map(f=>f.id));setMode(cell?.keyMode??"auto");search("");show("fields")}}><Columns3/>
    <span className="clip">{!actual.length?"选择目标列":(manual?"指定":"自动匹配")+" · "+actual.length+" 列"}</span></button>
   <select aria-label="联查匹配方式" value={lookup.matchMode} onChange={e=>apply({...lookup,matchMode:e.target.value as Lookup["matchMode"]})}>
    <option value="exact">整格匹配</option><option value="contains">包含匹配</option>
@@ -107,25 +118,23 @@ export function LookupTools({lookup,query,catalog,page,change,pref,patch,revisio
   {dialog==="preset"&&<PresetDialog {...{source,lookup,targets,query,catalog,pref,patch,change,notify,close}}/>}
   {dialog==="fields"&&<Modal title={"选择「"+column+"」对应的目标列"} close={close}>
    <p>自动匹配同名列和同一对象的编码、名称对应列。手动指定后只查勾选的列，本次联查会按主表字段记住选择。</p>
-   {grouped.size!==names.length&&<p>仅大小写、全半角不同的列名会一起勾选。</p>}
+   <div className="line"><ModeSelect mode={mode} set={setMode}/><small>按文件、工作表和列位置分别勾选。名称与编码合在一列时可指定取值。</small></div>
    <div className="line">
     <input className="txt grow" autoFocus aria-label="查找目标列" placeholder="查找目标列" value={filter} onChange={e=>search(e.target.value)}/>
-    <FieldAdvice column={column} cell={cell} names={names} onPick={n=>pick(distinct([...chosen,...equivalent(n)]))}/>
+    <FieldAdvice column={column} cell={cell} names={names} onPick={n=>{
+     const found=fields.filter(f=>f.field.name===n)
+     if(found.length===1)pick(distinct([...chosen,found[0].id]))
+     else{search(n);notify("多个表都有这列，请按来源勾选")}
+    }}/>
    </div>
-   <div className="linked-fields">{distinct([...auto,...names]).filter(name=>headerKey(name).includes(restrict)).map(name=>
-    <label key={name} title={name}><input type="checkbox" checked={chosen.includes(name)} onChange={e=>pick(e.target.checked?[...chosen,...equivalent(name)]:chosen.filter(x=>headerKey(x)!==headerKey(name)))}/>
-     <span className="clip">{name}</span>{name===column?<small>同名列</small>:auto.includes(name)&&<small>自动匹配</small>}</label>)}</div>
-   <div className="buttons"><button onClick={()=>{
-     const mappings={...lookup.mappings}
-     delete mappings[column]
-     apply({...lookup,mappings})
-    }}>恢复自动</button>
-    {!!equivalent(column).length&&<button onClick={()=>pick(equivalent(column))}>仅同名列</button>}
-    <button onClick={()=>pick(names)}>全部列</button><button onClick={()=>pick([])}>清空</button>
+   <div className="linked-fields">{fields.filter(({field,source})=>headerKey(field.name+" "+label(source)).includes(restrict))
+    .sort((a,b)=>Number(auto.includes(b.field.name))-Number(auto.includes(a.field.name)))
+    .map(f=><TargetOption key={f.id} item={f} checked={chosenSet.has(f.id)} select={v=>pick(v?[...chosen,f.id]:chosen.filter(x=>x!==f.id))} hint={f.field.name===column?"同名列":auto.includes(f.field.name)?"自动匹配":""}/>)}</div>
+   <div className="buttons"><button onClick={()=>apply(bindFields(lookup,column,[],"auto"))}>恢复自动</button>
+    {names.includes(column)&&<button onClick={()=>pick(fields.filter(f=>f.field.name===column).map(f=>f.id))}>仅同名列</button>}
+    <button onClick={()=>pick(fields.map(f=>f.id))}>全部列</button><button onClick={()=>pick([])}>清空</button>
     <div className="grow"/><button onClick={close}>取消</button>
-    <button disabled={!chosen.length} className="primary" onClick={()=>{
-     apply({...lookup,mappings:{...lookup.mappings,[column]:chosen}})
-    }}>应用 {chosen.length} 列</button></div>
+    <button disabled={!kept.length} className="primary" onClick={()=>apply(bindFields(lookup,column,kept,mode))}>应用 {kept.length} 列</button></div>
   </Modal>}
  </>
 }
@@ -154,20 +163,21 @@ export function LookupPane({lookup,query,catalog,pref,patch,revision,change,noti
  const available=useMemo(()=>targetCatalog(catalog,lookup,query),[catalog,lookup,query])
  const backups=available.filter(backup)
  const names=useMemo(()=>distinct(available.flatMap(s=>s.headers)),[available])
+ const fields=useMemo(()=>optionsFor(available),[available])
  const pending=useRef(0)
- const [prompt,confirm]=useState<{hit:Hit;column:string;preview:Preview;chosen:string[]}>()
+ const [prompt,confirm]=useState<{hit:Hit;column:string;preview:Preview;chosen:string[];mode:KeyMode}>()
  const [preview,showPreview]=useState<Preview>()
  const cell=query.linkedCell
  useEffect(()=>{
   let live=true
   showPreview(undefined)
-  if(cell)engine<Preview>("linked_preview",{column:cell.column,targets:cell.targets,value:cell.value,names}).then(res=>{if(live)showPreview(res)}).catch(()=>{})
+  if(cell)engine<Preview>("linked_preview",{column:cell.column,targets:cell.targets,value:cell.value,keyMode:cell.keyMode,names}).then(res=>{if(live)showPreview(res)}).catch(()=>{})
   return ()=>{live=false;pending.current++}
  },[names,cell,revision])
- function select(hit:Hit,column:string,targets?:string[],remember=false){
-  const mappings=remember?{...lookup.mappings,[column]:targets!}:lookup.mappings
-  change({...query,filters:undefined,sort:undefined,linkedCell:{source:blockRef(hit),blocks:lookup.blocks,column,value:getValue(hit,column),matchMode:lookup.matchMode,targets}},
-   {...lookup,mappings,selected:{id:hit.id,row:hit.row,column,revision:revision!}})
+ function select(hit:Hit,column:string,next=lookup){
+  const rules=linkedRules(next,column)
+  change({...query,filters:undefined,sort:undefined,linkedCell:{source:blockRef(hit),blocks:next.blocks,column,value:getValue(hit,column),matchMode:next.matchMode,...rules}},
+   {...next,selected:{id:hit.id,row:hit.row,column,revision:revision!}})
   confirm(undefined)
  }
  async function choose(hit:Hit,column:string){
@@ -175,20 +185,20 @@ export function LookupPane({lookup,query,catalog,pref,patch,revision,change,noti
   const value=getValue(hit,column)
   if(!value.trim())return
   const id=++pending.current
-  const targets=Object.hasOwn(lookup.mappings,column)?lookup.mappings[column]:undefined
-  if(targets?.length){select(hit,column,targets);return}
+  const {targets,targetRefs,keyMode}=linkedRules(lookup,column)
+  if(targets?.length||targetRefs){select(hit,column);return}
   try{
-   const preview=await engine<Preview>("linked_preview",{column,names,value})
+   const preview=await engine<Preview>("linked_preview",{column,names,value,keyMode})
    if(id!==pending.current)return
    const mapped=new Set(preview.targets.map(t=>t.name))
    if(available.some(s=>s.headers.filter(n=>mapped.has(n)).length>1)){
-    confirm({hit,column,preview,chosen:[]})
+    confirm({hit,column,preview,chosen:[],mode:keyMode})
    }else select(hit,column)
   }catch(e){if(id===pending.current)problem(String(e))}
  }
  function excludeBackup(){
   const blocks=available.filter(s=>!backup(s)).map(blockRef)
-  change({...query,filters:undefined,sort:undefined,sheetScope:sheets(blocks),linkedCell:cell?{...cell,blocks}:undefined},{...lookup,blocks})
+  change({...query,filters:undefined,sort:undefined,sheetScope:sheets(blocks),linkedCell:cell?{...cell,blocks,...linkedRules(lookup,cell.column,blocks)}:undefined},{...lookup,blocks})
  }
  const sources=available.map(label).join("\n")
  const note=available.length===1?"查 "+label(available[0]):(lookup.blocks?"已选 ":"将查其余 ")+sheets(available).length+" 张 · "+available.length+" 个表块"
@@ -216,12 +226,13 @@ export function LookupPane({lookup,query,catalog,pref,patch,revision,change,noti
    <div className="linked-key clip" title={description}>{description}</div>
    {prompt&&<Modal title="确认对应列" close={()=>confirm(undefined)}>
     <p>同一表块有多个对应列。{prompt.column} · {prompt.preview.rule}「{prompt.preview.key}」，请勾选本次联查使用的列。</p>
-    <div className="linked-fields">{prompt.preview.targets.map(({name,rule})=><label key={name}>
-     <input type="checkbox" checked={prompt.chosen.includes(name)} onChange={e=>confirm({...prompt,chosen:e.target.checked?[...prompt.chosen,name]:prompt.chosen.filter(n=>n!==name)})}/>
-     {name}<small>{rule}</small>
-    </label>)}</div>
+    <ModeSelect mode={prompt.mode} set={mode=>confirm({...prompt,mode})}/>
+    <div className="linked-fields">{fields.filter(f=>prompt.preview.targets.some(t=>t.name===f.field.name)).map(f=>
+     <TargetOption key={f.id} item={f} checked={prompt.chosen.includes(f.id)}
+      select={v=>confirm({...prompt,chosen:v?[...prompt.chosen,f.id]:prompt.chosen.filter(id=>id!==f.id)})}
+      hint={prompt.mode==="auto"?prompt.preview.targets.find(t=>t.name===f.field.name)?.rule:keyModes[prompt.mode]}/>)}</div>
     <div className="buttons"><button onClick={()=>confirm(undefined)}>取消</button>
-     <button disabled={!prompt.chosen.length} className="primary" onClick={()=>select(prompt.hit,prompt.column,prompt.chosen,true)}>确认并联查</button></div>
+     <button disabled={!prompt.chosen.length} className="primary" onClick={()=>select(prompt.hit,prompt.column,bindFields(lookup,prompt.column,fields.filter(f=>prompt.chosen.includes(f.id)).map(f=>f.field),prompt.mode))}>确认并联查</button></div>
    </Modal>}
    {current&&revision!==undefined?<LookupSource {...{notify,problem}} pref={pref} patch={patch} key={selected} dbId={pref.dbId} source={current} revision={revision} selected={lookup.selected} choose={choose}
     onlineOnly={query.onlineOnly} visibleOnly={query.visibleOnly}

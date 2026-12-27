@@ -6,7 +6,7 @@ import {distinct,type Batch,type Source,type UI,type Patch} from "./data"
 import "./Batch.css"
 
 type Draft={
- raw:string;mode:Batch["mode"];exact:boolean;strict:boolean;tabs:boolean;commas:boolean;semi:boolean;header:boolean
+ raw:string;mode:Batch["mode"];exact:boolean;strict:boolean;commas:boolean;semi:boolean;header:boolean
  field:string;returns:string;col:string;name:string
  constraint?:string;keepFilters?:boolean
 }
@@ -23,10 +23,10 @@ export function BatchPanel({pref,patch,close,run,initial,catalog,drafts,tabId,so
   if(saved&&saved.bound===initial?.entries)return saved.value
   const mode=initial?.mode??pref.mode
   return {raw:encodeBatch(initial?.entries??[]),mode,exact:initial?.matchMode?initial.matchMode==="exact":mode==="reconcile",
-   strict:initial?.columnExact??mode==="reconcile",tabs:false,commas:false,semi:false,header:false,
+   strict:initial?.columnExact??mode==="reconcile",commas:false,semi:false,header:false,
    field:initial?.columnFilter??"",returns:encodeFields(initial?.returnColumns??[]),col:"",name:""}
  })
- const {raw,mode,exact,strict,tabs,commas,semi,header,field,returns,col,name}=draft
+ const {raw,mode,exact,strict,commas,semi,header,field,returns,col,name}=draft
  const within=draft.constraint??sourceQuery
  const keepFilters=filterCount>0&&draft.keepFilters!==false
  function edit(part:Partial<Draft>){
@@ -37,7 +37,7 @@ export function BatchPanel({pref,patch,close,run,initial,catalog,drafts,tabId,so
  const fill=mode==="reconcile"
  const input=useRef<HTMLTextAreaElement>(null),picker=useRef<HTMLSelectElement>(null)
  const fieldBox=useRef<HTMLInputElement>(null),returnBox=useRef<HTMLInputElement>(null)
- const {entries,width,error,pick,first,samples}=useMemo(()=>parseBatch(raw,{fill,column:col,tabs,commas,semi,header}),[raw,fill,col,tabs,commas,semi,header])
+ const {entries,width,error,pick,first,samples}=useMemo(()=>parseBatch(raw,{column:col,commas,semi,header}),[raw,col,commas,semi,header])
  const useful=useMemo(()=>entries.map(s=>foldBatch(s.trim())).filter(Boolean),[entries])
  const {fields:labels,error:labelError}=useMemo(()=>readFields(fill?returns:""),[fill,returns])
  const columns=useMemo(()=>distinct(catalog.flatMap(s=>s.headers)),[catalog])
@@ -63,7 +63,7 @@ export function BatchPanel({pref,patch,close,run,initial,catalog,drafts,tabId,so
  function readList(s:string){
   const saved=pref.batches.find(b=>b.name===s)
   // A saved list is already one logical column without its original header.
-  if(saved)edit({name:s,raw:encodeBatch(saved.entries),col:"",header:false,commas:false,semi:false,tabs:false})
+  if(saved)edit({name:s,raw:encodeBatch(saved.entries),col:"",header:false,commas:false,semi:false})
  }
  return <div className="batch batch-editor" onKeyDown={e=>{if(e.ctrlKey&&e.key==="Enter"&&!e.nativeEvent.isComposing){e.preventDefault();e.stopPropagation();go()}}}>
   <div className="stack grow">
@@ -84,12 +84,13 @@ export function BatchPanel({pref,patch,close,run,initial,catalog,drafts,tabId,so
     <span className={!header&&suggested?"warn":""} title={suggested?"首行与库中列名相同，勾选后跳过":"跳过第一条逻辑记录，首条数据记为第 1 行"}>
      <Tick label="首行是列名" v={header} change={v=>edit({header:v})}/>
     </span>
-    {pick?<select ref={picker} title="请选择关键词列" aria-label="请选择关键词列" value={+col<=width?col:""} onChange={e=>edit({col:e.target.value})}>
+    {pick?<select ref={picker} title="请选择关键词列" aria-label="请选择关键词列" value={col==="row"||col==="all"||+col<=width?col:""} onChange={e=>edit({col:e.target.value})}>
      <option value="">请选择关键词列</option>{Array.from({length:width},(_,i)=>{
       const sample=(header?first[i]:samples[i])?.trim().slice(0,40)
       return <option key={i} value={i+1}>第 {i+1} 列{sample?" · "+sample:""}</option>
      })}
-    </select>:!fill&&<Tick label="制表符" v={tabs} change={v=>edit({tabs:v})}/>}
+     <option value="row">整行作为一个词</option><option value="all">拆分全部单元格</option>
+    </select>:null}
     {!pick&&<><Tick label="逗号" v={commas} change={v=>edit({commas:v})}/><Tick label="分号" v={semi} change={v=>edit({semi:v})}/></>}
     {header&&suggested&&suggested!==field&&<button className="bare accent" title={"用「"+suggested+"」作匹配列"} onClick={()=>edit({field:suggested})}>用作匹配列</button>}
     <small className="clip grow" title={preview}>{!header&&suggested?"首行疑似列名":preview?"预览 "+preview:""}</small>

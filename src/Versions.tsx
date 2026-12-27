@@ -9,33 +9,12 @@ import {changeCount,copyChanges,rankedChanges,valueView,versionDirectories,versi
 import type {VersionDiffExport} from "../contracts/ipc"
 import "./Versions.css"
 
-type Order="created"|"modified"|"manual"
-type Mapping=Record<string,Record<string,string>>
-type Plan={sources:Source[];order:Order;keys:string[];mapping?:Mapping}
+import {canCompare,id,mapped,refs,transferPlan,valid,type Mapping,type Order,type Plan} from "./versionPlan"
 type Sync={sync:()=>Promise<void>;syncing:boolean}
 type Props=Sync&{dbId:string;revision?:number;close:()=>void;scope?:SheetRef[]}
 const labels={created:"本地创建时间",modified:"最后修改时间",manual:"手动顺序"}
 const clock=new Intl.DateTimeFormat("zh-CN",{year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit",hourCycle:"h23"})
 const date=(ms:number|null)=>ms&&ms>0?clock.format(ms):"无法读取"
-const id=({fileId,sheet,block}:Source)=>JSON.stringify([fileId,sheet,block])
-const mapped=(s:Source,k:string,mapping?:Mapping)=>{
- const fields=mapping?.[id(s)]
- if(fields&&Object.hasOwn(fields,k))return fields[k]
- if(s.headers.includes(k))return k
- const clean=(v:string)=>v.normalize("NFKC").toLowerCase().replace(/[\s_-]/g,"").replace(/^crm/,"")
- const matches=s.headers.filter(h=>clean(h)===clean(k))
- return matches.length===1?matches[0]:""
-}
-function refs({sources,keys,mapping}:Plan){
- return sources.map(s=>({fileId:s.fileId,sheet:s.sheet,block:s.block,memoryOnly:s.memoryOnly,mappedKeys:keys.map(k=>mapped(s,k,mapping))}))
-}
-function valid(plan:Plan){
- return plan.sources.every(s=>{
-  const actual=plan.keys.map(k=>mapped(s,k,plan.mapping))
-  return new Set(actual).size===actual.length&&actual.every(h=>s.headers.includes(h))&&
-   plan.keys.every(k=>!s.headers.includes(k)||actual.includes(k))
- })
-}
 const directory=(s:Source)=>s.path.slice(0,-s.file.length)
 const region=(s:Source)=>s.sheet+" · "+(s.range||s.block)+(s.hidden?" · 隐藏":"")
 type Access=Pick<Props,"dbId"|"revision">&{session:string}
@@ -126,6 +105,7 @@ function Picker({catalog,initialPlan,scope,start,unlock,visible,toggleHidden,acc
  const [chosen,select]=useState(()=>initialPlan?.sources??initial(catalog,scope))
  const [keys,setKeys]=useState(()=>initialPlan?.keys??recommend(chosen))
  const [mapping,map]=useState<Mapping>(initialPlan?.mapping??{})
+ const [rowConfirmed,confirmRows]=useState(!!initialPlan?.rowConfirmed)
  const [custom,customize]=useState(()=>!!initialPlan?.keys.some(k=>initialPlan.sources.some(s=>mapped(s,k,initialPlan.mapping)!==k)))
  const [order,sort]=useState<Order>(initialPlan?.order??"created")
  const [needle,filter]=useState("")
@@ -142,7 +122,7 @@ function Picker({catalog,initialPlan,scope,start,unlock,visible,toggleHidden,acc
  },[books,needle])
  const fields=useMemo(()=>common(chosen),[chosen])
  const allFields=useMemo(()=>distinct(chosen.flatMap(s=>s.headers)),[chosen])
- const plan=useMemo(()=>({sources:chosen,keys,order,mapping}),[chosen,keys,order,mapping])
+ const plan=useMemo(()=>({sources:chosen,keys,order,mapping,rowConfirmed}),[chosen,keys,order,mapping,rowConfirmed])
  const [preview,showPreview]=useState<{plan:Plan;coverage?:Coverage[];error?:string}>()
  const current=preview?.plan===plan?preview:undefined
  const needsMapping=keys.some(k=>!fields.includes(k)||chosen.some(s=>mapped(s,k,mapping)!==k))
@@ -159,8 +139,16 @@ function Picker({catalog,initialPlan,scope,start,unlock,visible,toggleHidden,acc
  const virtual=useVirtualizer({count:candidates.length,getScrollElement:()=>list.current,estimateSize:()=>80,overscan:8})
  useEffect(()=>{if(list.current)list.current.scrollTop=0},[needle])
  function choose(next:Source[],reset=false){
-  select(ordered(next,order))
-  if(reset||!chosen.length||!next.length||keys.some(k=>!next.some(s=>s.headers.includes(k)))) {
+  const sorted=ordered(next,order)
+  select(sorted)
+  confirmRows(false)
+  if(reset){
+   const other=transferPlan(plan,sorted)
+   setKeys(other.keys);map(other.mapping??{});confirmRows(!!other.rowConfirmed)
+   customize(!other.keys.length||other.keys.some(k=>sorted.some(s=>mapped(s,k,other.mapping)!==k)))
+   return
+  }
+  if(!chosen.length||!next.length||keys.some(k=>!next.some(s=>s.headers.includes(k)))) {
    setKeys(recommend(next));map({});customize(false)
   }
  }
@@ -183,7 +171,7 @@ function Picker({catalog,initialPlan,scope,start,unlock,visible,toggleHidden,acc
  const rows=chosen.reduce((a,s)=>a+(s.rows??0),0)
  const ambiguous=(s:Source)=>!confirmed.has(id(s))&&(books.get(s.fileId)?.filter(t=>t.sheet===s.sheet).length??0)>1
  const needsSelection=chosen.some(ambiguous)
- const ready=chosen.length>=2&&rows<=500000&&!needsSelection&&pending===undefined&&ok&&!syncing
+ const ready=canCompare(plan)&&rows<=500000&&!needsSelection&&pending===undefined&&ok&&!syncing
  const different=new Set(chosen.map(s=>s.sheet)).size>1
  const protectedFiles=catalog.some(s=>s.locked||s.memoryOnly)
  return <>
@@ -262,10 +250,10 @@ function Picker({catalog,initialPlan,scope,start,unlock,visible,toggleHidden,acc
     <div className="v-align">
      <div className="line"><strong>按主字段对齐</strong><small>可组合多个字段</small><div className="grow"/>
       <button className={"bare"+(custom?" active":"")} aria-pressed={custom} onClick={()=>customize(!custom)}>逐版本指定对应列</button>
-      <button className="bare" onClick={()=>{setKeys(recommend(chosen));map({});customize(false)}}>推荐字段</button>
-      <button className={"bare"+(!keys.length?" active":"")} onClick={()=>setKeys([])}>按行号</button></div>
+      <button className="bare" onClick={()=>{setKeys(recommend(chosen));map({});customize(false);confirmRows(false)}}>推荐字段</button>
+      <button aria-pressed={!keys.length&&rowConfirmed} className={"bare"+(!keys.length&&rowConfirmed?" active":"")} onClick={()=>{setKeys([]);confirmRows(true)}}>按行号</button></div>
      <div className="wrap">{(custom||needsMapping?allFields:fields).map(name=><label key={name}>
-      <input type="checkbox" checked={keys.includes(name)} onChange={e=>setKeys(e.target.checked?[...keys,name]:keys.filter(k=>k!==name))}/>{name}</label>)}</div>
+      <input type="checkbox" checked={keys.includes(name)} onChange={e=>{confirmRows(false);setKeys(e.target.checked?[...keys,name]:keys.filter(k=>k!==name))}}/>{name}</label>)}</div>
      {(custom||needsMapping)&&!!keys.length&&<div className="v-matrix">
       <p>每个主字段只勾选一次，再为各版本选择对应列。请确认自动建议的近似列名。</p>
       {chosen.map((s,i)=><div className="line" key={id(s)}>
@@ -277,7 +265,7 @@ function Picker({catalog,initialPlan,scope,start,unlock,visible,toggleHidden,acc
        </label>)}
       </div>)}
      </div>}
-     {!ok?<p className="warn">对应列缺失或重复，请逐版检查。对应列不可覆盖已有同名列。</p>:keys.length?<p>主字段为空或重复时，原记录会单独列为待核对。</p>:<p className="warn">当前按原表行号对齐。插行或调序可能造成误判。列名不同可点「逐版本指定对应列」。</p>}
+     {!ok?<p className="warn">对应列缺失或重复，请逐版检查。对应列不可覆盖已有同名列。</p>:keys.length?<p>主字段为空或重复时，原记录会单独列为待核对。</p>:!rowConfirmed?<p className="warn">待选择主字段。请确认各版本的对应列。若要按行位置对比，请明确选择「按行号」，调序或插行可能产生差异。</p>:<p className="warn">当前按原表行号对齐。插行或调序可能造成误判。列名不同可点「逐版本指定对应列」。</p>}
      {current?.coverage&&<CoveragePreview coverage={current.coverage}/>}
      {current?.error&&<p className="error" role="alert">{current.error}</p>}
     </div>
@@ -293,7 +281,7 @@ function Picker({catalog,initialPlan,scope,start,unlock,visible,toggleHidden,acc
  </>
 }
 
-type Summary={page?:VersionPage;error?:string}
+type Summary={page?:VersionPage;error?:string;pending?:boolean}
 function summaryText(page:VersionPage){
  const {changes,added,removed,ambiguous}=page.stats
  const schema=page.structure.length>0
@@ -309,6 +297,7 @@ function Overview({dbId,revision,session,plans,active,open}:Access&{
   async function run(){
    for(const p of plans){
     if(!live)return
+    if(!canCompare(p)){set(a=>[...a,{pending:true}]);continue}
     try{
      const page=await engine<VersionPage>("versions",{dbId,revision,session,includeHidden:p.sources.some(s=>s.hidden),keys:p.keys,sources:refs(p),limit:1,offset:0})
      if(live)set(a=>[...a,{page:{...page,rows:[],headers:[],fieldChanges:[],coverage:[]}}])
@@ -319,14 +308,14 @@ function Overview({dbId,revision,session,plans,active,open}:Access&{
   return ()=>{live=false}
  },[dbId,revision,session,plans])
  return <div className="line v-overview" aria-label="同名工作表概览">
-  <small>已检查 {results.length} / {plans.length}</small>
+  <small>已检查 {results.filter(r=>r.page).length} / {plans.length}　待选主字段 {plans.filter(p=>!canCompare(p)).length}</small>
   {plans.map((p,i)=>{
    const {page,error}=results[i]??{},sheet=p.sources[0].sheet
    return <div className={p.sources.every((s,j)=>id(s)===id(active.sources[j]))?"current":""} key={sheet}>
     {page?<VersionTimelineButton page={page} sources={p.sources} orderBy={p.order} onClick={()=>open(p)}>
       <strong>{sheet}</strong> {summaryText(page)}
       <small className="clip">按{p.keys.join(" + ")||"原表行号"}</small>
-     </VersionTimelineButton>:<button className="bare" title={error} onClick={()=>open(p)}>{sheet} · {error?"检查失败":"等待检查"}</button>}
+     </VersionTimelineButton>:<button className="bare" title={error} onClick={()=>open(p)}>{sheet} · {!canCompare(p)?"待选择主字段":error?"检查失败":"等待检查"}</button>}
    </div>
   })}
  </div>
@@ -361,19 +350,18 @@ function Compare({dbId,revision,session,catalog,plan,edit,change,sync,syncing}:A
   if(name&&!valueView(view))setView("modified")
   setField(name);move(0)
  }
- // Keep the chosen key(s) when switching between compatible sheets. A new
- // schema gets a separate recommendation, shown alongside its summary.
+ // Only calculate summaries for sheets with an approved alignment.
  const perSheet=useRef(new Map<string,Plan>())
  const plans=useMemo(()=>[...sameSheets(catalog,sources).values()].map(list=>{
   if(list.every((s,i)=>id(s)===id(sources[i])))return plan
   const previous=perSheet.current.get(id(list[0]))
   if(previous)return previous
-  const fields=common(list)
-  return {sources:list,order,keys:keys.every(k=>fields.includes(k))?keys:recommend(list)}
+  return transferPlan(plan,list)
  }),[plan])
  const [overview,show]=useState(false)
  function switchPlan(next:Plan){
   if(sources.every(s=>s.sheet===sources[0].sheet))perSheet.current.set(id(sources[0]),plan)
+  if(!canCompare(next)){change(next);edit();return}
   chooseView(view==="differences"?"differences":"all");search("");type("");change(next)
  }
  useEffect(()=>{
@@ -538,6 +526,7 @@ export function Versions({dbId,revision,scope,close,sync,syncing}:Props){
     const sources=ordered(plan.sources.flatMap(s=>byId.get(id(s))??[]),plan.order)
     const next={...plan,sources}
     if(sources.length!==plan.sources.length||!valid(next)){
+     next.rowConfirmed=false
      edit(true);fail("部分版本或主字段已变化，请重新确认对应关系。")
     }
     set(next)

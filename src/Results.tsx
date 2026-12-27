@@ -1,7 +1,8 @@
 import {useState,useEffect,useLayoutEffect,useRef,useMemo} from "react"
 import {useVirtualizer} from "@tanstack/react-virtual"
 import {ArrowLeftToLine,ChevronLeft,ChevronRight,KeyRound,ArrowUpDown,ArrowDown,ArrowUp,ChevronDown,Columns3,FileSpreadsheet,ListFilter,Pin,PanelRightOpen,GripVertical,PanelBottom,Trash2,FolderPlus} from "lucide-react"
-import {sheetLabel,isSplitSource,address,limit,groups,visible,resultColumns,schema,num,distinct,getValue,type Group,type Page,type Query,type Hit,type Patch,type UI,type Choice,type Area} from "./data"
+import {sheetLabel,isSplitSource,address,limit,groups,visible,resultColumns,schema,num,getValue,type Group,type Page,type Query,type Hit,type Patch,type UI,type Choice,type Area} from "./data"
+import {toggleRows,selectCells,rowCheck,groupCheck} from "./selectionState"
 import {Modal} from "./Chrome"
 import {ColumnPicker,Filter} from "./ColumnFilter"
 import {pickedRule} from "./columnValues"
@@ -10,7 +11,7 @@ import {ColumnsDialog,moveColumn} from "./ResultColumns"
 import {ColumnSizer,fitWidth} from "./ColumnSizer"
 import {useColumnDrag} from "./ColumnDrag"
 import {ArrowLeft,ArrowRight,MoveHorizontal,RotateCcw,Expand,Copy,ClipboardCopy,EyeOff,FileUp,FilterX,FolderOpen,TableColumnsSplit} from "lucide-react"
-import {copyText,copyTable} from "./data"
+import {copyText,copyTable,snapshotDelivery,clearChoice} from "./data"
 import {useTableMenu,type Action} from "./TableMenu"
 import {useResultClick} from "./useResultClick"
 import {useSheetEdges} from "./useSheetEdges"
@@ -29,20 +30,6 @@ export interface Board{
 }
 type Anchor={id:number;column?:string}
 type Range={from:Anchor;to:Anchor;append:boolean}
-function toggle(sel:Choice,ids:number[],checked:boolean,invert=false){
- const set=new Set(sel.ids),cells={...sel.cells}
- for(const id of ids){
-  const add=invert?!set.has(id):checked
-  if(add)set.add(id);else set.delete(id)
-  delete cells[id]
- }
- return {ids:[...set],cells}
-}
-function selectCells(sel:Choice,ids:number[],cols:string[],append:boolean){
- const cells:Choice["cells"]=append?{...sel.cells}:{}
- for(const id of ids)cells[id]=distinct([...(cells[id]??[]),...cols])
- return {cells,ids:distinct([...(append?sel.ids:[]),...ids])}
-}
 function highlighter(query:string){
  const tokens=query.split(/[\s|()"：:]+/).filter(s=>s&&!s.startsWith("-")&&!/^(AND|OR|NOT|file|sheet)$/.test(s))
  .map(s=>s.replace(/^=/,"").slice(0,400)).filter(Boolean).slice(0,20).map(s=>s.replace(/[.*+?^${}()|[\]\\]/g,"\\$&"))
@@ -163,10 +150,11 @@ function ResultGroup(p:WithAnchors&{pager?:Pager}){
  const scroller=useRef<HTMLDivElement>(null),drag=useRef<Range>()
  const [range,draw]=useState<Range>()
  const [fullText,preview]=useState<{name:string;value:string}>()
+ const [expandedCopy,confirmCopy]=useState<{hit:Hit;extra:string[];columns:string[]}>()
  const [previewWidth,size]=useState<Record<string,number>>()
  const width=previewWidth??config.width
  const token=p.page?.queryId
- const menu=useTableMenu(token)
+ const menu=useTableMenu(token??columns)
  const single=useResultClick(token,p.notify,p.problem)
  const partial=!!p.allIds&&(count>items.length||p.page?.total===null)
  const cached=useRef<{token?:string;promise:Promise<number[]>}>()
@@ -189,8 +177,10 @@ function ResultGroup(p:WithAnchors&{pager?:Pager}){
  useEffect(()=>{
   if(needGroup&&!ids)void allIds().catch(e=>p.problem(String(e)))
  },[needGroup,token])
- const all=partial?!!ids&&ids.length>0&&ids.every(id=>selected.has(id)):shown===items.length
- const some=shown>0||partial&&!!ids&&ids.some(id=>selected.has(id))
+ const state=useMemo(()=>{
+  if(!partial)return groupCheck(items.map(h=>h.id),selected,choice.cells)
+  return ids?groupCheck(ids,selected,choice.cells):shown?"mixed":false
+ },[partial,items,ids,selected,choice.cells,shown])
  const highlight=highlighter(query?.query??"")
  const virtual=useVirtualizer({count:items.length,getScrollElement:()=>scroller.current,estimateSize:()=>36,overscan:6})
  // For wide sheets bound the DOM in both directions. The fixed leading
@@ -250,7 +240,7 @@ function ResultGroup(p:WithAnchors&{pager?:Pager}){
    case "ArrowRight":if(!compact)col++;break
    case "ArrowLeft":col--;break
    case " ":
-    if(col>=0){e.preventDefault();exec(()=>selectRow(items[row],!selected.has(items[row].id),e.shiftKey))}
+    if(col>=0){e.preventDefault();exec(()=>selectRow(items[row],rowCheck(items[row].id,selected,choice.cells)!==true,e.shiftKey))}
     return
    case "Enter":
     if(col>=0){e.preventDefault();preview({name:columns[col],value:getValue(items[row],columns[col])})}
@@ -287,14 +277,14 @@ function ResultGroup(p:WithAnchors&{pager?:Pager}){
  async function whole(invert=false,col?:string){
   const ids=await allIds()
   if(col){pick(selectCells(choice,ids,[col],false));return}
-  pick(toggle(choice,ids,!ids.every(id=>selected.has(id)),invert))
+  pick(toggleRows(choice,ids,groupCheck(ids,selected,choice.cells)!==true,invert))
  }
  async function selectRow(hit:Hit,v:boolean,shift:boolean){
   const prev=anchors[g]
   anchors[g]={id:hit.id}
-  if(!prev||!shift){pick(toggle(choice,[hit.id],v));return}
+  if(!prev||!shift){pick(toggleRows(choice,[hit.id],v));return}
   const ids=await allIds(),a=ids.indexOf(prev.id),b=ids.indexOf(hit.id)
-  pick(toggle(choice,a<0||b<0?[hit.id]:ids.slice(Math.min(a,b),Math.max(a,b)+1),v))
+  pick(toggleRows(choice,a<0||b<0?[hit.id]:ids.slice(Math.min(a,b),Math.max(a,b)+1),v))
  }
  function between<T,>(list:T[],a:T,b:T){
   const i=list.indexOf(a),j=list.indexOf(b)
@@ -363,9 +353,11 @@ function ResultGroup(p:WithAnchors&{pager?:Pager}){
  const grip=useColumnDrag(scroller,columns,reorder,name=>exec(()=>whole(false,name)))
  const source=(h:Hit)=>h.file+" / "+sheetLabel(h)+" · "+address(h)
  function controls(hit:Hit){
+  const check=rowCheck(hit.id,selected,choice.cells)
   return <div className="line">
    {p.drop&&<span draggable title="拖动调整顺序" onDragStart={e=>e.dataTransfer.setData("text/eqs-row",String(hit.id))}><GripVertical/></span>}
-   <input type="checkbox" aria-label={"选择 "+address(hit)} checked={selected.has(hit.id)} onChange={e=>{const v=e.target.checked,s=(e.nativeEvent as MouseEvent).shiftKey;exec(()=>selectRow(hit,v,s))}}/>
+   <input type="checkbox" aria-label={"选择 "+address(hit)} checked={check===true} ref={node=>{if(node)node.indeterminate=check==="mixed"}}
+    onChange={e=>{const v=e.target.checked,s=(e.nativeEvent as MouseEvent).shiftKey;exec(()=>selectRow(hit,v,s))}}/>
    {p.remove?<button title="移除快照" className="icon" onClick={()=>p.remove!(hit)}><Trash2/></button>:
    <button title={hit.pinned?"已固定":"固定此行"} className={"icon"+(hit.pinned?" accent":"")} onClick={()=>p.pin(hit)}><Pin fill={hit.pinned?"currentColor":"none"}/></button>}
    <SourceHint item={hit}>{address(hit)}</SourceHint>
@@ -386,6 +378,12 @@ function ResultGroup(p:WithAnchors&{pager?:Pager}){
   if(!target)return
   const hit=items[Number(target.closest("tr")?.dataset.index)]
   if(hit)single.click(e,target.dataset.field===undefined?hit.matchedKeywords.join("、"):hit.values[cellIndex(hit,target.dataset.field)]??"")
+ }
+ function copyRow(hit:Hit,headers:string[]){
+  exec(async()=>{
+   await copyTable({headers,rows:[headers.map(h=>hit.values[cellIndex(hit,h)]??"")]},"excel",false)
+   p.notify("已按显示顺序复制此行 "+num(headers.length)+" 列")
+  })
  }
  function context(e:React.MouseEvent){
   const node=e.target as HTMLElement
@@ -433,10 +431,20 @@ function ResultGroup(p:WithAnchors&{pager?:Pager}){
   const value=name?getValue(hit,name):cell.hasAttribute("data-keywords")?hit.matchedKeywords.join("、"):undefined
   const clipboard:Action[]=[]
   if(value!==undefined)clipboard.push({label:"复制单元格",icon:Copy,disabled:!value.trim(),run:()=>copy(value,"已复制单元格")})
-  clipboard.push({label:"复制此行",icon:ClipboardCopy,disabled:!columns.length,run:()=>exec(async()=>{
-   await copyTable({headers:columns,rows:[columns.map(h=>hit.values[cellIndex(hit,h)]??"")]},"excel",false)
-   p.notify("已按显示列顺序复制此行")
-  })})
+  if(p.area==="result"){
+   clipboard.push({label:"复制此行",icon:ClipboardCopy,disabled:!columns.length,run:()=>copyRow(hit,columns)})
+  }else{
+   const {rows,warning}=snapshotDelivery([hit],clearChoice(),pref.columns,true,p.area)
+   const fields=rows[0]?.headers??[]
+   const saved=new Set(hit.projection?.length?hit.projection:columns)
+   const extra=columns.filter(name=>!saved.has(name))
+   clipboard.push({label:p.area==="collection"?"复制此行已收集字段":"复制此行已固定字段",icon:ClipboardCopy,
+    disabled:!fields.length||warning?.blocked,run:()=>copyRow(hit,fields)})
+   if(warning?.restore)clipboard.push({label:warning.restore.label,icon:RotateCcw,run:()=>{
+    patch({columns:warning.restore!.columns});p.notify("列已恢复，请核对后重新复制")
+   }})
+   if(extra.length)clipboard.push({label:"复制全部显示列",icon:TableColumnsSplit,run:()=>confirmCopy({hit,extra,columns})})
+  }
   if(value)clipboard.push({label:"查看完整内容",icon:Expand,run:()=>preview({name:name??"命中关键词",value})})
   const actions:Action[]=[{label:"查看详情",icon:PanelRightOpen,run:()=>p.detail(hit)}]
   if(p.area==="result")actions.push(
@@ -481,7 +489,7 @@ function ResultGroup(p:WithAnchors&{pager?:Pager}){
     onMouseDownCapture={()=>{single.moved.current=false}} onClick={clickValue}>
    <table className={!compact&&width&&Object.keys(width).length?"rc-sized":undefined}>
     <thead><tr>
-     <th className="lead"><input type="checkbox" aria-label="全选本组所有页面" checked={all} ref={node=>{if(node)node.indeterminate=some&&!all}} onChange={()=>exec(()=>whole())}/>原表位置<button type="button" className="rc-prev" title="向左查看被遮挡的列" aria-label="向左查看被遮挡的列" onClick={()=>revealNextColumn(-1)}>‹</button></th>
+     <th className="lead"><input type="checkbox" aria-label="全选本组所有页面" checked={state===true} ref={node=>{if(node)node.indeterminate=state==="mixed"}} onChange={()=>exec(()=>whole())}/>原表位置<button type="button" className="rc-prev" title="向左查看被遮挡的列" aria-label="向左查看被遮挡的列" onClick={()=>revealNextColumn(-1)}>‹</button></th>
      {compare&&<th>对照</th>}
      {sourceCol&&<th>来源文件 / 工作表 · 表块</th>}{batch&&<th>命中关键词</th>}{p.remove&&<th>备注</th>}
      {leftGap>0&&<th aria-hidden className="rc-gap" style={{minWidth:leftGap}}/>}
@@ -554,6 +562,13 @@ function ResultGroup(p:WithAnchors&{pager?:Pager}){
    </table>
   </div>)}
   {menu.view}
+  {expandedCopy&&columns===expandedCopy.columns&&items.includes(expandedCopy.hit)&&<Modal title="确认复制全部显示列" close={()=>confirmCopy(undefined)}>
+   <p className="warn">将多复制 {num(expandedCopy.extra.length)} 个{p.area==="collection"?"未收集":"未固定"}字段。</p>
+   <p className="path">{expandedCopy.extra.join("、")}</p>
+   <div className="buttons"><button data-initial-focus onClick={()=>confirmCopy(undefined)}>取消</button>
+    <button className="primary" onClick={()=>{copyRow(expandedCopy.hit,columns);confirmCopy(undefined)}}>确认复制 {num(columns.length)} 列</button>
+   </div>
+  </Modal>}
   {fullText&&<Modal title={fullText.name} close={()=>preview(undefined)} wide>
    <div className="rc-full" tabIndex={0}>{fullText.value}</div>
    <div className="buttons"><button onClick={()=>exec(async()=>{await copyText(fullText.value);preview(undefined);p.notify("已复制单元格")})}><Copy/>复制完整内容</button></div>

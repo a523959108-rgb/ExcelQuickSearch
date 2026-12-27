@@ -17,10 +17,11 @@ import {BatchResults,type ReviewSubset} from "./BatchResults"
 import {Text,Tick,Pick,SearchOptions,AliasDialog,History,CustomCopy,KeyDialog,scopes} from "./Control"
 import {Detail,Snapshots,CheckList,areaLabel,type OpenSource} from "./Snapshots"
 import {remapSnapshotChoice} from "./snapshotFields"
+import {pruneSnapshotChoice,selectionCounts} from "./selectionState"
 import {Settings} from "./Settings"
 import {single} from "./searchInput"
 import {useDesk,useEvent} from "./useDesk"
-import {isSplitSource,address,engine,clearChoice,distinct,localProjection,summary,project,copyTable,num,basename,limit,getValue,type UI,type Kind,type Choice,type Hit,type ExportSource,type Area,type TableData,type Compare,type Totals,type Mode,type Query,type Lookup,type Scope,type Page,type GroupBy} from "./data"
+import {isSplitSource,address,engine,clearChoice,distinct,snapshotDelivery,snapshotSources,findPinnedSnapshot,summary,project,copyTable,num,basename,limit,getValue,type UI,type Kind,type Choice,type Hit,type ExportSource,type Area,type TableData,type Compare,type Totals,type Mode,type Query,type Lookup,type Scope,type Page,type GroupBy,type ColumnRestore,type DeliveryWarning} from "./data"
 import "./style.css"
 import {Desktops} from "./Desktops"
 import {SplitSourceDialog,splitPathKey,type OpenSplitSource} from "./SplitSource"
@@ -36,7 +37,8 @@ window.addEventListener("drop",preventFileNavigation)
 type Feedback={message:string;failure?:boolean;path?:string}
 type Popup={condition:number}|"versions"|"primary"|"options"|"history"|"aliases"|"help"|"more"|"main"|"detail"|"missing"|"suggestions"|"stats"|{edit:Hit}|{keys:Hit}
  |{hit:Hit;area:Area}|{sources:ExportSource[]}|{custom:TableData}|{collect:Choice;expanded?:Hit}
- |{records:Hit[];checks:Compare[];revision:number}|{confirm:string;yes:()=>void;no?:()=>void}
+ |{delivery:DeliveryWarning;copyVisible?:()=>void}
+ |{records:Hit[];checks:Compare[];revision:number;dbId:string}|{confirm:string;yes:()=>void;no?:()=>void}
 const useNotice=create<{toast?:Feedback;show:(toast?:Feedback)=>void}>(set=>({show:toast=>set({toast})}))
 const notify=(message:string)=>useNotice.getState().show({message})
 const problem=(message:string)=>useNotice.getState().show({message,failure:true})
@@ -141,6 +143,10 @@ function Workbench({library,manage,reload,addSource,imports,reportFolders}:{repo
  const details={close,notify,problem,refresh:resnap}
  const choice=area==="result"?current.choice:zones[area].choice
  const count=choice.ids.length,pins=snapshots.pin,lists=snapshots.collection
+ const pickedText=useMemo(()=>{
+  const {rows,cells}=selectionCounts(choice)
+  return cells?(rows?num(rows)+" 整行 + ":"")+num(cells)+" 格":num(rows)+" 行"
+ },[choice])
  const hasPins=!!pins.length,docked=hasPins&&pref.layout!=="fold"
  const live=!!page&&!d.waiting&&!d.error
  useEffect(()=>{
@@ -176,7 +182,14 @@ function Workbench({library,manage,reload,addSource,imports,reportFolders}:{repo
   const z=zones[kind],needle=z.filter.trim().toLowerCase()
   return snapshots[kind].filter(h=>(!z.group||h.groupName===z.group)&&(!needle||[h.file,h.sheet,h.note,...h.values].some(v=>v?.toLowerCase().includes(needle))))
  }
- const marked=(kind:Kind,all=false,visibleOnly=false)=>localProjection(all||visibleOnly?filtered(kind):snapshots[kind],zones[kind].choice,pref.columns,all)
+ const marked=(kind:Kind,visibleOnly=false)=>snapshotDelivery(visibleOnly?filtered(kind):snapshots[kind],zones[kind].choice,pref.columns,false,kind)
+ function snapshotTotals(kind:Kind,visibleOnly=false):Totals{
+  const {rows,count,warning}=marked(kind,visibleOnly)
+  return {...summary(rows),rows:count,warning:warning?.blocked?warning.message:undefined}
+ }
+ function restoreColumns({columns}:ColumnRestore){
+  patch({columns});close();notify("列已恢复，请核对后重新复制或下载")
+ }
  function zoneChange(k:Kind,v:Partial<ReturnType<typeof zone>>){
   set(prev=>({...prev,[k]:{...prev[k],...v}}));focus(k)
  }
@@ -192,10 +205,10 @@ function Workbench({library,manage,reload,addSource,imports,reportFolders}:{repo
   if(!enabled||!count){summarize(undefined);hide(0);return}
   let alive=true
   async function calculate(){
-   const totals=area==="result"?await engine<Totals>("summarize",selectionArgs(choice)):summary(marked(area,false,true))
+   const totals=area==="result"?await engine<Totals>("summarize",selectionArgs(choice)):snapshotTotals(area,true)
    if(!alive)return
    hide(count-totals.rows)
-   const full=totals.rows===count?totals:area==="result"?await engine<Totals>("summarize",selectionArgs(choice,true)):summary(marked(area))
+   const full=totals.rows===count?totals:area==="result"?await engine<Totals>("summarize",selectionArgs(choice,true)):snapshotTotals(area)
    if(alive)summarize(full)
   }
   const t=setTimeout(()=>void calculate().catch(e=>{if(alive)problem(String(e))}),75)
@@ -209,9 +222,8 @@ function Workbench({library,manage,reload,addSource,imports,reportFolders}:{repo
   set(prev=>{
    const z={...prev}
    for(const kind of ["pin","collection"] as const){
-    const ids=new Set(snapshots[kind].map(h=>h.id))
     const group=prev[kind].group
-    z[kind]={...z[kind],choice:{...z[kind].choice,ids:z[kind].choice.ids.filter(id=>ids.has(id))},
+    z[kind]={...z[kind],choice:pruneSnapshotChoice(z[kind].choice,snapshots[kind]),
       group:group&&(snapshots[kind].some(h=>h.groupName===group)||kind==="collection"&&pref.lists.includes(group))?group:""}
    }
    return z
@@ -250,7 +262,7 @@ function Workbench({library,manage,reload,addSource,imports,reportFolders}:{repo
  function pin(hit:Hit){
   close()
   if(!hit.pinned){task(()=>add("pin",remember(hit)));return}
-  const old=pins.find(p=>p.id===hit.pinId&&p.path===hit.path&&p.sheet===hit.sheet&&p.block===hit.block&&p.row===hit.row&&p.schema===hit.schema)
+  const old=findPinnedSnapshot(pins,hit)
   if(old){inspect(old,"pin");return}
   patch({layout:"top"});zoneChange("pin",{group:"",filter:""});resnap()
   problem("无法唯一确认这条图钉，已展开图钉区。请核对原表和快照内容。")
@@ -259,8 +271,9 @@ function Workbench({library,manage,reload,addSource,imports,reportFolders}:{repo
   if(d.progress||d.pending){problem("来源正在同步，请完成后再次核对");return}
   task(async()=>{
    const info=await engine<UI>("get")
-   const checks=await engine<Compare[]>("check",{ids:records.map(h=>h.id),revision:info.revision,dbId:info.dbId})
-   show({records,checks,revision:info.revision})
+   const version={dbId:pref.dbId,revision:info.revision}
+   const checks=await engine<Compare[]>("check",{ids:records.map(h=>h.id),...version})
+   show({records,checks,...version})
   })
  }
  function board(a:Area):Board{
@@ -296,21 +309,21 @@ function Workbench({library,manage,reload,addSource,imports,reportFolders}:{repo
    if(page?.detailCount)push("detail","按序明细 · "+num(page.detailCount)+" 行",[],{...selectionArgs(),part:"detail"})
   }
   for(const kind of ["pin","collection"] as const){
-   const all=marked(kind,true),selected=marked(kind),filtered=marked(kind,false,true),label=areaLabel[kind]
-   push(kind+"-selected",label+" · 已选 "+num(selected.length)+" 行",selected)
-   if(filtered.length!==selected.length)push(kind+"-visible",label+" · 已选且通过筛选 "+num(filtered.length)+" 行",filtered)
-   push(kind,label+" · 当前筛选全部 "+num(all.length)+" 行",all)
+   if(snapshots[kind].length||area===kind)
+    sources.push(...snapshotSources(kind,areaLabel[kind],snapshots[kind],filtered(kind),zones[kind].choice,pref.columns))
   }
   const i=part?sources.findIndex(s=>s.id===part):area==="result"?0:sources.findIndex(s=>s.id.startsWith(area))
   if(i>0)sources.unshift(...sources.splice(i,1))
   if(!sources.length){problem("请先查询或选择需要下载的数据");return}
-  if(query.filters?.length&&current.choice.ids.length){
+  if(live&&query.filters?.length&&current.choice.ids.length){
    const n=current.choice.ids.length
-   task(async()=>{
-    const kept=await engine<Totals>("summarize",selectionArgs(current.choice))
-    show({sources:sources.map(s=>s.id==="selected"||s.id==="selected-visible"?{...s,filteredOut:n-kept.rows}:s)})
-   })
-  }else show({sources})
+   const selected=selectionArgs(current.choice)
+   // A hidden result column can invalidate its selection. Check that scope
+   // only when previewing it, independently of the pin and collection lists.
+   const excluded=async()=>n-(await engine<Totals>("summarize",selected)).rows
+   for(const scope of sources)if(scope.id==="selected"||scope.id==="selected-visible")scope.filteredOut=excluded
+  }
+  show({sources})
  }
  function copy(table:TableData,includeHeader:boolean,method:string="excel"){
   task(async()=>{
@@ -320,15 +333,31 @@ function Workbench({library,manage,reload,addSource,imports,reportFolders}:{repo
  }
  function copyCurrent(){
   if(!count||!enabled||busy)return
-  async function run(all:boolean){
-   const data=area==="result"?await engine<Hit[]>("select",selectionArgs(choice,all)):marked(area,false,!all)
+  async function deliver(data:Hit[]){
    if(!data.length)throw Error("当前筛选隐藏了全部选择，请放宽条件")
    const table=project(data,source,!!query.entries&&area==="result")
    if(mode==="custom"){show({custom:table});return}
    await copyTable(table,mode,header);notify("已复制"+areaLabel[area]+"区 "+num(data.length)+" 行")
   }
+  async function run(all:boolean){
+   if(area==="result")return deliver(await engine<Hit[]>("select",selectionArgs(choice,all)))
+   const {rows,warning}=marked(area,!all)
+   if(warning){
+    show({delivery:warning,copyVisible:warning.blocked?undefined:()=>task(()=>deliver(rows))})
+    return
+   }
+   await deliver(rows)
+  }
   const next=()=>{
-   if(area==="result"?query.filters?.length:zones[area].filter||zones[area].group)show({confirm:"已选 "+num(count)+" 行，部分行可能已被筛除。是否包含被筛除行？",yes:()=>task(()=>run(true)),no:()=>task(()=>run(false))})
+   if(area!=="result"&&(zones[area].filter||zones[area].group)){
+    const ids=new Set(choice.ids)
+    const kept=filtered(area).filter(h=>ids.has(h.id)).length
+    if(kept<count){
+     show({confirm:"已选 "+pickedText+"，通过筛选 "+num(kept)+" 行。继续全部会一并复制被筛除的 "+num(count-kept)+" 行。",yes:()=>task(()=>run(true)),no:kept?()=>task(()=>run(false)):undefined})
+     return
+    }
+   }
+   if(area==="result"&&query.filters?.length)show({confirm:"已选 "+pickedText+"，部分行可能已被筛除。是否包含被筛除行？",yes:()=>task(()=>run(true)),no:()=>task(()=>run(false))})
    else task(()=>run(true))
   }
   if(count>5000)show({confirm:"将复制 "+num(count)+" 行，可能需要较长时间。继续复制或改为下载？",yes:next,no:()=>output()})
@@ -481,7 +510,7 @@ function Workbench({library,manage,reload,addSource,imports,reportFolders}:{repo
    <button className="bare" onClick={()=>dismiss({...dismissed,[changedSource.path]:imports[splitPathKey(changedSource.path)]})}>暂不刷新</button>
   </div>}
   <div className="line actions">
-   <strong className="clip" title={"当前操作对象为"+areaLabel[area]}>{areaLabel[area]} · 已选 {Object.keys(choice.cells).length?[count>Object.keys(choice.cells).length?num(count-Object.keys(choice.cells).length)+" 整行":"",num(Object.values(choice.cells).reduce((n,a)=>n+a.length,0))+" 格"].filter(Boolean).join(" + "):num(count)+" 行"}</strong>
+   <strong className="clip" title={areaLabel[area]+" · 已选 "+pickedText}>{areaLabel[area]} · 已选 {pickedText}</strong>
    {!!count&&<button className="icon" title="清空当前选择" onClick={()=>select(clearChoice())}><X/></button>}
    {area==="result"&&<>
     <button className="bare" disabled={!complete||!page?.total||busy} title="选择所有页面" onClick={()=>task(async()=>select({ids:await engine<number[]>("ids",args),cells:{}}))}>全选</button>
@@ -571,10 +600,10 @@ function Workbench({library,manage,reload,addSource,imports,reportFolders}:{repo
    {area!=="result"&&<button className="bare" onClick={()=>{if(pref.layout==="full")patch({layout:"top"});focus("result")}}>返回结果区</button>}
    <div className="grow"/>
    {count>0&&summaryData?<button className="bare clip" title="查看全部统计" onClick={()=>show("stats")}>
-    <Activity/>{areaLabel[area]} · 已选 {num(count)} 行{hidden>0&&<span className="warn">其中 {num(hidden)} 行被筛除</span>}
-    <span className="clip">{summaryData.sources} 个来源　非空 {num(summaryData.nonEmpty)}　数值 {num(summaryData.numericCount)}
+    <Activity/>{areaLabel[area]} · 已选 {pickedText}{hidden>0&&<span className="warn">其中 {num(hidden)} 行被筛除</span>}
+    {summaryData.warning?<span className="warn clip">{summaryData.warning}</span>:<span className="clip">{summaryData.sources} 个来源　非空 {num(summaryData.nonEmpty)}　数值 {num(summaryData.numericCount)}
      {summaryData.byUnit.length===1?"　合计 "+num(summaryData.byUnit[0].sum)+"　平均 "+num(summaryData.byUnit[0].average)+" "+summaryData.byUnit[0].unit:
-      summaryData.byUnit.length>1?"　查看 "+summaryData.byUnit.length+" 组统计":""}</span></button>:
+      summaryData.byUnit.length>1?"　查看 "+summaryData.byUnit.length+" 组统计":""}</span>}</button>:
     <small className="clip">{area==="result"&&"单击复制 · 右键菜单 · "}拖动选区 · Shift 连选 · Ctrl 追加 · 双击打开原表或快照详情</small>}
   </div>
   <footer className="line">
@@ -595,7 +624,7 @@ function Workbench({library,manage,reload,addSource,imports,reportFolders}:{repo
   {popup==="aliases"&&<AliasDialog {...common} {...{stats,catalog}}/>}
   {popup==="history"&&<History {...common} current={query.entries?undefined:view} replay={v=>{d.create(v);expand(false)}}/>}
   {popup==="stats"&&summaryData&&<Modal title="当前选择统计" close={close}>
-   <p>共 {summaryData.rows} 行，来自 {summaryData.sources} 个表块。{summaryData.nonEmpty} 个非空单元格，{summaryData.numericCount} 个数值。</p>
+   {summaryData.warning?<p className="warn">{summaryData.warning}</p>:<p>共 {summaryData.rows} 行，来自 {summaryData.sources} 个表块。{summaryData.nonEmpty} 个非空单元格，{summaryData.numericCount} 个数值。</p>}
    <table><thead><tr><th>单位</th><th>个数</th><th>合计</th><th>平均</th></tr></thead>
     <tbody>{summaryData.byUnit.map(t=><tr key={t.unit}><td>{t.unit||"未标注"}</td><td>{t.count}</td><td>{t.sum}</td><td>{t.average}</td></tr>)}</tbody></table>
   </Modal>}
@@ -623,7 +652,14 @@ function Workbench({library,manage,reload,addSource,imports,reportFolders}:{repo
     resnap()
    }}/>}
    {"hit" in popup&&<Detail {...details} {...popup} open={open} pin={()=>pin(popup.hit)} collect={()=>show({collect:remember(popup.hit)})} edit={()=>show({edit:popup.hit})} keys={()=>show({keys:popup.hit})}/>}
-   {"sources" in popup&&<ExportDialog {...popup} source={source} columns={pref.columns} close={close} onSaved={exportDone}/>}
+   {"sources" in popup&&<ExportDialog {...popup} source={source} restoreColumns={restoreColumns} close={close} onSaved={exportDone}/>}
+   {"delivery" in popup&&<Modal title={popup.delivery.blocked?"请先恢复可交付字段":"部分字段已隐藏"} close={close}>
+    <p role="alert" className="warn path">{popup.delivery.message}</p>
+    <div className="buttons"><button onClick={close}>取消</button>
+     {popup.copyVisible&&<button onClick={()=>{close();popup.copyVisible?.()}}>仅复制可见字段</button>}
+     {popup.delivery.restore&&<button className="primary" onClick={()=>restoreColumns(popup.delivery.restore!)}>{popup.delivery.restore.label}</button>}
+    </div>
+   </Modal>}
    {"custom" in popup&&<CustomCopy {...common} table={popup.custom} apply={spec=>copy(popup.custom,header,spec.pattern?"template:"+spec.pattern:"delimiter:"+spec.separator)}/>}
    {"collect" in popup&&<Collect selection={popup.collect} expanded={popup.expanded} args={args} lists={lists} names={pref.lists} close={close}
     save={async(groupName,note,collectionConflict)=>{

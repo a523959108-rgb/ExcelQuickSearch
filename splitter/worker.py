@@ -45,8 +45,8 @@ def validate(op, args):
     if op not in REQUESTS or not isinstance(args, dict):
         raise ValueError("拆分请求类型或参数不正确，请重试。")
     fields = REQUESTS[op]
-    if op in {"preview", "export"} and "separate" in args:
-        fields = fields | {"separate"}
+    if op in {"preview", "export"}:
+        fields = fields | ({"separate", "fieldKeys"} & args.keys())
     if args.keys() != fields:
         raise ValueError("拆分请求类型或参数不正确，请重试。")
     for key, value in args.items():
@@ -59,6 +59,9 @@ def validate(op, args):
         elif key == "separate":
             if type(value) is not bool:
                 raise ValueError("请重新选择交付目录方式。")
+        elif key == "fieldKeys":
+            if type(value) is not bool:
+                raise ValueError("请重新选择拆分字段。")
         elif not isinstance(value, str):
             raise ValueError("请求中有无效字段。")
     if "db" in args and not args["db"].strip():
@@ -72,12 +75,7 @@ def read_rules(path):
         return []
     if not Path(path).is_file():
         raise ValueError("分区配置文件不存在，请重新选择。")
-    rules = core.load_region_rules(path)
-    if not isinstance(rules, list) or any(
-        not isinstance(r, dict) or not isinstance(r.get("matchValues", []), list) for r in rules
-    ):
-        raise ValueError("分区规则格式有误，请检查 regions 和 matchValues。")
-    return rules
+    return core.load_region_rules(path)
 
 
 def create(path, populate=None):
@@ -111,7 +109,8 @@ def info(store, message):
     rows, batches = store.db.execute("SELECT count(*), (SELECT count(*) FROM batches) FROM details").fetchone()
     block = store.db.execute("SELECT block_size FROM pragma_database_size() "
                              "WHERE database_name=current_database()").fetchone()[0]
-    return dict(fields=list(store.fields()), dates=store.dates(), rows=rows,
+    fields = store.fields()
+    return dict(fields=list(fields), fieldKeys=[key for _, key in fields.values()], dates=store.dates(), rows=rows,
                 bytes=store.path.stat().st_size, batches=batches, blockBytes=block, message=message)
 
 
@@ -211,6 +210,8 @@ def revision(store, args, rules, today):
             {k: args[k] for k in PLAN}]
     if args.get("separate"):
         data.append("separate")
+    if args.get("fieldKeys"):
+        data.append("fieldKeys")
     return hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=True).encode()).hexdigest()
 
 
@@ -300,6 +301,16 @@ def deliver_batch(store, output, options, progress, event):
 def plan(store, op, args, progress, event):
     selected, customer, region = args["selected"], args["customer"], args["region"]
     fields = store.fields()
+    # New clients retain catalog keys across imports. Only legacy plans use
+    # display labels. Never reinterpret a missing key as a similarly named label.
+    if args.get("fieldKeys"):
+        labels = {key: label for label, (_, key) in fields.items()}
+        try:
+            selected = [labels[key] for key in selected]
+            customer = labels[customer]
+            region = labels[region] if region else ""
+        except KeyError:
+            raise ValueError("拆分字段已变化，请刷新后重新选择字段并预览。") from None
     if not selected or len(set(selected)) != len(selected) or any(
         f not in fields for f in (selected + [customer] + ([region] if region else []))
     ):
@@ -328,9 +339,27 @@ def plan(store, op, args, progress, event):
                    sum((n-1)//{core.MAX_DATA_ROWS}+1) OVER ()
             FROM ({query}) ORDER BY folder,area,customer_name LIMIT 100""", params
     ).fetchall()
+    # A generated label gains asterisks only when a real header has taken
+    # that spelling. Report conflicts from the live catalog, even after a
+    # restart or when an external import happened before this preview.
+    chosen = {*selected, customer, region}
+    literals = {core.normalize_field(label): label for label, (source, _) in fields.items() if source == label}
+    conflicts = []
+    for label, (source, _) in fields.items():
+        if source == label:
+            continue
+        # Successive imports may have taken both the original alias and
+        # its starred variant. Show the actual spelling of a selected one.
+        candidate = label
+        while candidate.endswith("*"):
+            candidate = candidate[:-1]
+            alias = literals.get(core.normalize_field(candidate))
+            if alias and (label in chosen or alias in chosen):
+                conflicts.append(dict(source=source, label=label, alias=alias))
+                break
     return dict(rows=groups[0][4] if groups else 0, files=groups[0][5] if groups else 0,
                 groups=[dict(date=d, region=r, customer=c, rows=n) for d, r, c, n, _, _ in groups],
-                stamp=stamp)
+                conflicts=conflicts, stamp=stamp)
 
 
 def available_memory_mib():
@@ -385,7 +414,8 @@ def dispatch(op, args, progress=lambda message: None, event=None, *, emit=None):
         if customers and not Path(customers).is_file():
             raise ValueError("预设客户配置文件不存在，请重新选择。")
         rules = read_rules(args["regionConfig"])
-        return dict(customers=core.load_customer_names(customers) if customers else [],
+        names = core.load_customer_names(customers) if customers else []
+        return dict(customers=names, customerStamp=hashlib.sha256(encode(names)).hexdigest(),
                     regions=[str(r.get("name") or r.get("code") or "未分区") for r in rules])
     db = Path(args["db"]).resolve()
     if op == "compact_copy":
@@ -461,7 +491,10 @@ def dispatch(op, args, progress=lambda message: None, event=None, *, emit=None):
         finally:
             if event is not None:
                 event.store = None
-        return info(store, message)
+        result = info(store, message)
+        if getattr(event, "committed", False) and event.is_set():
+            result["lateCancel"] = True
+        return result
 
 
 def encode(value):
@@ -477,6 +510,25 @@ def send(value):
     write_line(encode(value) + b"\n")
 
 
+class JobEvent(threading.Event):
+    """One worker, one request. Only interrupt a job before its commit."""
+
+    def __init__(self):
+        super().__init__()
+        self.store = None
+        self.committed = False
+        self.commit_lock = threading.Lock()
+
+    def request_stop(self):
+        with self.commit_lock:
+            self.set()
+            if not self.committed and self.store is not None:
+                try:
+                    self.store.interrupt()
+                except duckdb.Error:
+                    pass
+
+
 def receive(event):
     # Use the raw descriptor so the daemon cannot hold a buffered I/O lock at
     # interpreter shutdown. The parent keeps stdin open until this process exits.
@@ -488,20 +540,17 @@ def receive(event):
             raise ValueError("未收到完整请求。")
         data.extend(chunk)
     request, _, extra = data.partition(b"\n")
+    if extra:
+        # Both frames arrived before Python started. Do not race dispatch.
+        event.request_stop()
+        return json.loads(request)
 
     def listen():
         try:
-            if not extra:
-                os.read(fd, 1)  # Either a cancellation line or EOF if the parent died.
+            os.read(fd, 1)  # Either a cancellation line or EOF if the parent died.
         except OSError:
             pass
-        event.set()
-        current = getattr(event, "store", None)
-        if current is not None:
-            try:
-                current.interrupt()
-            except duckdb.Error:
-                pass
+        event.request_stop()
 
     threading.Thread(target=listen, daemon=True).start()
     return json.loads(request)
@@ -526,7 +575,7 @@ def failure_message(exc, op):
 
 
 def main():
-    event = threading.Event()
+    event = JobEvent()
     request = {}
     budget = phase = ""
 
@@ -545,8 +594,12 @@ def main():
         result = dispatch(request["op"], request["args"], report, event)
         send({"result": result})
     except Exception as exc:
-        if event.is_set():
+        if event.committed:
+            error = "数据已提交，刷新拆分库信息失败。请重新打开拆分库核对批次，勿重复导入。" + str(exc)
+        elif event.is_set():
             error = "任务已停止。"
+            if isinstance(request, dict) and request.get("op") in {"import", "import_checked", "migrate"}:
+                error += "本批未提交，原数据保留。"
             if isinstance(request, dict) and request.get("op") == "export":
                 if isinstance(request.get("args"), dict) and request["args"].get("separate") is True:
                     error += "本批未发布，已有交付目录保留。"

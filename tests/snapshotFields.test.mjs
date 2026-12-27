@@ -1,11 +1,49 @@
 import {test} from "node:test"
 import assert from "node:assert/strict"
-import {localProjection,project} from "../src/data.ts"
-import {hasMissingSnapshotFields,snapshotFields,remapSnapshotChoice} from "../src/snapshotFields.ts"
+import {findPinnedSnapshot,loadSnapshotCandidates,localProjection,project} from "../src/data.ts"
+import {hasMissingSnapshotFields,snapshotFields,remapSnapshotChoice,snapshotReview} from "../src/snapshotFields.ts"
 
 const before={id:1,headers:["编号","客户","金额","内部"],projection:["客户","金额"]}
 const next={id:1,headers:["编号","客户","金额（元）","内部","新增"],values:["A001","甲公司","999","备注甲","额外"],projection:["客户","金额（元）"]}
 const mappings=[{from:"金额",to:"金额（元）"}]
+
+test("P01 候选查询与翻页只提交原快照、资料库修订和查询条件",async t=>{
+ const prior=globalThis.window
+ t.after(()=>{if(prior===undefined)delete globalThis.window;else globalThis.window=prior})
+ const calls=[]
+ globalThis.window={__TAURI_INTERNALS__:{invoke(cmd,payload){
+  calls.push([cmd,payload])
+  return {items:[],total:0,hasMore:false}
+ }}}
+ for(const [query,offset] of [["",0],["HT-",0],["HT-",10]]){
+  const args={id:34,dbId:"原库",revision:27,query,limit:10,offset}
+  await loadSnapshotCandidates({...args,visibleOnly:false,fileId:0,sheet:"旁表"})
+  assert.deepEqual(calls.shift(),["engine_cmd",{op:"snapshot_candidates",args}])
+ }
+})
+
+test("P02 单纯列调序可确认，真实值变化、无法核对和旧字段修复各自显示对应操作",()=>{
+ const review=(status,moved=false)=>snapshotReview(before,{status,moved})
+ assert.equal(review("unchanged").action,undefined)
+ assert.equal(review("unverified").action,undefined)
+ assert.equal(review("ambiguous").manual,true)
+ assert.equal(review("reordered").manual,false)
+ assert.match(review("reordered").label,/结构变化/)
+ assert.equal(review("reordered").action,"确认新列顺序")
+ assert.match(review("modified",true).label,/内容有变化.*位置变化/)
+ assert.equal(snapshotReview({...before,projection:["旧金额"]},{status:"unchanged",moved:false}).action,"修正交付字段")
+})
+
+test("P03 图钉只接受后端确认的同一拆分库别名，不以同名文件替代",()=>{
+ const old={id:8,path:"X:/旧入口/客户.duckdb",fileId:12,sheet:"拆分明细",block:"main",row:2,firstCol:1,schema:"A"}
+ const result={...old,pinId:8,id:67,path:"X:/正式库/客户.duckdb"}
+ assert.equal(findPinnedSnapshot([old],result),old)
+ for(const override of [{fileId:3},{pinId:null},{row:1},{schema:"B"},{firstCol:2}]){
+  assert.equal(findPinnedSnapshot([old],{...result,...override}),undefined)
+ }
+ assert.equal(findPinnedSnapshot([{...old,fileId:0}],{...result,fileId:0}),undefined)
+ assert.equal(findPinnedSnapshot([{...old,path:"X:/客户.xlsx"}],{...result,path:"Y:/客户.xlsx"}),undefined)
+})
 
 test("缺失字段只允许显式对应一次，保留仍存在的原字段",()=>{
  const plan=choices=>snapshotFields(before,next.headers,new Map(choices))

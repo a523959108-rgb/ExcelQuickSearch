@@ -160,6 +160,54 @@ impl<'a> Empty<'a> {
     }
 }
 
+pub(crate) fn preview(c: &Connection, a: &Value) -> Fallible<Value> {
+    let task = ticket();
+    revision(c, a)?;
+    let (left, right) = sides(c, a)?;
+    let visible = yes(&a["visibleOnly"]);
+    let (first, second, ambiguous) =
+        linked::alignment_parts(a, &left.headers[left.col], &right.headers[right.col])?;
+    let q = Query::parse(text(&a["query"]))?;
+    let filters = SourceFilter::parse(a, None)?;
+    let pref = manage::prefs(c)?;
+    let mut stmt = c.prepare(&format!(
+        "SELECT {FIELDS} FROM active_rows a WHERE a.sheet_id=?1 ORDER BY a.excel_row_num LIMIT 4096"
+    ))?;
+    // Reuse the exact same source predicates and key parser as both engines.
+    // A preview is bounded even for an empty filtered selection.
+    let mut examples = |s: &Side, part: linked::Part, primary: bool| -> Fallible<Value> {
+        let mut rows = stmt.query([s.id])?;
+        let mut samples = vec![];
+        let mut scanned = 0;
+        while let Some(row) = rows.next()? {
+            check(task)?;
+            scanned += 1;
+            let mut h = read_scoped(row, true, visible)?;
+            if (visible && is_hidden(&h.meta, s.col))
+                || (primary
+                    && (!filters.iter().all(|f| f.accepts(&h, &pref, a))
+                        || !q.accepts(&mut h, &pref, a, false)))
+            {
+                continue;
+            }
+            let raw = &h.values[s.col];
+            if raw.trim().is_empty() {
+                continue;
+            }
+            let key = part.key(raw);
+            let shorten = |s: &str| s.chars().take(120).collect::<String>();
+            samples.push(json!({"row":h.row,"raw":shorten(raw),"key":shorten(&key)}));
+            if samples.len() >= 3 {
+                break;
+            }
+        }
+        Ok(json!({"rule":part.label(),"samples":samples,"limited":scanned>=4096}))
+    };
+    Ok(
+        json!({"requiresMode":ambiguous,"source":examples(&left,first,true)?,"target":examples(&right,second,false)?}),
+    )
+}
+
 pub(crate) fn align(c: &Connection, a: &Value) -> Fallible<Value> {
     stream(c, a, None, 0).map(|(page, _)| page)
 }
@@ -204,8 +252,8 @@ fn stream(
     let q = Query::parse(text(&a["query"]))?;
     let filters = SourceFilter::parse(a, None)?;
     let pref = manage::prefs(c)?;
-    let target_key = linked::alignment_key(&left.headers[left.col], &right.headers[right.col]);
-    let source_key = linked::alignment_key(&right.headers[right.col], &left.headers[left.col]);
+    let (source_key, target_key) =
+        linked::alignment_keys(a, &left.headers[left.col], &right.headers[right.col])?;
     let mut index: HashMap<String, Run> = HashMap::new();
     let mut bytes = 0usize;
     let mut target = c.prepare(

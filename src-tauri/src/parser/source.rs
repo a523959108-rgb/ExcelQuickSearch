@@ -10,6 +10,9 @@ enum Kind {
     Empty,
     Number,
     Text,
+    // Preserve numeric storage even when a style requests a text display.
+    #[serde(rename = "text")]
+    NumericText,
     Percent,
     Boolean,
     Error,
@@ -79,11 +82,15 @@ impl Grid {
                 raw.resize(values.len(), None);
                 raw[i] = Some(original);
             }
-            if kind == Kind::Number
-                && v.trim_start_matches('-').len() > 15
-                && v.trim_start_matches('-')
-                    .bytes()
-                    .all(|c| c.is_ascii_digit())
+            let number = self
+                .raw
+                .get(&src)
+                .map(String::as_str)
+                .unwrap_or(v)
+                .trim_start_matches('-');
+            if matches!(kind, Kind::Number | Kind::NumericText | Kind::Percent)
+                && number.len() > 15
+                && number.bytes().all(|c| c.is_ascii_digit())
             {
                 warnings.push(format!(
                     "{}{r} 的数字超过 15 位，请核实原表精度",
@@ -196,7 +203,7 @@ fn convert(cell: &Data, mask: Option<&Mask>) -> (Kind, String) {
         Data::Int(_) | Data::Float(_) => match mask {
             Some(Mask::Zero(n)) if s.bytes().all(|c| c.is_ascii_digit()) => {
                 s = format!("{s:0>width$}", width = *n);
-                Kind::Text
+                Kind::NumericText
             }
             Some(Mask::Percent(n)) => {
                 if let Ok(v) = s.parse::<f64>() {
@@ -204,7 +211,7 @@ fn convert(cell: &Data, mask: Option<&Mask>) -> (Kind, String) {
                 }
                 Kind::Percent
             }
-            Some(Mask::Text) => Kind::Text,
+            Some(Mask::Text) => Kind::NumericText,
             _ => Kind::Number,
         },
         Data::Bool(_) => Kind::Boolean,

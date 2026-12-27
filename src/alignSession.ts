@@ -1,4 +1,4 @@
-import {engine,type BlockRef} from "./data"
+import {engine,type BlockRef,type KeyMode} from "./data"
 import {computeRanges,type GpuResult} from "./alignGpu"
 import type {FieldCheck,Verdict} from "./alignmentFields"
 
@@ -12,6 +12,7 @@ type Statistics={backend:Mode;threads:number;reason?:string;elapsed:number;gpu?:
 export type Report=Page&{stats:Statistics}
 type Side=BlockRef & {column:string}
 type Args={
+ keyMode?:KeyMode
  dbId:string;revision:number;source:Side;target:Side;offset:number;limit:number;status:string;hideEmpty:boolean;uniqueTargets:boolean
  query:string;visibleOnly?:boolean;onlineOnly?:boolean;sourceFilters?:{column:string;values:string[]}[]
  checks?:FieldCheck[]

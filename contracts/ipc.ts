@@ -115,7 +115,7 @@ export type SourceFilter = {column: string, values: string[]}
 export type SearchReq = Scope & {
   screenId?: number,
   sourceFilters?: SourceFilter[],
-  linkedCell?: {source: SheetRef & {block?:string}, blocks?:VersionBlock[], column: string, value: string, matchMode: MatchMode, targets?: string[]},
+  linkedCell?: {keyMode?:KeyMode, targetRefs?:TargetRef[],source: SheetRef & {block?:string}, blocks?:VersionBlock[], column: string, value: string, matchMode: MatchMode, targets?: string[]},
   query: string, groupBy: GroupBy, matchMode?: MatchMode, aliasSet?: string,
   enhancements?: Enhancement[],
   searchFormulas?: boolean
@@ -149,9 +149,10 @@ export type ViewRule = {
 export type SnapshotKind = 'pin' | 'collection'
 // 只对应已消失的已选字段。null 表示用户明确移除该列，至少保留一个交付字段。
 export type SnapshotFieldMapping = { from: string, to: string | null }
+export type SnapshotCandidateRequest = {id: number, dbId: string, query: string, revision: number, limit: number, offset: number}
 export type SnapshotReq = { kind: SnapshotKind, groupName?: string, groupBy: GroupBy }
 export type SnapshotCheck = {
-  id: Id, status: 'unchanged' | 'modified' | 'moved' | 'missing' | 'ambiguous' | 'unverified',
+  id: Id, status: 'unchanged' | 'modified' | 'reordered' | 'moved' | 'missing' | 'ambiguous' | 'unverified',
   reason?: 'protected' | 'offline' | 'stale' | 'changedRules' | 'missingKey' | 'duplicateKey' | 'readError',
   changedColumns: Id[], candidates: { candidateId: Id, source: Origin, headers: string[], values: string[] }[]
 }
@@ -199,9 +200,12 @@ export type JumpTarget = {ref: QueryRef, rowId: Id} | {snapshotId: Id, dbId: Id}
 
 // 设置、建库和本地维护。secretRef 在受控解锁流程获取，不记录口令。
 export type QuickCondition = {name:string, query:string}
+export type TargetRef = VersionBlock & {index:number,name:string}
+export type KeyMode = "auto"|"whole"|"name"|"code"
+export type KeyExamples = {samples:{row:number,raw:string,key:string}[],rule:string,limited:boolean}
 export type LookupPreset = {
   name:string, lookup:{source:VersionBlock, blocks?:VersionBlock[], preferredFields:string[], filter:string,
-    sourceFilters?:{column:string,values:{key:string,label:string}[]}[],matchMode:MatchMode,mappings:Record<string,string[]>},
+    sourceFilters?:{column:string,values:{key:string,label:string}[]}[],matchMode:MatchMode,mappings:Record<string,string[]>,targetRefs?:Record<string,TargetRef[]>,keyModes?:Record<string,KeyMode>},
   parts:{ref:VersionBlock,path:string,headers:string[],order?:string[]}[], onlineOnly?:boolean,visibleOnly?:boolean,
   hideEmpty?:boolean,master?:{hidden:string[],frozen:string[]}
 }
@@ -213,6 +217,7 @@ export type DeskPreferences = {
 }
 export type AlignmentStatus = 'one' | 'many' | 'none' | 'blank'
 export type AlignmentReq = {
+  keyMode?:KeyMode,
   dbId:string, revision:number, source:VersionBlock & {column:string}, target:VersionBlock & {column:string},
   query:string, sourceFilters?:SourceFilter[], visibleOnly?:boolean, onlineOnly?:boolean,
   offset:number, limit:number, hideEmpty:boolean, uniqueTargets?:boolean, status:'all' | AlignmentStatus
@@ -229,6 +234,7 @@ export type StorageInfo = {
 }
 // 桌面端 invoke("engine_cmd" | "admin", {op, args}) 中 args 对应下列 req。
 export interface DesktopEngineCommands {
+  align_preview: Cmd<Omit<AlignmentReq,"offset"|"limit"|"status"|"hideEmpty">,{source:KeyExamples,target:KeyExamples,requiresMode:boolean}>
   align: Cmd<AlignmentReq, AlignmentPage>
   // 整数键和匹配区间均为 little-endian u32，Base64 传输。
   align_prepare: Cmd<AlignmentReq & {gpu:boolean}, {
@@ -302,7 +308,7 @@ export interface Commands extends DesktopEngineCommands, DesktopAdminCommands {
   revoke_protected_source: Cmd<{sessionId: Id}, void>
 
   search_rows: Cmd<SearchReq, Result>
-  linked_preview: Cmd<{column:string, names:string[], targets?:string[], value:string}, {key:string, rule:string, targets:{name:string,rule:string}[]}>
+  linked_preview: Cmd<{column:string, names:string[], targets?:string[], value:string, keyMode?:KeyMode}, {requiresMode:boolean,key:string, rule:string, targets:{name:string,rule:string}[]}>
   linked_targets: Cmd<{column: string, names: string[]}, string[]>
   lookup_values: Cmd<VersionBlock & {column: string, query: string, searchValue: string,
     sourceFilters?: SourceFilter[], revision?: number, onlineOnly?: boolean, visibleOnly?: boolean},
@@ -337,6 +343,8 @@ export interface Commands extends DesktopEngineCommands, DesktopAdminCommands {
   remove_snapshots: Cmd<{ids: Id[]}, void>
   clear_snapshot_group: Cmd<{kind: SnapshotKind, groupName: string}, void>
   check_snapshot_freshness: Cmd<{ids: Id[]}, SnapshotCheck[]>
+  // 文件、工作表、可见范围均由后端从快照读取，每页按同一修订核对。
+  snapshot_candidates: Cmd<SnapshotCandidateRequest, Page<Row> & {hasMore: boolean}>
   refresh_snapshot: Cmd<{id: Id, candidateId: Id, expectedRevision: string, fieldMappings?: SnapshotFieldMapping[]}, Row>
 
   copy_rows_to_clipboard: Cmd<CopyReq, {copiedRows: number, warnings: string[]}>

@@ -3,6 +3,7 @@ import {useVirtualizer} from '@tanstack/react-virtual'
 import {ChevronLeft, ChevronRight} from 'lucide-react'
 import {Modal} from './Chrome'
 import {num} from './data'
+import {searchKey} from './splitScope'
 
 export type Period = [string, string]
 export function periodText([a,b]:Period) {
@@ -49,16 +50,17 @@ export function SplitCalendar({dates,period,apply,close}:{
   </Modal>
 }
 
-// Keep all choices by the warehouse's unique label, including duplicate source headers.
+// Values are stable field keys or exact customer names. Look up UI labels
+// only when rendering and filtering.
 // Filtering changes the scope of bulk actions, never the scope of the eventual export.
-export function SplitChecks({items,selected,set,label,grid=false}:{
-  items:string[],selected:Set<string>,set:(values:Set<string>)=>void,label:string,grid?:boolean
+export function SplitChecks({items,selected,set,label,grid=false,labels}:{
+  items:string[],selected:Set<string>,set:(values:Set<string>)=>void,label:string,grid?:boolean,labels?:Map<string,string>
 }) {
   const [filter,search]=useState('')
   const matches=useMemo(()=>{
-    const key=filter.trim().toLowerCase()
-    return key?items.filter(x=>x.toLowerCase().includes(key)):items
-  },[items,filter])
+    const key=searchKey(filter)
+    return key?items.filter(x=>searchKey(labels?.get(x)??x).includes(key)):items
+  },[items,filter,labels])
   const columns=grid?3:1
   const list=useRef<HTMLDivElement>(null)
   const vm=useVirtualizer({count:Math.ceil(matches.length/columns),getScrollElement:()=>list.current,estimateSize:()=>36,overscan:5})
@@ -83,9 +85,9 @@ export function SplitChecks({items,selected,set,label,grid=false}:{
         {vm.getVirtualItems().map(r=><div className="sd-options" key={r.index}
           style={{gridTemplateColumns:'repeat('+columns+',minmax(0,1fr))',transform:'translateY('+r.start+'px)'}}>
           {matches.slice(r.index*columns,(r.index+1)*columns).map(x=>
-            <label title={x} key={x}>
+            <label title={labels?.get(x)??x} key={x}>
               <input type="checkbox" checked={selected.has(x)} onChange={()=>change([x],'invert')}/>
-              <span className="clip">{x}</span>
+              <span className="clip" style={{whiteSpace:'pre'}}>{labels?.get(x)??x}</span>
             </label>)}
         </div>)}
       </div>}

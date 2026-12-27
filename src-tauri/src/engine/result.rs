@@ -9,7 +9,7 @@ mod linked;
 mod scan_tests;
 mod source_filter;
 use super::*;
-pub(super) use alignment::{align, visit as visit_alignment};
+pub(super) use alignment::{align, preview as align_preview, visit as visit_alignment};
 pub(super) use linked::{linked_preview, linked_targets};
 use source_filter::{Choices, SourceFilter};
 use std::cmp::Ordering as Cmp;
@@ -17,10 +17,13 @@ use std::rc::Rc;
 use std::time::Instant;
 static REQUEST: AtomicU64 = AtomicU64::new(1);
 
-const FIELDS:&str="a.row_id,a.file_path,a.file_name,a.sheet_name,a.block_key,a.excel_row_num,a.first_column_num,a.headers_json,
+const FIELDS: &str = concat!(
+    "a.row_id,a.file_path,a.file_name,a.sheet_name,a.block_key,a.excel_row_num,a.first_column_num,a.headers_json,
  a.values_json,a.cell_meta_json,a.schema_hash,a.file_id,a.workspace_id,a.file_state,a.workspace_state,a.key_columns_json,
- (SELECT CASE count(*) WHEN 0 THEN 0 WHEN 1 THEN min(p.id) ELSE -1 END FROM snapshots p WHERE p.kind='pin' AND p.path_key=a.path_key AND p.sheet_name=a.sheet_name AND p.block_key=a.block_key
- AND p.excel_row_num=a.excel_row_num AND p.first_column_num=a.first_column_num AND p.row_digest=a.row_digest AND p.schema_hash=a.schema_hash),a.sheet_id";
+ (SELECT CASE count(*) WHEN 0 THEN 0 WHEN 1 THEN min(p.id) ELSE -1 END FROM snapshots p WHERE p.kind='pin' AND ",
+    include_str!("snapshot/matches.sql"),
+    "),a.sheet_id"
+);
 pub(super) fn fetch(
     c: &Connection,
     clause: &str,

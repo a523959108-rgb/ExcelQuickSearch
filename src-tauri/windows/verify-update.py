@@ -14,8 +14,8 @@ import winreg
 
 ROOT = Path(__file__).resolve().parents[1]
 KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\ExcelQuickSearch Beta"
-PREVIOUS_VERSION = "0.6.0-beta.2"
-PREVIOUS_SHA256 = "4665ac6acdffaaca4809a41b446d3a43b7e439c27a173ca9c0d5390910ff78bb"
+PREVIOUS_VERSION = "0.6.0-beta.3"
+PREVIOUS_SHA256 = "ddd25c4274142232faf56dedba903aa6dfdb664c101a8a1fdc7c1d31f69b744e"
 
 
 def registered(name):

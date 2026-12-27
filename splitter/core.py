@@ -40,7 +40,7 @@ def normalize_field(value: object) -> str:
 
 
 def safe_filename(value: object, fallback: str) -> str:
-    text = str(value or "").strip()
+    text = "" if value is None else str(value).strip()
     text = INVALID_FILENAME_CHARS.sub("_", text)[:120].rstrip(". ")
     if not text:
         text = fallback
@@ -65,14 +65,16 @@ def source_paths(rows: Iterable[tuple[str]]) -> set[Path]:
     return {Path(os.path.abspath(path)) for (path,) in rows if path}
 
 
-def save_group_workbook(workbook, directory: Path, group: tuple[str, str, str], part: int,
+def save_group_workbook(workbook, directory: Path, group: tuple[str, str, str | None], part: int,
                         *, sources: set[Path] | None = None) -> Path:
     """Replace only an earlier export of this same group and part."""
     identity = json.dumps([*group, part], ensure_ascii=True).encode("ascii")
     owner = hashlib.sha256(identity).hexdigest()
     workbook.custom_doc_props.append(StringProperty(name=EXPORT_OWNER, value=owner))
     suffix = "" if part == 1 else f"_part{part}"
-    stem = safe_filename(group[2], "未识别客户") + suffix
+    # Keep a missing customer distinct from every possible literal name, even
+    # if the literal happens to equal the fallback stem. The owner uses null.
+    stem = safe_filename(group[2], "未识别客户（空值）") + suffix
     with NamedTemporaryFile(dir=directory, prefix=".splitter-", suffix=".tmp", delete=False) as tmp:
         temporary = Path(tmp.name)
     try:
@@ -391,37 +393,60 @@ def load_region_rules(path: str | Path) -> list[dict]:
     config_path = Path(path)
     if not config_path.exists():
         return []
-    payload = json.loads(config_path.read_text(encoding="utf-8"))
-    return payload.get("regions", [])
+    payload = json.loads(config_path.read_text(encoding="utf-8-sig"))
+    if not isinstance(payload, dict) or not isinstance(payload.get("regions"), list):
+        raise ValueError("分区规则格式有误，请检查 regions 数组。")
+    region_mapping(payload["regions"])
+    return payload["regions"]
 
 
 def load_customer_names(path: str | Path) -> list[str]:
-    """Load preset customer names from a JSON object or a plain JSON list."""
-    config_path = Path(path)
-    if not config_path.exists():
-        return []
-    payload = json.loads(config_path.read_text(encoding="utf-8"))
-    values = payload.get("customers", []) if isinstance(payload, dict) else payload
-    names: list[str] = []
-    seen: set[str] = set()
-    for value in values or []:
-        if isinstance(value, dict):
-            value = value.get("name")
-        name = str(value or "").strip()
-        key = normalize_field(name)
-        if name and key not in seen:
-            seen.add(key)
-            names.append(name)
-    return names
+    """Only an explicit empty list may request an unrestricted export."""
+    def unique_keys(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"客户名单中重复定义了 {key}，请只保留一项。")
+            result[key] = value
+        return result
+
+    try:
+        payload = json.loads(Path(path).read_text(encoding="utf-8-sig"), object_pairs_hook=unique_keys)
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"无法读取客户名单，请检查文件和 JSON 格式。{exc}") from exc
+    if isinstance(payload, dict) and payload.keys() == {"customers"}:
+        payload = payload["customers"]
+    if not isinstance(payload, list):
+        raise ValueError('客户名单应为 {"customers":["客户名称"]} 或 JSON 数组，请检查 customers 键名和类型。')
+    names = {}
+    for index, value in enumerate(payload, 1):
+        if isinstance(value, dict) and value.keys() == {"name"}:
+            value = value["name"]
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"客户名单第 {index} 项无效，请使用非空文本或仅含 name 的对象。")
+        # Spaces and case are part of the identifier. Only exact repeats collapse.
+        names[value] = None
+    return list(names)
+
+
+def region_mapping(rules: list[dict]) -> dict[str, str]:
+    """Every normalized member must have one unambiguous destination."""
+    mapping = {}
+    for index, rule in enumerate(rules, 1):
+        if not isinstance(rule, dict) or not isinstance(rule.get("matchValues"), list):
+            raise ValueError(f"分区规则第 {index} 项格式有误，请检查 matchValues 数组。")
+        area = str(rule.get("name") or rule.get("code") or "未分区")
+        for match in rule["matchValues"]:
+            key = normalize_field(match)
+            previous = mapping.setdefault(key, area)
+            if previous != area:
+                raise ValueError(f"分区规则冲突，成员「{match}」同时属于「{previous}」和「{area}」。"
+                                 "请在分区 JSON 中只保留一个归属后重新加载。")
+    return mapping
 
 
 def resolve_region(value: object, rules: list[dict]) -> str:
-    normalized = normalize_field(value)
-    for rule in rules:
-        for match in rule.get("matchValues", []):
-            if normalize_field(match) == normalized:
-                return str(rule.get("name") or rule.get("code") or "未分区")
-    return "未分区"
+    return region_mapping(rules).get(normalize_field(value), "未分区")
 
 
 def parse_date_folder(value: object, fallback: str) -> str:
@@ -529,8 +554,9 @@ def export_task(
         occurrences[label] += 1
     output_headers = [display for display, _ in selected]
     customer_key = lookup(customer_field)[1]
-    customer_filter = {normalize_field(name) for name in (customer_names or []) if normalize_field(name)}
+    customer_filter = set(customer_names or [])
     region_key = lookup(region_field)[1] if region_field else None
+    regions = region_mapping(region_rules) if region_key else {}
     year_key = lookup(year_field)[1] if year_field else None
     month_key = lookup(month_field)[1] if month_field else None
     day_key = lookup(day_field)[1] if day_field else None
@@ -558,14 +584,14 @@ def export_task(
     row_count = 0
     group_count = 0
     output_count = 0
-    bucket_batch: list[tuple[int, str, str, str]] = []
-    current_key: tuple[str, str, str] | None = None
+    bucket_batch: list[tuple[int, str, str, str | None]] = []
+    current_key: tuple[str, str, str | None] | None = None
     workbook = None
     worksheet = None
     current_rows = 0
     part_number = 0
 
-    def close_workbook(key: tuple[str, str, str] | None, current_workbook, current_part: int):
+    def close_workbook(key: tuple[str, str, str | None] | None, current_workbook, current_part: int):
         nonlocal output_count
         if not current_workbook or not key:
             return
@@ -595,13 +621,16 @@ def export_task(
         connection = store.connection
         sources = source_paths(connection.execute("SELECT DISTINCT file_path FROM source_file"))
         connection.execute("DROP TABLE IF EXISTS temp.export_bucket")
-        connection.execute("CREATE TEMP TABLE export_bucket (row_id INTEGER PRIMARY KEY, folder_date TEXT NOT NULL, region TEXT NOT NULL, customer TEXT NOT NULL)")
+        connection.execute("CREATE TEMP TABLE export_bucket (row_id INTEGER PRIMARY KEY, folder_date TEXT NOT NULL, region TEXT NOT NULL, customer TEXT)")
         for row_id, row in store.iter_rows_with_ids(task_id):
             check_cancelled()
-            customer = str(row.get(customer_key) or "").strip() or "未识别客户"
-            if customer_filter and normalize_field(customer) not in customer_filter:
+            value = row.get(customer_key)
+            customer = str(value) if value is not None and str(value).strip() else None
+            if isinstance(value, float) and value == 0:
+                customer = "0"
+            if customer_filter and customer not in customer_filter:
                 continue
-            region = resolve_region(row.get(region_key), region_rules) if region_key else "未分区"
+            region = regions.get(normalize_field(row.get(region_key)), "未分区") if region_key else "未分区"
             parsed_date = parse_date_parts(row.get(year_key), row.get(month_key), row.get(day_key)) if year_key and month_key and day_key else None
             if selected_date_value and (parsed_date is None or parsed_date < selected_date_value or (selected_end_value and parsed_date > selected_end_value)):
                 continue

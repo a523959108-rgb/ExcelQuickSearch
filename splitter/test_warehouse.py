@@ -57,8 +57,9 @@ class WarehouseTests(unittest.TestCase):
         self.assertEqual(self.store.dates(), [f"2025-01-{i:02}" for i in range(1, 21)])
         self.assertEqual(self.export()["rows"], 22)
         self.assertCountEqual(self.output_rows(), first[:10] + new + supplements)
-        self.export("selected", start="2025-01-11", end="2025-01-12", names=[" 甲 "])
+        self.export("selected", start="2025-01-11", end="2025-01-12", names=["甲"])
         self.assertCountEqual(self.output_rows("selected"), [new[0], new[0], new[1]])
+        self.assertEqual(self.export("spaces", names=[" 甲 "])["rows"], 0)
         with patch("core.MAX_DATA_ROWS", 1):
             stats = self.export("parts", start="2025-01-11", end="2025-01-11")
         self.assertEqual(stats["files"], 2)

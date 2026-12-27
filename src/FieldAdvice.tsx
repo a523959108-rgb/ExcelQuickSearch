@@ -31,7 +31,7 @@ function AdviceDialog({column,names,onPick,close,cell}:Props&{close:()=>void}){
  useEffect(()=>{
   if(!cell||cell.column!==column)return
   let active=true
-  engine<{key:string;rule:string;targets:{name:string;rule:string}[]}>("linked_preview",{column,names,value:cell.value,targets:cell.targets})
+  engine<{key:string;rule:string;targets:{name:string;rule:string}[]}>("linked_preview",{column,names,value:cell.value,targets:cell.targets,keyMode:cell.keyMode})
    .then(res=>{if(active)show("本次联查 · "+res.rule+"「"+res.key+"」 · "+(cell.matchMode==="exact"?"整格":"包含")+" → "+(res.targets.map(t=>t.name+"（"+t.rule+"）").join("、")||"没有自动对应列"))})
    .catch(()=>{if(active)show("无法预览当前联查值")})
   return ()=>{active=false}

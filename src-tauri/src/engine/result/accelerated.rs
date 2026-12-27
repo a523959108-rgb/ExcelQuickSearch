@@ -19,6 +19,10 @@ const EXPIRED: &str = "比对计划已过期，请重新比对";
 const STREAM: &str = "比对数据超过加速内存预算，已使用流式 CPU 比对";
 const STATUSES: [&str; 4] = ["blank", "none", "one", "many"];
 static CACHE: Mutex<Option<Plan>> = Mutex::new(None);
+// A desktop process intentionally owns one active plan. Keep independent
+// prepare → page test sessions from evicting one another under cargo test.
+#[cfg(test)]
+pub(super) static TEST_SESSION: Mutex<()> = Mutex::new(());
 static POOL: LazyLock<Option<rayon::ThreadPool>> = LazyLock::new(|| {
     let n = std::thread::available_parallelism()
         .map_or(1, usize::from)
@@ -254,8 +258,8 @@ fn build(
     out.spans.resize(2, [0, 0]);
     let mut target = Vec::with_capacity(m);
     let mut dict = HashMap::<Box<str>, u32>::new();
-    let target_key = linked::alignment_key(&left.headers[left.col], &right.headers[right.col]);
-    let source_key = linked::alignment_key(&right.headers[right.col], &left.headers[left.col]);
+    let (source_key, target_key) =
+        linked::alignment_keys(a, &left.headers[left.col], &right.headers[right.col])?;
     if !scan.keys(c, right, false, target_key, |id, key, cells| {
         if key.is_empty() {
             return true;
@@ -527,7 +531,8 @@ impl Index {
         let mut fetch = |side: &Side, id: i64| -> Fallible<(u32, String)> {
             Ok(get.query_row(params![side.id, id], |r| Ok((r.get(0)?, r.get(1)?)))?)
         };
-        let source_key = linked::alignment_key(&right.headers[right.col], &left.headers[left.col]);
+        let (source_key, _) =
+            linked::alignment_keys(a, &left.headers[left.col], &right.headers[right.col])?;
         let mut items = Vec::with_capacity(limit);
         let mut bytes = 0usize;
         for pos in offset as u64..total.min(offset.saturating_add(limit) as u64) {
@@ -599,6 +604,7 @@ pub(crate) fn dispatch(db: &Path, c: &Connection, op: &str, a: &Value) -> Fallib
         a["source"],
         a["target"],
         a["checks"],
+        a["keyMode"],
         a["sourceFilters"],
         a["query"],
         a["visibleOnly"],
@@ -666,6 +672,7 @@ mod tests {
 
     #[test]
     fn verified_ranges_preserve_order_filters_and_scope() -> Fallible<()> {
+        let _session = TEST_SESSION.lock().unwrap();
         let dir = tempfile::tempdir()?;
         let root = dir.path().join("来源");
         fs::create_dir(&root)?;

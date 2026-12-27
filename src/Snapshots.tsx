@@ -3,9 +3,9 @@ import {Pin, PanelTop, PanelRight, Maximize2, Minimize2, LayoutGrid, Table, List
 import {Modal} from "./Chrome"
 import {Text,Tick,Pick} from "./Control"
 import type {SnapshotFieldMapping} from "../contracts/ipc"
-import {hasMissingSnapshotFields,snapshotFields} from "./snapshotFields"
+import {hasMissingSnapshotFields,snapshotFields,snapshotReview} from "./snapshotFields"
 import {Results,type Board} from "./Results"
-import {sheetLabel,splitOrdinal,isSplitSource,engine,copyText,getValue,unitName,distinct,address,type Compare,type Hit,type Area,type Kind,type Patch,type UI,type Page} from "./data"
+import {sheetLabel,splitOrdinal,isSplitSource,engine,loadSnapshotCandidates,copyText,getValue,unitName,distinct,address,type Compare,type Hit,type Area,type Kind,type Patch,type UI,type Page} from "./data"
 
 const places={top:"顶部停靠",right:"右侧分屏",full:"全屏对照",fold:"折叠"}
 export const areaLabel={pin:"图钉",collection:"收集",result:"结果"}
@@ -88,8 +88,7 @@ export function Differences({items,pref,close}:{items:Hit[];pref:UI;close:()=>vo
   {!columns.length&&<p>选中记录的字段值一致。</p>}
  </Modal>
 }
-const checkLabels={unchanged:"一致",moved:"位置变化",modified:"内容有变化",missing:"原记录缺失",ambiguous:"无法唯一确认",unverified:"暂不能核对"}
-function FindReplacement({before,revision,choose}:{before:Hit;revision:number;choose:(h:Hit)=>void}){
+function FindReplacement({before,dbId,revision,choose}:{before:Hit;dbId:string;revision:number;choose:(h:Hit)=>void}){
  const [text,type]=useState(""),[pending,wait]=useState(false),[error,fail]=useState("")
  const [found,set]=useState<{page:Page;offset:number;query:string}>()
  const limit=10
@@ -97,13 +96,15 @@ function FindReplacement({before,revision,choose}:{before:Hit;revision:number;ch
   if(pending)return
   wait(true);fail("")
   try{
-   const page=await engine<Page>("search",{query,revision,fileId:before.fileId,sheet:before.sheet,onlineOnly:true,limit,offset})
+   const page=await loadSnapshotCandidates({id:before.id,dbId,query,revision,limit,offset})
    set({page,offset,query})
   }catch(e){set(undefined);fail(String(e))}finally{wait(false)}
  }
+ if(isSplitSource(before))return null
  if(!before.fileId||before.state==="missing")return <p>请恢复来源文件并同步后重新关联。</p>
  return <details>
   <summary>从原工作表重新关联</summary>
+  {before.meta?.visibleOnly&&<small>沿用快照范围，仅查找原表可见的行和列。</small>}
   <form className="line pad" onSubmit={e=>{e.preventDefault();void run()}}>
    <input className="grow" aria-label="查找候选记录" value={text} onChange={e=>type(e.target.value)} placeholder="输入新编号、客户名称或留空浏览本表"/>
    <button disabled={pending}>{pending?"正在查找…":"查找记录"}</button>
@@ -155,7 +156,7 @@ function MissingFields({plan,choices,update,candidate,pending}:{
  </fieldset>
 }
 
-export function CheckList({records,checks,close,refresh,open,revision}:Basic&{records:Hit[];checks:Compare[];refresh:(before:Hit,next:Hit,mappings:SnapshotFieldMapping[])=>void;open:OpenSource;revision:number}){
+export function CheckList({records,checks,close,refresh,open,dbId,revision}:Basic&{records:Hit[];checks:Compare[];refresh:(before:Hit,next:Hit,mappings:SnapshotFieldMapping[])=>void;open:OpenSource;dbId:string;revision:number}){
  const [done,mark]=useState<number[]>([]),[error,fail]=useState("")
  const [picked,choose]=useState<Record<number,Hit>>({})
  const [asking,confirm]=useState<string>()
@@ -166,7 +167,7 @@ export function CheckList({records,checks,close,refresh,open,revision}:Basic&{re
   if(asking!==id){confirm(id);return}
   busy(true);fail("")
   try{
-   await engine("refresh",{id:check.id,candidateId:candidate.id,manual:["missing","ambiguous"].includes(check.status),revision,fieldMappings})
+   await engine("refresh",{id:check.id,candidateId:candidate.id,manual:snapshotReview(before,check).manual,dbId,revision,fieldMappings})
    mark(old=>[...old,check.id]);refresh(before,candidate,fieldMappings)
   }catch(e){fail(String(e))}finally{busy(false);confirm(undefined)}
  }
@@ -176,21 +177,21 @@ export function CheckList({records,checks,close,refresh,open,revision}:Basic&{re
   {checks.map(ch=>{
    const before=records.find(h=>h.id===ch.id)
    if(!before)return null
-   const manual=ch.status==="missing"||ch.status==="ambiguous"
+   const {manual,repair,label,action}=snapshotReview(before,ch)
    const candidates=picked[ch.id]?[picked[ch.id]]:ch.candidates
-   const repair=ch.status==="unchanged"&&hasMissingSnapshotFields(before)
-   const label=repair?"需修正交付字段":checkLabels[ch.status]+(ch.moved&&ch.status!=="moved"?" · 位置变化":"")
    return <div className="review" key={ch.id}>
     <strong>{before.file} · {before.sheet} · {address(before)}　</strong>
     <span className={done.includes(ch.id)||ch.status==="unchanged"&&!repair?"accent":"warn"}>{done.includes(ch.id)?"已更新":label}</span>
     <p>{ch.reason} {ch.changedColumns?.join("、")}</p>
-    {!done.includes(ch.id)&&manual&&<FindReplacement before={before} revision={revision} choose={h=>{confirm(undefined);choose(prev=>({...prev,[ch.id]:h}))}}/>}
+    {!done.includes(ch.id)&&manual&&<FindReplacement before={before} dbId={dbId} revision={revision} choose={h=>{confirm(undefined);choose(prev=>({...prev,[ch.id]:h}))}}/>}
     {!done.includes(ch.id)&&candidates.map(c=>{
      const id=ch.id+"-"+c.id
      const selected=choices[id]??new Map<string,string|null>()
      const plan=snapshotFields(before,c.headers,selected)
      return <details key={c.id} open={candidates.length===1}>
      <summary>候选　{c.sheet} · {address(c)}　{c.values.slice(0,3).join(" / ")}</summary>
+     {isSplitSource(before)&&before.path!==c.path&&<p className="path">快照原路径　{before.path}<br/>当前核对路径　{c.path}</p>}
+     {ch.status==="reordered"&&<p className="path">快照列顺序　{before.headers.join(" → ")}<br/>最新列顺序　{c.headers.join(" → ")}</p>}
      <div className="previewtable"><table><thead><tr><th>字段</th><th>快照 · {address(before)}</th><th>最新 · {address(c)}</th></tr></thead>
       <tbody>{distinct([...before.headers,...c.headers]).map(k=>{
        const old=before.values[before.headers.indexOf(k)],next=c.values[c.headers.indexOf(k)]
@@ -202,8 +203,8 @@ export function CheckList({records,checks,close,refresh,open,revision}:Basic&{re
      }}/>
      <div className="buttons">
       <button disabled={pending} onClick={()=>{close();open(c,"result")}}>打开候选行</button>
-      {ch.status!=="unverified"&&(ch.status!=="unchanged"||repair)&&<button className="primary" disabled={pending||!plan.ready} onClick={()=>apply(ch,before,c,plan.mappings)}>
-       {asking===id?"确认替换当前快照":repair?"修正交付字段":manual?"手动关联此记录":"更新为最新值"}
+      {action&&<button className="primary" disabled={pending||!plan.ready} onClick={()=>apply(ch,before,c,plan.mappings)}>
+       {asking===id?"确认替换当前快照":action}
       </button>}
      </div>
     </details>})}

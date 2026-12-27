@@ -1,0 +1,288 @@
+const assert=require('node:assert/strict'),{launch}=require('./bridge.cjs')
+async function run(op,kind='collection'){
+ const {p,browser,rpc,errors}=await launch("collect",1440,900)
+ const calls=async name=>p.evaluate(name=>window.calls.filter(c=>c.command===name).map(c=>c.args),name)
+ const wait=async(name,count)=>p.waitForFunction(([name,count])=>window.calls.filter(c=>c.command===name).length>=count,[name,count])
+ const button=(name,base=p)=>base.getByRole('button',{name,exact:true})
+ const action=async(target,name)=>{await target.click({button:'right'});await p.getByRole('menuitem',{name,exact:true}).click()}
+ const cmd=(op,args)=>rpc('engine_cmd',{op,args})
+ p.setDefaultTimeout(12000)
+ try{
+  const q={query:'HT'}
+  const r=await cmd('search',q)
+  const ids=r.items.map(i=>i.id)
+  const cells=Object.fromEntries(ids.map(i=>[i,['合同编号']]))
+  if(op==='C03partial')for(const id of ids)cells[id]=['合同编号','金额']
+  if(op==='C03mixed')cells[ids[1]]=['金额']
+  if(op.startsWith('C')){
+    await cmd('add',{...q,kind,revision:r.revision,selection:{ids,cells}})
+    await p.reload()
+    await p.locator('.desk').waitFor()
+    if(op==='C03background'){
+      const input=p.locator('input[aria-label="搜索表格"]')
+      await input.fill('HT');await input.press('Enter')
+      const result=p.locator('.results').first()
+      await action(result.getByText('HT-001',{exact:true}).first(),'仅看此值')
+      await result.getByText('HT-002',{exact:true}).first().waitFor({state:'hidden'})
+      await action(result.locator('th[data-field="合同编号"]').first(),'选择整列')
+      await p.locator('.actions strong').filter({hasText:'已选 1 格'}).waitFor()
+    }
+    if(kind==='collection')await p.locator('[title="展开或收起收集区"]').click()
+    const section=p.locator(kind==='collection'?'.collected':'.snap').first()
+    await section.locator('.snaptools').waitFor()
+    const cell=section.getByText('HT-001',{exact:true}).first()
+    const header=section.locator('th[data-field="合同编号"]').first()
+    await cell.waitFor()
+    const preview=p.locator('.eqs-export')
+    const save=preview.locator('.ex-actions button.primary')
+    const selectScope=preview.locator('select').first()
+    const all=section.locator('[title="全选筛选结果"]')
+    const label=kind==='collection'?'收集':'图钉'
+    const filter=section.locator('[placeholder="筛选快照"]')
+    const countPreview=async()=>(await calls('parser_cmd')).filter(c=>c.op==='export_preview').length
+    if(op==='C02'||op==='C02all'||op==='C02none'){
+      await all.click()
+      const none=op==='C02none'
+      await filter.fill(none?'xxxx':'HT-001')
+      await section.getByText('HT-002',{exact:true}).first().waitFor({state:'hidden'})
+      await button('下载新表').click()
+      await preview.waitFor()
+      assert.equal(await selectScope.evaluate(s=>s.selectedOptions[0].text),label+' · 已选且通过筛选 '+(none?0:1)+' 行')
+      assert.match(await preview.innerText(),/本次不导出这些行/)
+      if(none){
+        assert.equal(await save.isEnabled(),false)
+        assert.equal(await countPreview(),0)
+        assert.match(await preview.innerText(),/没有已选行通过筛选/)
+        return console.log('PASS',op,kind)
+      }
+      await preview.locator('.ex-actions button.primary:enabled').waitFor()
+      const expected=op==='C02all'?2:1
+      if(expected===2){
+        await selectScope.selectOption({label:label+' · 已选全部 2 行'})
+        await preview.locator('.ex-actions button.primary:enabled').waitFor()
+        assert.match(await preview.innerText(),/本次仍会导出这些行/)
+        await button('仅下载已选且通过筛选的行').click()
+        await preview.locator('.ex-actions button.primary:enabled').waitFor()
+        assert.match(await preview.innerText(),/本次不导出这些行/)
+        await selectScope.selectOption({label:label+' · 已选全部 2 行'})
+        await preview.locator('.ex-actions button.primary:enabled').waitFor()
+      }
+      await save.click()
+      await wait('export_book',1)
+      await preview.waitFor({state:'hidden'})
+      const written=await rpc('inspect_export',{format:'xlsx'})
+      assert.equal(written.length,1)
+      assert.equal(written[0].count,expected)
+      assert.match(JSON.stringify(written[0].first),/HT-001/)
+      if(expected===2)assert.match(JSON.stringify(written[0].last),/HT-002/)
+      else assert.doesNotMatch(JSON.stringify(written),/HT-002/)
+      assert.doesNotMatch(JSON.stringify(written),/内部成本/)
+    }
+    if(op==='C02copy'||op==='C02copyall'){
+      await all.click()
+      await filter.fill('HT-001')
+      await section.getByText('HT-002',{exact:true}).first().waitFor({state:'hidden'})
+      await p.locator('[title^=复制当前选区]').first().click()
+      const dialog=p.locator('dialog[open]')
+      assert.match(await dialog.innerText(),/通过筛选 1 行/)
+      await button(op==='C02copyall'?'继续全部':'仅当前可见',dialog).click()
+      await wait('copy_rows',1)
+      assert.deepEqual((await calls('copy_rows'))[0].rows,op==='C02copyall'?[['HT-001'],['HT-002']]:[['HT-001']])
+    }
+    if(op==='C03partial'){
+      await action(header,'隐藏此列')
+      await all.click()
+      await p.locator('[title^=复制当前选区]').first().click()
+      const dialog=p.locator('dialog[open]')
+      await button('仅复制可见字段',dialog).click()
+      await wait('copy_rows',1)
+      assert.deepEqual((await calls('copy_rows'))[0].headers,['金额'])
+      assert.deepEqual((await calls('copy_rows'))[0].rows,[['100'],['120']])
+      await button('下载新表').click()
+      await preview.locator('.ex-actions button.primary:enabled').waitFor()
+      assert.match(await preview.innerText(),/本次只包含可见字段/)
+      assert.doesNotMatch(await preview.locator('.ex-table').innerText(),/合同编号|内部成本/)
+      await button('取消',preview).click()
+    }
+    if(op==='C03mixed'){
+      await action(header,'隐藏此列')
+      await all.click()
+      await p.locator('[title^=复制当前选区]').first().click()
+      const dialog=p.locator('dialog[open]')
+      assert.match(await dialog.innerText(),/1 行没有可交付/)
+      assert.equal((await calls('copy_rows')).length,0)
+      await button('取消',dialog).click()
+      await filter.fill('HT-002')
+      await button('下载新表').click()
+      await preview.locator('.ex-actions button.primary:enabled').waitFor()
+      assert.match(await preview.locator('.ex-table').innerText(),/120/)
+      assert.equal(await countPreview(),1)
+      await selectScope.selectOption({label:label+' · 已选全部 2 行'})
+      await preview.getByText(/1 行没有可交付/).waitFor()
+      assert.equal(await save.isEnabled(),false)
+      assert.equal(await countPreview(),1)
+      await button('仅下载已选且通过筛选的行').click()
+      await preview.locator('.ex-actions button.primary:enabled').waitFor()
+      assert.equal(await countPreview(),2)
+    }
+    if(op==='C03context'){
+      await action(header,'隐藏此列')
+      const amount=section.locator('td[data-field="金额"]').first()
+      await amount.click({button:'right'})
+      const rowLabel=kind==='collection'?'复制此行已收集字段':'复制此行已固定字段'
+      const restore=kind==='collection'?'恢复已收集列':'恢复已固定列'
+      assert.equal(await p.getByRole('menuitem',{name:rowLabel,exact:true}).isEnabled(),false)
+      await p.getByRole('menuitem',{name:restore,exact:true}).click()
+      await header.waitFor()
+      await action(cell,rowLabel)
+      await wait('copy_rows',1)
+      assert.deepEqual((await calls('copy_rows'))[0].rows,[['HT-001']])
+    }
+    if(op==='C03'||op==='C03background'){
+      const restore=kind==='collection'?'恢复已收集列':'恢复已固定列'
+      await action(header,'隐藏此列')
+      await all.click()
+      const copy=p.locator('[title^=复制当前选区]').first()
+      await copy.click()
+      const dialog=p.locator('dialog[open]')
+      await button(restore,dialog).waitFor()
+      assert.match(await dialog.innerText(),/合同编号.*隐藏/)
+      assert.equal((await calls('copy_rows')).length,0)
+      await button('取消',dialog).click()
+      await button('下载新表').click()
+      await button(restore,preview).waitFor()
+      assert.equal(await countPreview(),0)
+      assert.equal(await save.isEnabled(),false)
+      await button(restore,preview).click()
+      await header.waitFor()
+      await copy.click()
+      await wait('copy_rows',1)
+      assert.deepEqual((await calls('copy_rows'))[0].headers,['合同编号'])
+      await button('下载新表').click()
+      await preview.locator('.ex-actions button.primary:enabled').waitFor()
+      assert.equal(await countPreview(),1)
+      assert.match(await preview.innerText(),/HT-001/)
+      assert.doesNotMatch(await preview.innerText(),/内部成本/)
+      await button('取消',preview).click()
+    }
+    if(op==='C04'){
+      await action(header,'选择整列')
+      await p.locator('.actions strong').filter({hasText:'已选 2 格'}).waitFor()
+      await section.locator('[title="移除所选或清空分组"]').click()
+      await button('确认移除').click()
+      if(kind==='pin')await section.waitFor({state:'hidden'})
+      else await section.getByText('清单为空。',{exact:false}).waitFor()
+      await p.locator('.actions strong').filter({hasText:'已选 0 行'}).waitFor()
+      assert.equal(await p.locator('[title="清空当前选择"]').count(),0)
+      assert.equal(await p.locator('[title^=复制当前选区]').isEnabled(),false)
+    }
+    if(op==='C01'){
+      await action(cell,kind==='collection'?'复制此行已收集字段':'复制此行已固定字段')
+      await wait('copy_rows',1)
+      await section.locator('td.lead input').first().click()
+      await p.keyboard.press('Control+c')
+      await wait('copy_rows',2)
+      for(const c of await calls('copy_rows')){
+        assert.deepEqual(c.headers,['合同编号'])
+        assert.deepEqual(c.rows,[['HT-001']])
+      }
+      await action(cell,'复制全部显示列')
+      const dialog=p.locator('dialog[open]')
+      assert.match(await dialog.innerText(),/内部成本、金额/)
+      await button('取消',dialog).click()
+      assert.equal((await calls('copy_rows')).length,2)
+      await action(cell,'复制全部显示列')
+      await button('确认复制 3 列',dialog).click()
+      await wait('copy_rows',3)
+      assert.deepEqual((await calls('copy_rows')).at(-1).rows,[['HT-001','80','100']])
+    }
+  }
+  if(op.startsWith('Q')){
+    const input=p.locator('input[aria-label="搜索表格"]')
+    await input.fill('HT');await input.press('Enter')
+    const first=p.locator('tr[data-index="0"]').first(),second=p.locator('tr[data-index="1"]').first()
+    await first.waitFor()
+    const all=p.locator('[aria-label="全选本组所有页面"]').first()
+    const checkbox=first.locator('input[type="checkbox"]').first()
+    const state=async el=>el.evaluate(e=>[e.checked,e.indeterminate])
+    const status=async label=>p.locator('.actions strong').filter({hasText:'已选 '+label}).waitFor()
+    if(op==='Qscope'){
+      await all.click()
+      await status('2 行')
+      await action(first.locator('td[data-field="合同编号"]'),'仅看此值')
+      await second.waitFor({state:'hidden'})
+      await p.locator('.totalsBar').getByText(/1 行被筛除/).waitFor()
+      await button('下载新表').click()
+      const preview=p.locator('.eqs-export')
+      await preview.locator('.ex-actions button.primary:enabled').waitFor()
+      assert.match(await preview.innerText(),/本次仍会导出这些行/)
+      assert.match(await preview.locator('.ex-table').innerText(),/HT-002/)
+      await button('仅下载已选且通过筛选的行').click()
+      await preview.locator('.ex-actions button.primary:enabled').waitFor()
+      assert.match(await preview.innerText(),/本次不导出这些行/)
+      assert.doesNotMatch(await preview.locator('.ex-table').innerText(),/HT-002/)
+    }else if(op.startsWith('Q01')){
+      if(op==='Q01sort'){
+        await action(p.locator('th[data-field="合同编号"]').first(),'降序')
+        await first.locator('td[data-field="合同编号"]').filter({hasText:'HT-002'}).waitFor()
+      }
+      if(op!=='Q01reverse')await checkbox.click()
+      const cell='td[data-field="合同编号"]'
+      await first.locator(cell).dispatchEvent('mousedown',{button:0,buttons:1,ctrlKey:true})
+      await second.locator(cell).dispatchEvent('mouseover',{button:0,buttons:1,ctrlKey:true})
+      await second.locator(cell).dispatchEvent('mouseup',{button:0,buttons:0,ctrlKey:true})
+      if(op==='Q01reverse'){
+        await status('2 格')
+        await checkbox.click()
+      }
+      await status('1 整行 + 1 格')
+      await p.keyboard.press('Control+c')
+      await wait('copy_rows',1)
+      const sent=(await calls('copy_rows')).at(-1)
+      assert.deepEqual(sent.headers,['合同编号','内部成本','金额'])
+      const expected=op==='Q01sort'?[['HT-002','96','120'],['HT-001','','']]:[['HT-001','80','100'],['HT-002','','']]
+      assert.deepEqual(sent.rows,expected)
+      assert.deepEqual(await state(checkbox),[true,false])
+      assert.deepEqual(await state(all),[false,true])
+      await p.locator('.totalsBar').getByText(/已选 1 整行/).waitFor()
+      await button('下载新表').click()
+      const preview=p.locator('.eqs-export')
+      const save=preview.locator('.ex-actions button.primary:enabled')
+      await save.waitFor()
+      const rows=await preview.locator('.ex-table tbody tr').evaluateAll(list=>list.map(r=>Array.from(r.cells,c=>c.textContent)))
+      assert.deepEqual(rows,expected)
+      await save.click()
+      await wait('export_book',1)
+      await preview.waitFor({state:'hidden'})
+      const written=await rpc('inspect_export',{format:'xlsx'})
+      assert.equal(written.length,1)
+      assert.equal(written[0].count,2)
+      const {first:firstOut,last:lastOut}=written[0]
+      assert.match(JSON.stringify(firstOut),new RegExp(expected[0][0]))
+      assert.match(JSON.stringify(lastOut),new RegExp(expected[1][0]))
+      assert.deepEqual([firstOut[1],lastOut[1]],expected)
+    }else{
+      await action(p.locator('th[data-field="合同编号"]').first(),'选择整列')
+      await status('2 格')
+      assert.deepEqual(await state(all),[false,true])
+      assert.deepEqual(await state(checkbox),[false,true])
+      await checkbox.click()
+      await status('1 整行 + 1 格')
+      assert.deepEqual(await state(checkbox),[true,false])
+      assert.deepEqual(await state(all),[false,true])
+      await all.click()
+      await status('2 行')
+      assert.deepEqual(await state(all),[true,false])
+      await all.click()
+      await status('0 行')
+      assert.deepEqual(await state(all),[false,false])
+    }
+  }
+  assert.deepEqual(errors,[])
+  console.log('PASS',op,kind)
+ }catch(e){
+  console.error('failed',op,kind,e.message,(await p.locator('body').innerText()).slice(-350));process.exitCode=1
+ }finally{await browser.close()}
+}
+const suite='C01 C01:pin C02 C02:pin C02all C02all:pin C02none C02none:pin C02copy C02copy:pin C02copyall C02copyall:pin C03 C03:pin C03context C03context:pin C03partial C03partial:pin C03mixed C03mixed:pin C04 C04:pin Q01 Q02 C03background C03background:pin Qscope Q01reverse Q01sort'.split(' ')
+;(async()=>{for(const label of process.argv.length>2?process.argv.slice(2):suite)await run(...label.split(':'))})()

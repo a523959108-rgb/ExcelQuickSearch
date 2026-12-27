@@ -3,7 +3,7 @@
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, VecDeque},
     fs,
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
@@ -40,9 +40,36 @@ struct Session {
 struct Control {
     cancelled: bool,
     input: Option<ChildStdin>,
+    active: Option<String>,
+    early: VecDeque<String>,
 }
 
 impl Control {
+    // A stop IPC can overtake the background worker, including while it
+    // validates the database pick. Only the matching task may consume it.
+    fn begin(&mut self, id: Option<String>) {
+        self.active = id;
+        self.cancelled = false;
+        if let Some(id) = &self.active {
+            if let Some(i) = self.early.iter().position(|s| s == id) {
+                self.early.remove(i);
+                self.cancelled = true;
+            }
+        }
+    }
+
+    fn cancel_task(&mut self, id: String) {
+        if self.active.as_ref() == Some(&id) {
+            self.cancel();
+        } else if !self.early.contains(&id) {
+            // Keep late signals isolated, even when another task is running.
+            if self.early.len() == 32 {
+                self.early.pop_front();
+            }
+            self.early.push_back(id);
+        }
+    }
+
     fn cancel(&mut self) {
         if !self.cancelled {
             self.cancelled = true;
@@ -230,6 +257,7 @@ impl Session {
                 "names",
                 "output",
                 "separate",
+                "fieldKeys",
                 "stamp",
             ],
             _ => return Err("未知的拆分操作".into()),
@@ -257,6 +285,9 @@ impl Session {
             }
             if args.get("separate").is_some_and(|v| !v.is_boolean()) {
                 return Err("请重新选择交付目录方式".into());
+            }
+            if args.get("fieldKeys").is_some_and(|v| !v.is_boolean()) {
+                return Err("请重新确认拆分列".into());
             }
         }
         let db = field_path(args, "db")?;
@@ -325,10 +356,21 @@ fn call(
     args: &Value,
     progress: impl Fn(&str),
 ) -> Reply<Value> {
-    *control.lock().map_err(|_| BUSY)? = Control::default();
-    call_stream(command, control, op, args, progress, &mut |_| {
+    if control.lock().map_err(|_| BUSY)?.cancelled {
+        return Err("任务已停止。尚未开始执行。".into());
+    }
+    let mut out = call_stream(command, control, op, args, progress, &mut |_| {
         Err(BAD_REPLY.into())
-    })
+    })?;
+    // A successful import reply means COMMIT succeeded. A late click must
+    // not turn that success into a rollback message in the renderer.
+    if matches!(op, "import" | "import_checked" | "migrate")
+        && out.is_object()
+        && control.lock().map_err(|_| BUSY)?.cancelled
+    {
+        out["lateCancel"] = true.into();
+    }
+    Ok(out)
 }
 
 fn call_stream(
@@ -355,9 +397,12 @@ fn call_stream(
     let mut input = child.0.stdin.take().ok_or(BAD_REPLY)?;
     let mut payload = serde_json::to_vec(&json!({"op":op,"args":args})).map_err(err)?;
     payload.push(b'\n');
-    input.write_all(&payload).map_err(err)?;
     {
         let mut state = control.lock().map_err(|_| BUSY)?;
+        if !matches!(op, "query_source") && state.cancelled {
+            return Err("任务已停止。尚未开始执行。".into());
+        }
+        input.write_all(&payload).map_err(err)?;
         if state.cancelled {
             let _ = input.write_all(b"cancel\n");
         }
@@ -535,9 +580,12 @@ pub(super) async fn split_pick(app: AppHandle, kind: String) -> Reply<Vec<PathBu
 
 #[cfg(windows)]
 #[tauri::command]
-pub(super) async fn split_cancel(app: AppHandle) -> Reply<()> {
+pub(super) async fn split_cancel(app: AppHandle, task_id: String) -> Reply<()> {
     let state = app.state::<SplitState>();
-    state.control.lock().map_err(|_| BUSY)?.cancel();
+    if task_id.is_empty() || task_id.len() > 64 {
+        return Err("停止请求未指定有效任务".into());
+    }
+    state.control.lock().map_err(|_| BUSY)?.cancel_task(task_id);
     Ok(())
 }
 
@@ -581,7 +629,12 @@ pub(super) async fn index_split_source(
 
 #[cfg(windows)]
 #[tauri::command]
-pub(super) async fn split_op(app: AppHandle, op: String, args: Value) -> Reply<Value> {
+pub(super) async fn split_op(
+    app: AppHandle,
+    op: String,
+    args: Value,
+    task_id: Option<String>,
+) -> Reply<Value> {
     super::worker(move || {
         let state = app.state::<SplitState>();
         let mut session = state.session.try_lock().map_err(|_| BUSY)?;
@@ -603,6 +656,7 @@ pub(super) async fn split_op(app: AppHandle, op: String, args: Value) -> Reply<V
             return Ok(Value::Null);
         }
         session.check(&access, &op, &args)?;
+        state.control.lock().map_err(|_| BUSY)?.begin(task_id);
         if op == "compact_copy" {
             session.copy_target = None;
         }
@@ -855,6 +909,7 @@ if sys.stdin.buffer.readline() == b'cancel\n':
         .unwrap();
         assert_eq!(out, "已停止");
         assert!(control.lock().unwrap().input.is_none());
+        control.lock().unwrap().begin(None);
         assert_eq!(
             call(
                 mock(r#"print('{"error":"读取失败"}')"#),
@@ -886,6 +941,110 @@ if sys.stdin.buffer.readline() == b'cancel\n':
         };
         command.current_dir(resources);
         command
+    }
+
+    #[test]
+    fn s08_an_early_or_stale_stop_only_affects_its_own_job() {
+        let control = Mutex::new(Control::default());
+        for (early, id) in [(true, "early"), (false, "starting")] {
+            {
+                let mut state = control.lock().unwrap();
+                if early {
+                    state.cancel_task(id.to_owned());
+                }
+                state.begin(Some(id.to_owned()));
+                if !early {
+                    state.cancel_task(id.to_owned());
+                }
+            }
+            let result = call(
+                Command::new("must-not-spawn"),
+                &control,
+                "import_checked",
+                &json!({}),
+                |_| {},
+            );
+            assert!(result.unwrap_err().contains("尚未开始"));
+        }
+        let mut state = control.lock().unwrap();
+        state.begin(Some("next".into()));
+        state.cancel_task("starting".into());
+        assert!(!state.cancelled);
+        state.cancel_task("next".into());
+        assert!(state.cancelled);
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(windows),
+        ignore = "set EQS_SPLIT_PYTHON to the interpreter with splitter dependencies"
+    )]
+    fn s08_s09_worker_stop_matches_reopened_same_day_batch() -> Reply<()> {
+        let project = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let resources = project.join(if cfg!(windows) {
+            "splitter-runtime"
+        } else {
+            "../splitter"
+        });
+        let tmp = tempfile::tempdir().map_err(err)?;
+        let book = |name: &str, rows: u32| -> Reply<PathBuf> {
+            let path = tmp.path().join(name);
+            let mut wb = rust_xlsxwriter::Workbook::new();
+            let sheet = wb.add_worksheet();
+            sheet
+                .write_row(0, 0, ["年", "月", "日", "客户名称", "合同号", "金额"])
+                .map_err(err)?;
+            for i in 1..=rows {
+                sheet
+                    .write_row(i, 0, ["2026", "01", "01", "甲", &format!("单-{i}"), "100"])
+                    .map_err(err)?;
+            }
+            wb.save(&path).map_err(err)?;
+            Ok(path)
+        };
+        let old = book("旧.xlsx", 1)?;
+        let new = book("新.xlsx", 2500)?;
+        let db = tmp.path().join("正式库.duckdb");
+        let control = Mutex::new(Control::default());
+        let run = |op: &str, args: Value| {
+            control.lock().unwrap().begin(None);
+            call(worker_command(&resources), &control, op, &args, |_| {})
+        };
+        run("create", json!({"db":db}))?;
+        for timing in ["before", "during", "after", "none"] {
+            assert_eq!(run("import", json!({"db":db,"files":[old]}))?["rows"], 1);
+            let mut payload = json!({"db":db,"files":[new]});
+            let pre = run("import_preview", payload.clone())?;
+            payload["stamp"] = pre["stamp"].clone();
+            let cancel = || control.lock().unwrap().cancel_task(timing.to_string());
+            if timing == "before" {
+                cancel();
+            }
+            control.lock().unwrap().begin(Some(timing.into()));
+            let result = call(
+                worker_command(&resources),
+                &control,
+                "import_checked",
+                &payload,
+                |msg| {
+                    if timing == "during" || timing == "after" && msg.contains("本批无有效日期")
+                    {
+                        cancel();
+                    }
+                },
+            );
+            let reopened = run("info", json!({"db":db}))?;
+            if matches!(timing, "before" | "during") {
+                assert!(result.unwrap_err().contains("停止"), "{timing}");
+                assert_eq!(reopened["rows"], 1, "{timing}");
+            } else {
+                let data = result?;
+                assert_eq!(data["lateCancel"] == true, timing == "after", "{timing}");
+                assert_eq!(reopened["rows"], 2500, "{timing}");
+                assert_eq!(data["batches"], reopened["batches"]);
+            }
+        }
+        Ok(())
     }
 
     #[test]

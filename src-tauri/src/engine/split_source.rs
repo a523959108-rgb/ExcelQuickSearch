@@ -6,6 +6,20 @@ pub(super) const PREFIX: &str = "eqs:split:";
 pub(super) const READ_ONLY: &str = "拆分库是只读数据源，请通过「刷新拆分库」更新快照";
 const INVALID: &str = "拆分库返回的明细格式或行数不一致，请重新加载";
 
+fn source_key(canonical: &str) -> String {
+    format!("{PREFIX}{}", key(canonical))
+}
+
+// Only the picker-authorized path of this published source may replace the
+// saved spelling. An alias can disappear or be retargeted after publication.
+pub(super) fn current_signature(path: &str, path_key: &str) -> Option<(i64, i64)> {
+    let canonical = canonical_path(Path::new(path)).ok()?;
+    if source_key(&canonical) != path_key {
+        return None;
+    }
+    signature(Path::new(&canonical)).ok()
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase", deny_unknown_fields)]
 enum Frame {
@@ -96,7 +110,7 @@ pub fn index_split_source(
             return Err("请选择有效的拆分库文件（.duckdb）".into());
         }
         let name = source.file_name().and_then(|n| n.to_str()).ok_or("拆分库名称无效")?;
-        let k = format!("{PREFIX}{}", key(&canonical));
+        let k = source_key(&canonical);
         let (mtime, size) = signature(actual)?;
         let mut c = open(db)?;
         // One WAL transaction hides even a new workspace until the worker's
@@ -408,6 +422,113 @@ mod tests {
                 assert_eq!(count, 1, "{table}");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn p03_pin_uses_authorized_alias_but_never_a_same_named_library() -> Fallible<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let db = root.join("查询.db");
+        init(&db)?;
+        let id = command(&db, "get", json!({}))?["dbId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let source = root.join("real").join("客户.duckdb");
+        let other = root.join("other").join("客户.duckdb");
+        let alias = root.join("alias").join("客户.duckdb");
+        for path in [&source, &other] {
+            fs::create_dir(path.parent().unwrap())?;
+            fs::write(path, b"same size")?;
+        }
+        // File name, size, timestamp and row content are all insufficient proof.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&other)?
+            .set_modified(fs::metadata(&source)?.modified()?)?;
+        assert_eq!(signature(&source)?, signature(&other)?);
+
+        #[cfg(unix)]
+        let link = |target: &str| -> Fallible<()> {
+            fs::create_dir_all(root.join("alias"))?;
+            std::os::unix::fs::symlink(root.join(target).join("客户.duckdb"), &alias)?;
+            Ok(())
+        };
+        #[cfg(unix)]
+        let unlink = || fs::remove_file(&alias);
+        #[cfg(windows)]
+        let link = |target: &str| -> Fallible<()> {
+            // A directory junction does not require developer mode or elevation.
+            let status = std::process::Command::new("cmd.exe")
+                .current_dir(root)
+                .args(["/d", "/c", "mklink", "/J", "alias", target])
+                .status()?;
+            assert!(status.success());
+            Ok(())
+        };
+        #[cfg(windows)]
+        let unlink = || fs::remove_dir(root.join("alias"));
+
+        let rows = json!([["001", "甲公司"]]);
+        link("real")?;
+        let initial = import(&db, &id, &alias, rows.clone())?;
+        let hit = search(&db, "甲公司", 0, 1)?.items.remove(0);
+        pin(&db, hit.id)?;
+        let pin = &pins(&db)?[0];
+        command(&db, "edit", json!({"id":pin.id,"note":"保留原路径"}))?;
+        let verify = || command(&db, "check", json!({"ids":[pin.id]}));
+        assert_eq!(verify()?[0]["status"], "unchanged");
+        assert!(command(&db, "snapshot_candidates", json!({"id":pin.id})).is_err());
+
+        unlink()?;
+        link("other")?;
+        assert_eq!(verify()?[0]["status"], "unverified");
+        let separate = import(&db, &id, &other, rows.clone())?;
+        assert_eq!(separate.files, 2);
+        let wrong = command(&db, "search", json!({"workspaceId":separate.roots[1].id}))?;
+        assert!(!yes(&wrong["items"][0]["pinned"]));
+        assert!(command(
+            &db,
+            "refresh",
+            json!({"id":pin.id,"manual":true,
+            "candidateId":wrong["items"][0]["id"]})
+        )
+        .is_err());
+
+        let refreshed = import(&db, &id, &source, rows.clone())?;
+        assert_eq!(refreshed.files, 2);
+        assert_eq!(refreshed.roots[0].id, initial.roots[0].id);
+        unlink()?;
+        import(&db, &id, &source, rows)?;
+        let report = verify()?;
+        assert_eq!(report[0]["status"], "unchanged");
+        assert_eq!(report[0]["candidates"][0]["path"], json!(source));
+        assert_eq!(report[0]["candidates"][0]["fileId"], hit.file_id);
+        assert_eq!(report[0]["candidates"][0]["pinId"], pin.id);
+        assert!(!pins(&db)?[0].stale);
+        import(
+            &db,
+            &id,
+            &source,
+            json!([["002", "乙公司"], ["001", "甲公司"]]),
+        )?;
+        let moved = verify()?;
+        assert_eq!(moved[0]["status"], "moved");
+        command(
+            &db,
+            "refresh",
+            json!({"id":pin.id,"candidateId":moved[0]["candidates"][0]["id"]}),
+        )?;
+        let saved = &pins(&db)?[0];
+        assert_eq!(saved.path, alias.to_str().unwrap());
+        assert_eq!(saved.note, "保留原路径");
+        assert_eq!(saved.row, 2);
+        assert_eq!(verify()?[0]["status"], "unchanged");
+        remove(&db, initial.roots[0].id)?;
+        assert_eq!(verify()?[0]["status"], "unverified");
+        assert!(pins(&db)?[0].stale);
         Ok(())
     }
 

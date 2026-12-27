@@ -11,7 +11,20 @@ import {AlignmentChecks,AlignmentDetails} from "./AlignmentChecks"
 import {describeCheck,checkedNames,outcome,type FieldCheck,type Verdict} from "./alignmentFields"
 import {ColumnSizer,fitWidth,useColumnWidths} from "./ColumnSizer"
 import {sheetLabel,isSplitSource,splitOrdinal,rowLabel,copyText,copyTable,distinct,engine,num,visible,type Lookup,type Source,type Patch,type Query,type UI} from "./data"
+import {matchedNames,keyModes,linkedRules} from "./linkedFields"
+import type {KeyMode} from "./data"
 import "./Alignment.css"
+
+type Examples={samples:{row:number;raw:string;key:string}[];rule:string;limited:boolean}
+type Preview={source:Examples;target:Examples;requiresMode:boolean}
+function ExampleLine({side,data}:{side:string;data?:Examples}){
+ if(!data)return null
+ const list=data.samples.map(s=>s.raw===s.key?s.raw:s.raw+" → "+(s.key||"空值"))
+ const lines=data.samples.map((s,i)=>"第 "+s.row+" 行　"+list[i]).join("\n")
+ return <small className="clip grow" title={lines||"当前范围没有非空样例"}>
+  <b>{side} · {data.rule}</b>　{list.join("　/　")||(data.limited?"前 4096 行没有可用样例":"无非空样例")}
+ </small>
+}
 import "./AlignmentEngine.css"
 
 type Pair=Report["items"][number]
@@ -97,9 +110,16 @@ function Lane({source,fields,items,left,scroll,frozen,copyCell,checks}:{source:S
 
 export function Alignment({source,targets,lookup,query,pref,patch,revision,close}:Props){
  const [column,set]=useState(query.linkedCell?.column??lookup.preferredFields.find(k=>source.headers.includes(k))??source.headers[0])
- const [index,pick]=useState(()=>Math.max(0,targets.findIndex(t=>t.headers.includes(column))))
+ const [index,pick]=useState(()=>{
+  const preferred=targets.findIndex(t=>matchedNames(lookup,column,t,[]).length>0)
+  return preferred>=0?preferred:Math.max(0,targets.findIndex(t=>t.headers.includes(column)))
+ })
  const target=targets[index]??targets[0]
  const [destination,choose]=useState("")
+ const [manualMode,setMode]=useState<{id:string;value:KeyMode}>()
+ const modeId=JSON.stringify([column,index,destination])
+ const keyMode=manualMode?.id===modeId?manualMode.value:linkedRules(lookup,column).keyMode
+ const [samples,preview]=useState<{key:string;data?:Preview;error?:string}>()
  const [unique,setUnique]=useState(false)
  const [ambiguous,warn]=useState(false)
  const [offset,go]=useState(0),[status,filter]=useState("all")
@@ -123,10 +143,21 @@ export function Alignment({source,targets,lookup,query,pref,patch,revision,close
  const frozen=layout.frozen.length?distinct([column,...layout.frozen]):[]
  const left=distinct([column,...frozen,...checks.map(c=>c.source),...layout.columns.map(c=>c.name)])
  const right=distinct([destination,...checks.map(c=>c.target),...visible(target,pref.columns).filter(name=>!pref.lookupHideEmpty||!report?.empty.includes(name))]).filter(Boolean)
- const scope={dbId:pref.dbId,revision,source:ref(source,column),target:ref(target,destination),
+ const scope={dbId:pref.dbId,revision,keyMode,source:ref(source,column),target:ref(target,destination),
    query:lookup.filter,visibleOnly:query.visibleOnly,onlineOnly:query.onlineOnly,
    sourceFilters:lookup.sourceFilters?.map(r=>({column:r.column,values:r.values.map(v=>v.key)})),
    ...(checking?{checks}:{})}
+ const sampleKey=JSON.stringify(scope)
+ const current=samples?.key===sampleKey?samples:undefined
+ const mayCompare=!!destination&&!!current?.data&&!current.data.requiresMode
+ useEffect(()=>{
+  if(!destination)return
+  let live=true
+  engine<Preview>("align_preview",JSON.parse(sampleKey)).then(data=>{
+   if(live)preview({key:sampleKey,data})
+  }).catch(e=>{if(live)preview({key:sampleKey,error:String(e)})})
+  return ()=>{live=false}
+ },[sampleKey,destination])
  const candidates=useMemo(()=>target.headers,[target])
  useEffect(()=>{
   let live=true
@@ -134,24 +165,24 @@ export function Alignment({source,targets,lookup,query,pref,patch,revision,close
   choose("");warn(false);show(undefined);fail("");note("");go(0);filter("all")
   engine<string[]>("linked_targets",{column,names:candidates}).then(names=>{
    if(live&&!selectedByUser.current){
-    const mapped=Object.hasOwn(lookup.mappings,column)?lookup.mappings[column].filter(s=>candidates.includes(s)):names
+    const mapped=matchedNames(lookup,column,target,names)
     warn(mapped.length>1)
     choose(mapped.length===1?mapped[0]:"")
    }
   }).catch(e=>{if(live)fail(String(e))})
   return ()=>{live=false}
- },[column,candidates,lookup.mappings])
+ },[column,candidates,target,lookup.mappings,lookup.targetRefs])
  useEffect(()=>{
   show(undefined);setUnique(false);note("");fail("");go(0);filter("all");pending(false);inspect(undefined);download(false)
   return ()=>{requestId.current++;session.reset()}
- },[session,mode,column,index,destination,revision,pref.dbId,lookup.filter,lookup.sourceFilters,query.visibleOnly,query.onlineOnly,checks])
+ },[session,mode,keyMode,column,index,destination,revision,pref.dbId,lookup.filter,lookup.sourceFilters,query.visibleOnly,query.onlineOnly,checks])
  function chooseField(name:string){
   if(busy)return
   selectedByUser.current=true
   choose(name);warn(false)
  }
  async function run(start=0,which=status,hideEmpty=!!pref.lookupHideEmpty,fresh=false,size=limit,uniqueTargets=unique&&which!=="none"&&which!=="blank"){
-  if(!destination||busy)return
+  if(!mayCompare||busy)return
   const request=++requestId.current
   pending(true);fail("");note("");progress("正在按主表顺序对齐…")
   try{
@@ -204,11 +235,19 @@ export function Alignment({source,targets,lookup,query,pref,patch,revision,close
      </div>
     </div>
    </div>
+   <div className="line al-preview">
+    <label>混合列取值<select aria-label="混合列取值" disabled={busy} value={keyMode} onChange={e=>setMode({id:modeId,value:e.target.value as KeyMode})}>
+      {Object.entries(keyModes).map(([id,text])=><option key={id} value={id}>{text}</option>)}
+    </select></label>
+    {!destination?<small>选择两侧比对列后可预览实际取值</small>:current?.error?<span className="error" role="alert">{current.error}</span>:
+     current?.data?<><ExampleLine side="主表" data={current.data.source}/><ExampleLine side="目标表" data={current.data.target}/></>:<small>正在读取取值样例…</small>}
+   </div>
+   {current?.data?.requiresMode&&<small role="alert" className="warn">无法判断混合列的含义，请确认整格、取名称或取编码后再比对。</small>}
    <div className="line al-actions">
     <label>计算方式<select aria-label="计算方式" value={mode} disabled={busy} onChange={e=>patch({alignmentMode:e.target.value as Mode})}>
      {Object.entries(modes).map(([key,label])=><option key={key} value={key}>{label}</option>)}
     </select></label>
-    <button className="primary" disabled={!destination||busy} onClick={()=>run(0,"all",!!pref.lookupHideEmpty,true)}>{busy&&<RefreshCw className="spin"/>}{busy?"比对中…":"开始比对"}</button>
+    <button className="primary" disabled={!mayCompare||busy} onClick={()=>run(0,"all",!!pref.lookupHideEmpty,true)}>{busy&&<RefreshCw className="spin"/>}{busy?"比对中…":"开始比对"}</button>
     <Tick label="忽略全空列" v={!!pref.lookupHideEmpty} change={v=>{if(!busy){patch({lookupHideEmpty:v});if(report)void run(offset,status,v)}}}/>
     <small className="clip grow" title={lookup.filter}>沿用主表{lookup.sourceFilters?.length?" "+lookup.sourceFilters.length+" 列":""}筛选{lookup.filter?"及搜索词「"+lookup.filter+"」":""} · 按编码或名称整格匹配，空值不互配</small>
     <label>每页<select aria-label="比对每页行数" value={limit} disabled={busy} onChange={e=>{

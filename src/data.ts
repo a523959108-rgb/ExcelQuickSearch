@@ -1,4 +1,5 @@
 import {invoke} from "@tauri-apps/api/core"
+import type {SnapshotCandidateRequest} from "../contracts/ipc"
 export const engine=<T=unknown>(op:string,args:object={})=>invoke<T>("engine_cmd",{op,args})
 export type Root={id:number,path:string,enabled?:boolean,splitSource?:boolean,lastScanMs?:number}
 // Older pin/collection snapshots have a source path but no live catalog metadata.
@@ -13,10 +14,13 @@ export type Kind="pin"|"collection"
 export type Area=Kind|"result"
 export type SheetRef={fileId:number;sheet:string}
 export type BlockRef=SheetRef & {block:string}
-export type LinkedCell={source:BlockRef;blocks?:BlockRef[];column:string;value:string;matchMode:"exact"|"contains";targets?:string[]}
+export type KeyMode="auto"|"whole"|"name"|"code"
+export type TargetRef=BlockRef&{index:number;name:string}
+export type LinkedCell={targetRefs?:TargetRef[];keyMode?:KeyMode;source:BlockRef;blocks?:BlockRef[];column:string;value:string;matchMode:"exact"|"contains";targets?:string[]}
 export type SourceFilter={column:string;values:{key:string;label:string}[]}
 export type Lookup={
  source:BlockRef;blocks?:BlockRef[];filter:string;sourceFilters?:SourceFilter[];preferredFields:string[];matchMode:LinkedCell["matchMode"]
+ targetRefs?:Record<string,TargetRef[]>;keyModes?:Record<string,KeyMode>
  mappings:Record<string,string[]>;selected?:{id:number;row:number;column:string;revision:number}
 }
 export interface Source extends SheetRef {splitSource?:boolean;lastScanMs?:number;workspaceId:number;file:string;block:string;headers:string[];path:string;keyColumns:string[];rows?:number}
@@ -38,8 +42,16 @@ export type LookupRow={inputRow:number;raw:string;status:"blank"|"none"|"one"|"m
 export type Page={cache?:'hit'|'stored'|'large'|'offline'|'busy';screenId?:number;items:Hit[];total:number|null;hasMore:boolean;dbId:string;revision:number;queryId:string;groups:Group[];sheetCounts?:(SheetRef&{count:number})[];duplicates?:number;supplementCount?:number;suggestions:Hit[];suggestionCount:number;tookMs:number;matchedKeywords?:string[];unmatchedKeywords?:string[];inputRows?:number;uniqueCount?:number;main?:LookupRow[];mainHeaders?:string[];detailCount?:number;memoryOnly?:boolean;warnings?:string[]}
 export type Choice={ids:number[];cells:Record<number,string[]>}
 export const clearChoice=():Choice=>({ids:[],cells:{}})
-export type Totals={rows:number;sources:number;nonEmpty:number;numericCount:number;byUnit:{unit:string;count:number;sum:number;average:number}[]}
-export type Compare={id:number;status:"unchanged"|"modified"|"moved"|"missing"|"ambiguous"|"unverified";reason:string;moved:boolean;changedColumns:string[];candidates:Hit[]}
+export type Totals={rows:number;sources:number;nonEmpty:number;numericCount:number;byUnit:{unit:string;count:number;sum:number;average:number}[];warning?:string}
+export type Compare={id:number;status:"unchanged"|"modified"|"reordered"|"moved"|"missing"|"ambiguous"|"unverified";reason:string;moved:boolean;changedColumns:string[];candidates:Hit[]}
+export function loadSnapshotCandidates({id,dbId,query,revision,limit,offset}:SnapshotCandidateRequest){
+ return engine<Page>("snapshot_candidates",{id,dbId,query,revision,limit,offset})
+}
+export function findPinnedSnapshot(pins:Hit[],hit:Hit){
+ // A split source keeps its file ID when the picker switches authorized paths.
+ return pins.find(p=>p.id===hit.pinId&&p.sheet===hit.sheet&&p.block===hit.block&&p.row===hit.row&&p.firstCol===hit.firstCol&&p.schema===hit.schema&&
+  (isSplitSource(hit)?isSplitSource(p)&&p.fileId>0&&p.fileId===hit.fileId:p.path===hit.path))
+}
 export type View={title:string;query:Query;compact:boolean;lookup?:Lookup}
 export type Saved=View&{category?:string}
 export type ColumnConfig={order?:string[];width?:Record<string,number>}
@@ -103,24 +115,92 @@ export function groups(items:Hit[]){
 export const getValue=(h:Hit,c:string)=>h.values[h.headers.indexOf(c)]??""
 // Share each group's ordered columns while keeping unselected intersections empty.
 export function subset(h:Hit,cols:string[],selected=cols):Hit{
- const indices=cols.map(c=>selected.includes(c)?h.headers.indexOf(c):-1)
+ const wanted=new Set(selected),positions=new Map<string,number>()
+ h.headers.forEach((name,index)=>{if(wanted.has(name)&&!positions.has(name))positions.set(name,index)})
+ const indices=cols.map(c=>positions.get(c)??-1)
  const types=indices.map(i=>i<0?"empty":h.types?.[i]??"text")
  const meta={...h.meta,types,raw:indices.map(i=>h.meta?.raw?.[i]??null)}
  for(const key of ["formulas","units"])meta[key]=indices.map(i=>h.meta?.[key]?.[i]??"")
  for(const key of ["inherited","hiddenCols"])meta[key]=indices.flatMap((i,j)=>h.meta?.[key]?.includes(i)?[j]:[])
  return {...h,meta,headers:cols,values:indices.map(i=>h.values[i]??""),types}
 }
-export function localProjection(hits:Hit[],choice:Choice,columns:UI["columns"],all=false){
- const ids=new Set(choice.ids),unions=new Map<string,Set<string>>()
- const rows=hits.filter(h=>all||ids.has(h.id)).map(h=>{
+// A saved snapshot can contain more data than was collected. Only an
+// explicit cell selection overrides its saved fields, never a row action.
+export function snapshotColumns(hit:Pick<Hit,"projection">,current:string[],cells?:string[]){
+ const names=new Set(cells??(hit.projection?.length?hit.projection:current))
+ return current.filter(c=>names.has(c))
+}
+export type ColumnRestore={label:string;columns:Columns}
+export type DeliveryWarning={message:string;blocked:boolean;restore?:ColumnRestore}
+export type SnapshotDelivery={rows:Hit[];count:number;warning?:DeliveryWarning}
+export function snapshotDelivery(hits:Hit[],choice:Choice,columns:Columns,all=false,kind:Kind="collection"):SnapshotDelivery{
+ const ids=all?undefined:new Set(choice.ids),unions=new Map<string,Set<string>>()
+ const hidden=new Set<string>(),missing=new Set<string>()
+ const restore=new Map<string,Set<string>>()
+ let empty=0,explicit=false
+ const rows=hits.filter(h=>!ids||ids.has(h.id)).map(h=>{
   const current=visible(h,columns),key=schema(h)
-  const picked=(!all&&choice.cells[h.id])||h.projection?.length&&h.projection||current
-  const fields=current.filter(c=>picked.includes(c))
+  const cells=all?undefined:choice.cells[h.id]
+  const fields=snapshotColumns(h,current,cells)
+  // Validate each row before the union fills other rows' columns with blanks.
+  if(!fields.length)empty++
+  const requested=cells??h.projection
+  if(requested?.length>fields.length){
+   const shown=new Set(current),available=new Set(h.headers)
+   for(const name of requested){
+    if(shown.has(name))continue
+    if(!available.has(name)){missing.add(name);continue}
+    if(cells&&h.projection?.length&&!h.projection.includes(name))explicit=true
+    hidden.add(name)
+    if(!restore.has(key))restore.set(key,new Set(current))
+    restore.get(key)!.add(name)
+   }
+  }
   if(!unions.has(key))unions.set(key,new Set())
   for(const c of fields)unions.get(key)!.add(c)
   return {h,fields,key,current}
  })
- return rows.map(({h,fields,key,current})=>subset(h,current.filter(c=>unions.get(key)!.has(c)),fields))
+ let warning:DeliveryWarning|undefined
+ if(empty||hidden.size||missing.size){
+  const blocked=!!(empty||missing.size)
+  let message=empty?num(empty)+" 行没有可交付的显示列。":""
+  if(missing.size)message+="快照缺少「"+[...missing].join("、")+"」，请核对最新索引值并重新关联。"
+  if(hidden.size)message+="「"+[...hidden].join("、")+"」已隐藏。"+(blocked?"请恢复这些列或重新选择字段。":"本次只包含可见字段。")
+  warning={message,blocked}
+  if(restore.size){
+   const next={...columns}
+   for(const [key,names] of restore)next[key]={...columns[key],order:[...names]}
+   warning.restore={label:explicit?"恢复选中列":kind==="pin"?"恢复已固定列":"恢复已收集列",columns:next}
+  }
+ }
+ const order=new Map<string,string[]>()
+ const projected=warning?.blocked?[]:rows.map(({h,fields,key,current})=>{
+  if(!order.has(key))order.set(key,current.filter(c=>unions.get(key)!.has(c)))
+  return subset(h,order.get(key)!,fields)
+ })
+ return {count:rows.length,rows:projected,warning}
+}
+export function localProjection(hits:Hit[],choice:Choice,columns:Columns,all=false){
+ return snapshotDelivery(hits,choice,columns,all).rows
+}
+
+export function snapshotSources(kind:Kind,label:string,hits:Hit[],filtered:Hit[],choice:Choice,columns:Columns){
+ const sources:ExportSource[]=[]
+ function push(id:string,title:string,scope:SnapshotDelivery,filteredOut?:number){
+  const warning=scope.count?scope.warning:{blocked:true,message:filteredOut?
+   "没有已选行通过筛选。请放宽筛选或明确选择「已选全部」。":"当前筛选下没有记录，请放宽条件或选择其他范围。"}
+  sources.push({id,label:label+" · "+title+" "+num(scope.count)+" 行",rows:scope.rows,filteredOut,warning})
+ }
+ if(choice.ids.length){
+  const selected=snapshotDelivery(hits,choice,columns,false,kind)
+  const kept=filtered.length===hits.length?selected:snapshotDelivery(filtered,choice,columns,false,kind)
+  const excluded=selected.count-kept.count
+  // Keep the safe default even if every selected row has been filtered out.
+  if(excluded>0)push(kind+"-selected-visible","已选且通过筛选",kept,excluded)
+  push(kind+"-selected","已选全部",selected,excluded)
+ }
+ if(filtered.length||!choice.ids.length)push(kind,"当前筛选全部",snapshotDelivery(filtered,choice,columns,true,kind))
+ return sources
 }
 export function project(items:Hit[],source=false,extra=false){
  const names=new Set(items.flatMap(h=>h.headers))
@@ -135,6 +215,7 @@ export function project(items:Hit[],source=false,extra=false){
 }
 export type TableData={headers:string[];rows:string[][]}
 export function copyTable(table:TableData,mode:string="excel",includeHeader=true){
+ if(!table.headers.length||!table.rows.length)return Promise.reject(Error("请先选择可见字段和数据行"))
  return invoke<void>("copy_rows",{...table,mode,includeHeader:includeHeader||mode==="card"||mode==="markdown"})
 }
 export const copyText=(value:string)=>copyTable({headers:["文本"],rows:[[value]]},"plain",false)
@@ -163,4 +244,4 @@ export function summary(items:Hit[]):Totals{
 }
 export const unitName=(h:Hit,i:number)=>h.meta?.units?.[i]||h.headers[i]?.match(/[（(]([^()（）]+)[）)]/)?.[1]||""
 export type Columns=UI["columns"]
-export type ExportSource={filteredOut?:number;id:string;label:string;rows:Hit[];args?:Record<string,unknown>}
+export type ExportSource={filteredOut?:number|(()=>Promise<number>);warning?:DeliveryWarning;id:string;label:string;rows:Hit[];args?:Record<string,unknown>}

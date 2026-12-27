@@ -70,3 +70,7 @@ dialog.wide:has(.al-config,.al-inspect){width:min(94vw,680px)}
  .alignment .al-verdicts{padding-block:1px}
  .alignment .center{min-height:110px}
 }
+.al-preview{padding:4px 8px;background:var(--wash);border-radius:6px;min-width:0}
+.al-preview label{flex:none}
+.al-preview small.grow{flex:1 1 0;min-width:0;cursor:help}
+.al-preview b{color:var(--green)}

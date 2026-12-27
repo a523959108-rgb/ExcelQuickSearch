@@ -1,4 +1,5 @@
 import {useMemo,useState} from "react"
+import {relocateFields,inScope} from "./linkedFields"
 import {Modal} from "./Chrome"
 import {SheetTree} from "./SheetTree"
 import {scopedCatalog} from "./PrimaryDialog"
@@ -84,11 +85,14 @@ export function PresetDialog({source,lookup,targets,query,catalog,pref,patch,cha
  const sourceHeaders=new Set(resolved[0]?.headers)
  const fields=new Set(resolved.slice(1).flatMap(s=>s?.headers??[]))
  const lostFilters=preset?.lookup.sourceFilters?.filter(f=>!sourceHeaders.has(f.column))??[]
+ const refs=preset?relocateFields(preset.lookup,parts,resolved):{}
  const lostMappings=Object.entries(preset?.lookup.mappings??{}).filter(([name,cols])=>!sourceHeaders.has(name)||cols.some(n=>!fields.has(n)))
  function save(){
   if(!source||!name.trim()||!targets.length)return
+  const scoped=inScope(lookup,targets.map(blockRef))
+  if(!scoped){notify("手动指定的列已不在目标范围内，请重新选择对应列");return}
   const next:LookupPreset={
-   name:name.trim(),lookup:{...lookup,selected:undefined,blocks:targets.map(blockRef)},
+   name:name.trim(),lookup:{...scoped,selected:undefined},
    parts:[source,...targets].map((s,i)=>({ref:blockRef(s),path:s.path,headers:s.headers,order:i?visible(s,pref.columns):undefined})),
    master:pref.masterColumns?.[blockId(source)],hideEmpty:pref.lookupHideEmpty,visibleOnly:query.visibleOnly,onlineOnly:query.onlineOnly
   }
@@ -96,7 +100,7 @@ export function PresetDialog({source,lookup,targets,query,catalog,pref,patch,cha
   close();notify("已保存联查方案「"+next.name+"」")
  }
  function restore(){
-  if(!preset||missing||duplicate||!valid[0]||lostFilters.length||lostMappings.length)return
+  if(!preset||!refs||missing||duplicate||!valid[0]||lostFilters.length||lostMappings.length)return
   const [main,...rest]=valid
   const source=blockRef(main),blocks=rest.map(blockRef)
   const columns={...pref.columns},masterColumns={...pref.masterColumns}
@@ -108,7 +112,7 @@ export function PresetDialog({source,lookup,targets,query,catalog,pref,patch,cha
   })
   patch({lookupSource:source,columns,masterColumns,lookupHideEmpty:preset.hideEmpty})
   change({query:"",groupBy:query.groupBy,sheetScope:sheets(blocks),onlineOnly:preset.onlineOnly,visibleOnly:preset.visibleOnly},
-   {...preset.lookup,source,blocks,selected:undefined})
+   {...preset.lookup,targetRefs:refs,source,blocks,selected:undefined})
   close();notify("已应用联查方案「"+preset.name+"」")
  }
  return <Modal title="联查方案" close={close}>
@@ -139,10 +143,10 @@ export function PresetDialog({source,lookup,targets,query,catalog,pref,patch,cha
      })}
     </div>
     <small>搜索词「{preset.lookup.filter||"不限"}」 · {preset.lookup.sourceFilters?.length??0} 列筛选 · {Object.keys(preset.lookup.mappings).length} 条手动映射 · 恢复相同表头的显示列</small>
-    {(missing||duplicate||lostFilters.length>0||lostMappings.length>0)&&<p className="warn">{missing?"请重新指定缺失的表块":duplicate?"同一表块不可重复选择":"筛选列或手动映射列已缺失，请更换来源或另存方案。"}</p>}
+    {(!refs||missing||duplicate||lostFilters.length>0||lostMappings.length>0)&&<p className="warn">{missing?"请重新指定缺失的表块":duplicate?"同一表块不可重复选择":"筛选列或手动映射列已缺失或移位，请更换来源或另存方案。"}</p>}
    </>}
   </>}
   <div className="buttons"><button onClick={close}>关闭</button>
-   <button disabled={!preset||missing||duplicate||!!lostFilters.length||!!lostMappings.length} className="primary" onClick={restore}>确认复用</button></div>
+   <button disabled={!preset||!refs||missing||duplicate||!!lostFilters.length||!!lostMappings.length} className="primary" onClick={restore}>确认复用</button></div>
  </Modal>
 }
