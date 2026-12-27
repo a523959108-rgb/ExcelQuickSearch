@@ -1,7 +1,7 @@
 //! Count and filter a published snapshot, projecting only the columns used
 //! by this request. Values for the returned page still come from the view.
 use super::*;
-use crate::engine::split_source::facets::Dictionary;
+use crate::engine::split_source::facets::{cell_counts, Dictionary};
 use alignment::projection::Projection;
 use source_filter::{Mask, Plan};
 
@@ -139,15 +139,31 @@ impl Request<'_> {
             // soon as all possibly non-empty columns have witnesses.
             let mut st =
                 c.prepare_cached("SELECT values_json FROM rows WHERE id=?1 AND sheet_id=?2")?;
+            let mut probes = 0;
             'words: for (index, &word) in positions.bits.iter().enumerate() {
                 if index.is_multiple_of(1024) {
                     check()?;
                 }
                 let mut rest = word;
                 while rest != 0 {
+                    // Region-specific fields can stay blank for millions of
+                    // matches. A few witnesses usually suffice. Resolve only
+                    // the remaining columns from the bounded blank bitmaps.
+                    if probes == 64 {
+                        for i in std::mem::take(&mut presence.pending) {
+                            if let Some((n, blank)) =
+                                cell_counts(c, *sheet, i, span, &positions.bits, check)?
+                            {
+                                presence.empty[i] = blank == n;
+                            } else {
+                                presence.pending.push(i);
+                            }
+                        }
+                    }
                     if presence.pending.is_empty() {
                         break 'words;
                     }
+                    probes += 1;
                     let offset = index * 64 + rest.trailing_zeros() as usize;
                     let mut rows = st.query(params![lo + offset as i64, sheet])?;
                     let Some(row) = rows.next()? else {
@@ -163,10 +179,22 @@ impl Request<'_> {
             let rules:i64=c.query_row("SELECT v.rules_revision FROM file_versions v JOIN sheets s ON s.version_id=v.id WHERE s.id=?1",[sheet],|r|r.get(0))?;
             let extended = rules >= query::INDEX_RULES;
             if rules >= 2 {
-                choices
-                    .as_ref()
-                    .and_then(|choice| choice.terms(extended))
-                    .or_else(|| plan.terms(extended))
+                let mut narrowed = None;
+                if let (Some(choice), Some(p)) = (choices.as_mut(), &projection) {
+                    if let Some(words) = choice.terms(extended) {
+                        if !choice.needs_counts() {
+                            narrowed = Some(words);
+                        } else if indexed && plan.indexed() {
+                            if let Some((n, blank)) =
+                                cell_counts(c, *sheet, p.key, span, &plan.mask.0, check)?
+                            {
+                                choice.preset_counts(n, blank);
+                                narrowed = Some(words);
+                            }
+                        }
+                    }
+                }
+                narrowed.or_else(|| plan.terms(extended))
             } else {
                 None
             }

@@ -282,6 +282,11 @@ def left(call, n, result):
     dollars = dict(column="币种", values=["USD"])
     region_count = n//28*7 + min(n%28, 7)
     us_count = (n+27)//28
+
+    # The independent reference repeats every lcm(100,28)=700 rows.
+    def number_of(*remainders):
+        return sum((n+699-i)//700 for i in range(700) if i % 28 < 7 and i % 100 in remainders)
+
     for name, tab in tabs.items():
         base = {i: tab[i] for i in ("fileId", "sheet", "block")}
 
@@ -303,15 +308,34 @@ def left(call, n, result):
         region_pages(find, name, n, "master", sourceFilters=[north])
         both = find("combined", sourceFilters=[north, dollars], limit=50, offset=us_count-50)
         check(both["total"] == us_count and len(both["items"]) == 50, "Incorrect filter intersection")
+        check(both["groups"][0]["empty"] == ["备注"], "Incorrect empty-column detection after filtering")
         for item in both["items"]:
             check(item["values"][6] == "北区" and item["values"][97] == "USD", "Filter cross-over")
         exact = find("identifier", sourceFilters=[dict(column="客户名称", values=["客户00007"])], limit=50)
         check(exact["total"] == n//50_000 and all(h["values"][3] == "客户00007" for h in exact["items"]),
               "Wrong projected filter")
 
-    # The independent reference repeats every lcm(100,28)=700 rows.
-    def number_of(*remainders):
-        return sum((n+699-i)//700 for i in range(700) if i % 28 < 7 and i % 100 in remainders)
+        # Standard search has a separate menu contract and grouping, but
+        # must count the same rows, including blanks, behind the first page.
+        group = both["groups"][0]["key"]
+        scope = dict(group=group)
+        stats = find("profile_region", "profile_values", column="分区", filters=[dict(north, group=group)], **scope)
+        check(stats["total"] == n and stats["distinct"] == 4 and stats["blank"] == 0 and
+              {r["label"]: r["count"] for r in stats["items"]} == regions, "Bad standard menu")
+        by_name = find("profile_customer", "profile_values", column="客户名称",
+                       searchValue="客户00007", **scope)
+        check(by_name["total"] == n and by_name["matched"] == n//50_000 and
+              by_name["items"][0]["label"] == "客户00007", "Bad customer profile")
+        last = find("profile_tail", "profile_values", column="明细唯一序号",
+                    searchValue=f"LN-{n-1:08d}", **scope)
+        check(last["total"] == n and last["matched"] == 1 and last["blank"] == 0,
+              "Missing last key in column 100")
+        stats = find("profile_blank", "profile_values", column=tab["column"],
+                     searchValue="OP-00000003", filters=[north], **scope)
+        check(stats["total"] == region_count and stats["blank"] == number_of(0)
+              and stats["matched"] == (1 if name == "A" else 2), "Bad blank count or duplicate key")
+        region_pages(find, name, n, "standard", filters=[dict(north, group=group)])
+
     blank, none, many = number_of(0), number_of(1, 2), number_of(3)
     different = number_of(3, 4, 5, 6)
     details = region_count - blank - none + many

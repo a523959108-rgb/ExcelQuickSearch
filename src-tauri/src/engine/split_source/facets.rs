@@ -1,8 +1,10 @@
 //! Optional low-cardinality indexes owned by the immutable split sheet.
 //! Snapshot transactions publish (or discard) the entire sheet including
 //! its indexes. A previous library need not migrate or re-attach anything.
+mod occupancy;
 use super::*;
 use miniz_oxide::{deflate::compress_to_vec, inflate::decompress_to_vec_with_limit};
+pub(in crate::engine) use occupancy::counts as cell_counts;
 use std::collections::HashMap;
 
 const MIN_ROWS: usize = 8192;
@@ -70,6 +72,7 @@ impl Column {
 #[derive(Default)]
 pub(super) struct Builder {
     columns: Vec<Column>,
+    occupancy: occupancy::Writer,
     seen: usize,
 }
 
@@ -80,6 +83,7 @@ impl Builder {
         }
         c.execute_batch(CREATE)?;
         Ok(Self {
+            occupancy: occupancy::Writer::new(width),
             columns: (0..width.min(MAX_SAMPLE_COLUMNS))
                 .map(|index| Column {
                     index,
@@ -98,10 +102,8 @@ impl Builder {
         sheet: i64,
         rows: &[Vec<String>],
     ) -> Fallible<()> {
-        if self.columns.is_empty() {
-            return Ok(());
-        }
         for row in rows {
+            self.occupancy.push(row, self.seen);
             let mut i = 0;
             while i < self.columns.len() {
                 let col = &mut self.columns[i];
@@ -123,6 +125,9 @@ impl Builder {
                 i += 1;
             }
             self.seen += 1;
+            if self.seen.is_multiple_of(BAND) {
+                self.occupancy.flush(c, sheet, self.seen, false)?;
+            }
             if self.seen == SAMPLE {
                 // Prefer non-constant categories over identifiers or all-empty fields.
                 self.columns
@@ -134,6 +139,7 @@ impl Builder {
     }
 
     pub(super) fn finish(&mut self, c: &Connection, sheet: i64) -> Fallible<()> {
+        self.occupancy.flush(c, sheet, self.seen, true)?;
         for col in &mut self.columns {
             col.flush(c, sheet)?;
             let mut labels = vec![""; col.ids.len()];
@@ -154,11 +160,14 @@ pub(in crate::engine) struct Dictionary {
     pub labels: Vec<String>,
 }
 
+fn available(c: &Connection, count: usize) -> Fallible<bool> {
+    Ok(count>=MIN_ROWS && c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='split_facets_v1')",
+            [], |r| r.get::<_,bool>(0))?)
+}
 impl Dictionary {
     pub fn open(c: &Connection, sheet: i64, column: usize, count: usize) -> Fallible<Option<Self>> {
-        if count < MIN_ROWS || !c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='split_facets_v1')",
-            [], |r| r.get::<_,bool>(0))? {
+        if !available(c, count)? {
             return Ok(None);
         }
         let mut st = c.prepare_cached(
@@ -250,12 +259,19 @@ mod tests {
         assert!(Dictionary::open(&c, 1, 0, n + 1)?.is_none());
         assert_eq!(
             c.query_row(
-                "SELECT count(*) FROM split_facets_v1 WHERE col!=0",
+                "SELECT count(*) FROM split_facets_v1 WHERE col>0",
                 [],
                 |r| r.get::<_, usize>(0)
             )?,
             0
         );
+        assert_eq!(cell_counts(&c, 1, 1, n, &[], &|| Ok(()))?, Some((n, BAND)));
+        let mut mask = vec![0; n.div_ceil(64)];
+        mask[1] = 7;
+        mask[BAND / 64] = 31;
+        assert_eq!(cell_counts(&c, 1, 1, n, &mask, &|| Ok(()))?, Some((8, 3)));
+        assert!(cell_counts(&c, 1, 1, n, &mask, &|| Err("cancel".into())).is_err());
+        assert!(cell_counts(&c, 1, 1, n + 1, &mask, &|| Ok(()))?.is_none());
         let d = Dictionary::open(&c, 1, 0, n)?.unwrap();
         assert_eq!(d.labels, ["Ａ", "a"]);
         let mut bands = vec![];
@@ -269,6 +285,7 @@ mod tests {
             ))
             .is_err());
         c.execute("DELETE FROM split_facets_v1 WHERE part=2", [])?;
+        assert!(cell_counts(&c, 1, 1, n, &mask, &|| Ok(())).is_err());
         assert!(d.scan(&c, &|| Ok(()), |_, _| {}).is_err());
         c.execute("DELETE FROM sheets WHERE id=1", [])?;
         assert_eq!(
@@ -285,12 +302,13 @@ mod tests {
         builder.finish(&c, 2)?;
         assert_eq!(
             c.query_row(
-                "SELECT count(*) FROM split_facets_v1 WHERE part=0",
+                "SELECT count(*) FROM split_facets_v1 WHERE part=0 AND col>=0",
                 [],
                 |r| r.get::<_, usize>(0)
             )?,
             MAX_COLUMNS
         );
+        assert!(cell_counts(&c, 2, 200, MIN_ROWS, &[], &|| Ok(()))?.is_none());
         assert!(Dictionary::open(&c, 2, 200, MIN_ROWS)?.is_some());
         assert!(Dictionary::open(&c, 2, 299, MIN_ROWS)?.is_none());
         Ok(())

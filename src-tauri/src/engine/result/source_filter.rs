@@ -88,9 +88,11 @@ pub(super) fn column_index(hit: &Hit, column: &str, pref: &Value, scope: &Value)
 // profiles also report the total and blank count before the menu search.
 pub(super) trait ValueMenu {
     fn column(&self) -> &str;
-    fn terms(&self, _extended: bool) -> Option<String> {
-        None
+    fn terms(&self, extended: bool) -> Option<String>;
+    fn needs_counts(&self) -> bool {
+        false
     }
+    fn preset_counts(&mut self, _total: usize, _blank: usize) {}
     fn add_count(&mut self, value: &str, count: usize);
 }
 

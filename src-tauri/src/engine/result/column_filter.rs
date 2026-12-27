@@ -65,6 +65,7 @@ pub(super) struct Profile<'a> {
     column: &'a str,
     search: String,
     total: usize,
+    precounted: bool,
     blank: usize,
     missing: usize,
     matched: usize,
@@ -101,11 +102,26 @@ impl ValueMenu for Profile<'_> {
         self.column
     }
 
+    fn terms(&self, extended: bool) -> Option<String> {
+        query::terms(&self.search, extended, 3)
+    }
+    fn needs_counts(&self) -> bool {
+        true
+    }
+    fn preset_counts(&mut self, total: usize, blank: usize) {
+        self.total = total;
+        self.blank = blank;
+        self.precounted = true;
+    }
     fn add_count(&mut self, value: &str, count: usize) {
-        self.total += count;
+        if !self.precounted {
+            self.total += count;
+        }
         let value = value.trim();
         if value.is_empty() {
-            self.blank += count;
+            if !self.precounted {
+                self.blank += count;
+            }
             return;
         }
         let key = query::fold(value);
