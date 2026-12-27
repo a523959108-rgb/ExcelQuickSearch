@@ -563,11 +563,22 @@ fn write_chunk(
         } else {
             None
         };
-        for (row, data, meta, digest, tokens, key) in ready {
-            let stored = if fts.is_some() { "" } else { tokens.as_str() };
-            let id = insert.insert(params![sheet, row, data, meta, digest, stored, key])?;
-            if let Some(fts) = &mut fts {
+        if let Some(fts) = &mut fts {
+            // A rows INSERT with constraints can request a SQLite statement
+            // savepoint. Interleaving it with FTS writes flushes partial
+            // posting lists. Keep both phases inside the same transaction.
+            let mut docs = Vec::with_capacity(len);
+            for (row, data, meta, digest, tokens, key) in ready {
+                let id = insert.insert(params![sheet, row, data, meta, digest, "", key])?;
+                docs.push((id, tokens));
+            }
+            check(task)?;
+            for (id, tokens) in docs {
                 fts.execute(params![id, tokens])?;
+            }
+        } else {
+            for (row, data, meta, digest, tokens, key) in ready {
+                insert.execute(params![sheet, row, data, meta, digest, tokens, key])?;
             }
         }
     }
@@ -985,6 +996,47 @@ fn exec(db: &Path, op: &str, args: &Value) -> Fallible<Value> {
 mod tests {
     use super::*;
     fn noop(_: usize, _: usize, _: &str) {}
+    #[test]
+    fn postings_follow_the_rows_of_the_same_chunk_or_rollback_together() -> Fallible<()> {
+        // A test double for the replacement index lets us fail the second
+        // posting, and detect even an otherwise-correct row-by-row flush.
+        let c = Connection::open_in_memory()?;
+        c.execute_batch(
+            "CREATE TABLE rows(id INTEGER PRIMARY KEY, sheet_id,excel_row_num,values_json,
+                cell_meta_json,row_digest,tokens,business_key);
+             CREATE TABLE postings(rowid INTEGER PRIMARY KEY,tokens);
+             CREATE TRIGGER all_rows_first BEFORE INSERT ON postings
+             WHEN (SELECT count(*) FROM rows)!=3 BEGIN SELECT RAISE(ABORT,'early flush'); END;
+             CREATE TRIGGER reject_posting BEFORE INSERT ON postings
+             WHEN NEW.rowid=2 BEGIN SELECT RAISE(ABORT,'rejected'); END;",
+        )?;
+        let send = || {
+            let mut rows = (1..=3)
+                .map(|i| (i, vec![format!("记录{i}")], json!({})))
+                .collect();
+            write_chunk(&c, 1, &[], &mut rows, ticket(), Some("postings"))
+        };
+        assert!(send().unwrap_err().to_string().contains("rejected"));
+        let sizes = || {
+            c.query_row(
+                "SELECT (SELECT count(*) FROM rows), (SELECT count(*) FROM postings)",
+                [],
+                |r| Ok((r.get::<_, usize>(0)?, r.get::<_, usize>(1)?)),
+            )
+        };
+        assert_eq!(sizes()?, (0, 0));
+        c.execute_batch("DROP TRIGGER reject_posting")?;
+        assert_eq!(send()?, 3);
+        assert_eq!(sizes()?, (3, 3));
+        for i in 1..=3 {
+            let terms: String =
+                c.query_row("SELECT tokens FROM postings WHERE rowid=?1", [i], |r| {
+                    r.get(0)
+                })?;
+            assert_eq!(terms, query::tokens(&[format!("记录{i}")], &json!({})));
+        }
+        Ok(())
+    }
     fn sample(s: &str) -> std::path::PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../samples")
