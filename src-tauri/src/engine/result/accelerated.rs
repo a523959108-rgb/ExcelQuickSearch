@@ -4,11 +4,12 @@
 use super::*;
 use alignment::{
     checks::{self, Pick},
-    is_hidden, Side,
+    is_hidden, partition, Side,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use rayon::prelude::*;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
@@ -18,6 +19,7 @@ const PAGE_BLOCK: usize = 256;
 const NO_GROUP: u32 = u32::MAX;
 const TTL: Duration = Duration::from_secs(90);
 const EXPIRED: &str = "比对计划已过期，请重新比对";
+const PARTITIONED: &str = "两表数据量较大，已使用本机 CPU 加密分区比对";
 const STREAM: &str = "比对数据超过加速内存预算，已使用流式 CPU 比对";
 const STATUSES: [&str; 4] = ["blank", "none", "one", "many"];
 static CACHE: Mutex<Option<Plan>> = Mutex::new(None);
@@ -32,9 +34,15 @@ static POOL: LazyLock<Option<rayon::ThreadPool>> = LazyLock::new(|| {
     rayon::ThreadPoolBuilder::new().num_threads(n).build().ok()
 });
 
+// SQLite can spell an opened path differently from the native picker,
+// e.g. /private/var vs /var. Match both spellings for reuse and invalidation.
+fn same_library(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
+}
+
 pub(crate) fn invalidate_alignment(path: &Path) {
     let mut plan = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if plan.as_ref().is_some_and(|p| p.path == path) {
+    if plan.as_ref().is_some_and(|p| same_library(&p.path, path)) {
         *plan = None;
     }
 }
@@ -45,6 +53,39 @@ struct Plan {
     scope: [u8; 32],
     last: Instant,
     index: Option<Index>,
+    large: Option<partition::Plan>,
+}
+
+// An unclosed dialog must not retain the anonymous encrypted file indefinitely.
+// All calls to this function hold CACHE. The expiry check takes the same lock
+// after sleeping, so a long build, page read or export cannot expire in use.
+fn arm_large_cleanup() {
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+    if ACTIVE.swap(true, AtomicOrdering::AcqRel) {
+        return;
+    }
+    let cleaner = std::thread::Builder::new()
+        .name("eqs-compare-expiry".into())
+        .spawn(|| {
+            let mut wait = TTL;
+            loop {
+                std::thread::sleep(wait);
+                let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(plan) = cache.as_ref().filter(|p| p.large.is_some()) {
+                    wait = TTL.saturating_sub(plan.last.elapsed());
+                    if !wait.is_zero() {
+                        continue;
+                    }
+                    *cache = None;
+                }
+                ACTIVE.store(false, AtomicOrdering::Release);
+                break;
+            }
+        });
+    if cleaner.is_err() {
+        // The usual explicit drop, invalidation and lazy TTL still apply.
+        ACTIVE.store(false, AtomicOrdering::Release);
+    }
 }
 
 #[derive(Default)]
@@ -92,6 +133,7 @@ pub(super) struct Scan<'a> {
     task: u64,
     threads: usize,
     parallel: bool,
+    pub(super) progress: bool,
     filters: Vec<SourceFilter>,
     q: Query,
     pref: Value,
@@ -116,6 +158,7 @@ impl<'a> Scan<'a> {
             task,
             threads: 1,
             parallel: false,
+            progress: false,
             filters: SourceFilter::parse(args, None)?,
             q: Query::parse(text(&args["query"]))?,
             pref: manage::prefs(c)?,
@@ -132,6 +175,20 @@ impl<'a> Scan<'a> {
         convert: impl Fn(&str) -> T + Sync,
         mut append: impl FnMut(u32, T, checks::Token) -> Fallible<bool>,
     ) -> Fallible<bool> {
+        let mut scanned = 0usize;
+        let mut advance = || -> Fallible<()> {
+            if self.progress {
+                scanned += 1;
+                if scanned.is_multiple_of(8192) {
+                    crate::engine::align_progress::report(
+                        if source { "source" } else { "target" },
+                        scanned,
+                        side.max_rows,
+                    )?;
+                }
+            }
+            Ok(())
+        };
         // Split snapshots contain plain text cells without Excel visibility
         // or formula metadata. Their workspace identity comes from SQLite.
         let visible = !side.split && yes(&self.args["visibleOnly"]);
@@ -141,6 +198,25 @@ impl<'a> Scan<'a> {
         } else {
             &self.fields.right
         };
+        if side.split && !full {
+            // SQLite json_extract parses a whole wide row even for column 1.
+            // Borrow its compact byte array and avoid cloning it for Rayon.
+            let projection =
+                alignment::projection::Projection::new(side.col, columns, side.headers.len());
+            let mut stmt = c.prepare(
+                "SELECT excel_row_num,values_json FROM rows WHERE sheet_id=?1 ORDER BY excel_row_num"
+            )?;
+            let mut rows = stmt.query([side.id])?;
+            while let Some(row) = rows.next()? {
+                check(self.task)?;
+                advance()?;
+                let (key, cells) = projection.read(row.get_ref(1)?.as_bytes()?, &convert)?;
+                if !append(row.get(0)?, key, cells)? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
         let values = full || !columns.is_empty();
         let template = if full {
             let mut stmt=c.prepare(&format!(
@@ -206,6 +282,7 @@ impl<'a> Scan<'a> {
             let mut h = template;
             while let Some(row) = rows.next()? {
                 check(self.task)?;
+                advance()?;
                 let meta = row.get_ref(2)?.as_str_or_null()?;
                 if let Some((rn, key, cells)) =
                     transform(&mut h, row.get(0)?, row.get_ref(1)?.as_str()?, meta)?
@@ -225,6 +302,7 @@ impl<'a> Scan<'a> {
             let mut bytes = 0;
             while chunk.len() < 1024 && bytes < 2 * 1024 * 1024 {
                 let Some(row) = rows.next()? else { break };
+                advance()?;
                 let input = Input {
                     row: row.get(0)?,
                     raw: row.get(1)?,
@@ -794,23 +872,9 @@ impl Index {
     }
 }
 
-pub(crate) fn dispatch(db: &Path, c: &Connection, op: &str, a: &Value) -> Fallible<Value> {
-    let mut cache = CACHE.lock().map_err(|_| "无法读取比对计划")?;
-    let same = cache
-        .as_ref()
-        .is_some_and(|p| p.path == db && p.id == text(&a["planId"]));
-    if op == "align_drop" {
-        if same {
-            *cache = None;
-        }
-        return Ok(Value::Null);
-    }
-    let (db_id, rev) = revision(c, a)?;
-    if a["dbId"] != db_id || a["revision"] != rev {
-        return Err("缺少资料库或索引版本".into());
-    }
+fn signature(a: &Value, db_id: &str, rev: i64) -> Fallible<[u8; 32]> {
     // Paging, view status, and the hide-empty option are independent of keys.
-    let scope: [u8; 32] = Sha256::digest(serde_json::to_vec(&json!([
+    Ok(Sha256::digest(serde_json::to_vec(&json!([
         db_id,
         rev,
         a["source"],
@@ -823,18 +887,119 @@ pub(crate) fn dispatch(db: &Path, c: &Connection, op: &str, a: &Value) -> Fallib
         a["onlineOnly"],
         a["searchFormulas"]
     ]))?)
-    .into();
+    .into())
+}
+
+fn reusable(plan: &Plan, path: &Path, scope: &[u8; 32]) -> bool {
+    plan.large.is_some()
+        && same_library(&plan.path, path)
+        && &plan.scope == scope
+        && plan.last.elapsed() <= TTL
+}
+
+// The ordinary comparison, preview and export use the same revision-bound
+// plan as accelerated pages. Never serve a cached descriptor across libraries.
+pub(super) fn standalone(
+    c: &Connection,
+    a: &Value,
+    visitor: Option<&mut dyn FnMut(Hit) -> Res<()>>,
+    limit: usize,
+) -> Fallible<(Value, usize)> {
+    let task = ticket();
+    let (db_id, rev) = revision(c, a)?;
+    let (left, right) = alignment::sides(c, a)?;
+    if partition::suitable(&left, &right) {
+        alignment::paging(a)?;
+        let interactive = visitor.is_none() && !text(&a["comparisonId"]).is_empty();
+        let scope = signature(a, &db_id, rev)?;
+        let path = c.path().filter(|s| !s.is_empty()).map(Path::new);
+        let mut cache = CACHE.lock().map_err(|_| "无法读取比对计划")?;
+        if let Some(plan) = cache
+            .as_mut()
+            .filter(|p| path.is_some_and(|db| reusable(p, db, &scope)))
+        {
+            let mut out = plan
+                .large
+                .as_mut()
+                .unwrap()
+                .serve(c, a, visitor, limit, task)?;
+            check(task)?;
+            if interactive {
+                out.0["planId"] = plan.id.clone().into();
+            }
+            plan.last = Instant::now();
+            return Ok(out);
+        }
+        *cache = None;
+        if let Some(mut large) = partition::Plan::build(c, a, &left, &right, task)? {
+            let mut result = large.serve(c, a, visitor, limit, task)?;
+            check(task)?;
+            if let Some(path) = path {
+                let id: String =
+                    c.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
+                if interactive {
+                    result.0["planId"] = id.clone().into();
+                }
+                arm_large_cleanup();
+                *cache = Some(Plan {
+                    id,
+                    path: path.to_owned(),
+                    scope,
+                    last: Instant::now(),
+                    index: None,
+                    large: Some(large),
+                });
+            }
+            return Ok(result);
+        }
+        check(task)?;
+    }
+    alignment::stream::run(c, a, visitor, limit, BUDGET)
+}
+
+pub(crate) fn dispatch(db: &Path, c: &Connection, op: &str, a: &Value) -> Fallible<Value> {
+    let mut cache = CACHE.lock().map_err(|_| "无法读取比对计划")?;
+    let same = !text(&a["planId"]).is_empty()
+        && cache
+            .as_ref()
+            .is_some_and(|p| p.id == text(&a["planId"]) && same_library(&p.path, db));
+    if op == "align_drop" {
+        if same {
+            *cache = None;
+        }
+        return Ok(Value::Null);
+    }
+    let (db_id, rev) = revision(c, a)?;
+    if a["dbId"] != db_id || a["revision"] != rev {
+        return Err("缺少资料库或索引版本".into());
+    }
+    let scope = signature(a, &db_id, rev)?;
     let (left, right) = alignment::sides(c, a)?;
     if op == "align_prepare" {
-        *cache = None;
-        let mut index = build(c, a, &left, &right, BUDGET)?;
+        let task = ticket();
+        let old = cache.take().filter(|p| reusable(p, db, &scope));
+        let (mut index, large) = if let Some(old) = old {
+            (None, old.large)
+        } else if partition::suitable(&left, &right) {
+            (None, partition::Plan::build(c, a, &left, &right, task)?)
+        } else {
+            (build(c, a, &left, &right, BUDGET)?, None)
+        };
         let id: String = c.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
         let mut reply =
             json!({"planId":id,"revision":rev,"sourceCount":0,"targetCount":0,"threads":1});
         if let Some(index) = &mut index {
             index.offer(yes(&a["gpu"]), crate::database::encrypted(db), &mut reply);
+        } else if let Some(plan) = &large {
+            reply["sourceCount"] = plan.sources.into();
+            reply["targetCount"] = plan.targets.into();
+            reply["reason"] = PARTITIONED.into();
         } else {
             reply["reason"] = STREAM.into();
+        }
+        check(task)?;
+        if large.is_some() {
+            arm_large_cleanup();
         }
         *cache = Some(Plan {
             id,
@@ -842,6 +1007,7 @@ pub(crate) fn dispatch(db: &Path, c: &Connection, op: &str, a: &Value) -> Fallib
             scope,
             last: Instant::now(),
             index,
+            large,
         });
         return Ok(reply);
     }
@@ -856,10 +1022,14 @@ pub(crate) fn dispatch(db: &Path, c: &Connection, op: &str, a: &Value) -> Fallib
     let page = if let Some(index) = &mut plan.index {
         index.page(c, a, &left, &right, rev)?
     } else {
-        let mut page = alignment::align(c, a)?;
+        let (mut page, reason) = if let Some(large) = &mut plan.large {
+            (large.serve(c, a, None, 0, ticket())?.0, PARTITIONED)
+        } else {
+            (alignment::stream::run(c, a, None, 0, BUDGET)?.0, STREAM)
+        };
         page["backend"] = "cpu".into();
         page["threads"] = 1.into();
-        page["reason"] = STREAM.into();
+        page["reason"] = reason.into();
         page
     };
     plan.last = Instant::now();

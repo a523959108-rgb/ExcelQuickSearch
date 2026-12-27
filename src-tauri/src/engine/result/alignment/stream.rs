@@ -394,7 +394,7 @@ impl Output<'_, '_> {
     }
 }
 
-pub(super) fn run(
+pub(in super::super) fn run(
     c: &Connection,
     a: &Value,
     visitor: Option<&mut dyn FnMut(Hit) -> Res<()>>,

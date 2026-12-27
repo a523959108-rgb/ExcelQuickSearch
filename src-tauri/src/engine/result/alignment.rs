@@ -3,8 +3,10 @@
 //! Duplicate runs are paged arithmetically.
 use super::*;
 pub(super) mod checks;
+pub(super) mod partition;
+pub(super) mod projection;
 mod report;
-mod stream;
+pub(super) mod stream;
 use checks::Pick;
 
 pub(super) struct Side {
@@ -126,18 +128,46 @@ pub(super) fn push_position(values: &mut Vec<u32>, row: u32, cost: &mut usize) {
 pub(super) struct Empty<'a> {
     get: rusqlite::Statement<'a>,
     candidates: Vec<usize>,
+    known: Vec<usize>,
+    split_width: Option<usize>,
+    sparse: Option<projection::Projection>,
     any: bool,
     sheet: i64,
 }
 
 impl<'a> Empty<'a> {
     pub fn new(c: &'a Connection, right: &Side) -> Fallible<Self> {
+        // A globally empty split column is also empty on every non-empty
+        // filtered subset. Positive witnesses still require a qualifying row.
+        let mut known = vec![];
+        if right.split {
+            let fingerprint: Option<String> = c.query_row(
+                "SELECT v.fingerprint FROM file_versions v JOIN sheets s ON s.version_id=v.id WHERE s.id=?1",
+                [right.id], |r| r.get(0)
+            )?;
+            if let Some(bits) = fingerprint
+                .as_deref()
+                .and_then(super::split_columns)
+                .filter(|b| {
+                    b.len() == right.headers.len() && b.bytes().all(|v| matches!(v, b'0' | b'1'))
+                })
+            {
+                known.extend(
+                    bits.bytes()
+                        .enumerate()
+                        .filter_map(|(i, b)| (b == b'0').then_some(i)),
+                );
+            }
+        }
         Ok(Self {
             get: c
                 .prepare("SELECT values_json FROM rows WHERE sheet_id=?1 AND excel_row_num=?2")?,
             candidates: (0..right.headers.len())
-                .filter(|i| !right.hidden.contains(i))
+                .filter(|i| !right.hidden.contains(i) && known.binary_search(i).is_err())
                 .collect(),
+            known,
+            split_width: right.split.then_some(right.headers.len()),
+            sparse: None,
             any: false,
             sheet: right.id,
         })
@@ -161,14 +191,39 @@ impl<'a> Empty<'a> {
     fn observe(&mut self, row: u32) -> Fallible<()> {
         if !self.candidates.is_empty() {
             self.any = true;
-            let raw: String = self.get.query_row(params![self.sheet, row], |r| r.get(0))?;
-            let values: Vec<String> = serde_json::from_str(&raw)?;
-            self.candidates.retain(|&col| values[col].trim().is_empty());
+            let mut rows = self.get.query(params![self.sheet, row])?;
+            let raw = rows
+                .next()?
+                .ok_or("比对行已不存在，请重新比对")?
+                .get_ref(0)?
+                .as_bytes()?;
+            let n = self.candidates.len();
+            if let Some(width) = self.split_width.filter(|_| n <= 8) {
+                // After a few qualifying rows, only sparse fields tend to
+                // remain. Reuse a narrow projection until a witness arrives.
+                let projection = self.sparse.get_or_insert_with(|| {
+                    projection::Projection::new(self.candidates[0], &self.candidates[1..], width)
+                });
+                let (first, rest) = projection.read(raw, &|s| s.trim().is_empty())?;
+                let mut blank = std::iter::once(first).chain(rest.iter().map(String::is_empty));
+                self.candidates.retain(|_| blank.next() == Some(true));
+                if n != self.candidates.len() {
+                    self.sparse = None;
+                }
+            } else {
+                let values: Vec<String> = serde_json::from_slice(raw)?;
+                if self.candidates.last().is_some_and(|&i| i >= values.len()) {
+                    return Err("比对列与索引数据不一致，请重新索引".into());
+                }
+                self.candidates.retain(|&col| values[col].trim().is_empty());
+            }
         }
         Ok(())
     }
-    pub fn finish(self) -> Vec<usize> {
+    pub fn finish(mut self) -> Vec<usize> {
         if self.any {
+            self.candidates.extend(self.known);
+            self.candidates.sort_unstable();
             self.candidates
         } else {
             vec![]
@@ -225,7 +280,7 @@ pub(crate) fn preview(c: &Connection, a: &Value) -> Fallible<Value> {
 }
 
 pub(crate) fn align(c: &Connection, a: &Value) -> Fallible<Value> {
-    stream::run(c, a, None, 0, accelerated::BUDGET).map(|(page, _)| page)
+    accelerated::standalone(c, a, None, 0).map(|(page, _)| page)
 }
 
 /// Count the entire filtered join, materializing only the requested prefix.
@@ -239,7 +294,7 @@ pub(crate) fn visit(
     if !a["dbId"].is_string() || !a["revision"].is_i64() {
         return Err("请先完成批量比对".into());
     }
-    stream::run(c, a, Some(visitor), limit, accelerated::BUDGET).map(|(_, total)| total)
+    accelerated::standalone(c, a, Some(visitor), limit).map(|(_, total)| total)
 }
 
 #[cfg(test)]

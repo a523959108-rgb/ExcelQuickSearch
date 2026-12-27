@@ -1,4 +1,5 @@
 """End-to-end assertions on the Windows desktop engine API. No direct query shortcuts."""
+from decimal import Decimal
 from math import ceil
 from statistics import median
 
@@ -46,10 +47,36 @@ def library(call, n, pair):
     return info, tabs
 
 
-def query(call, n, result, pair):
+def reconcile(find, size, n, spread=False, mode="exact"):
+    if spread:
+        indices = [((i*37)%(n//100))*100 + 10+i%80 for i in range(size-1)]
+    else:
+        indices = [(i//90)*100+i%90+9 for i in range(size-1)]
+    inputs = [f"OP-{i:08d}" for i in indices] + ["NO-SUCH-KEY"]
+    tag = f"spread_{mode}_{size}" if spread else f"batch{size}"
+    batch = find(tag, "batch", entries=inputs, mode="reconcile",
+                 returnColumns=["客户名称", "金额", "明细唯一序号"], matchMode=mode)
+    check(batch["total"] == size-1 and batch["unmatchedKeywords"] == ["NO-SUCH-KEY"]
+          and len(batch["main"]) == size, f"Incorrect batch of {size}")
+    for pos, (key, row) in enumerate(zip(inputs, batch["main"], strict=True)):
+        check(row["inputRow"] == pos+1 and row["raw"] == key, f"{tag} input order {pos}")
+        if pos == size-1:
+            check(row["status"] == "none" and row["count"] == 0
+                  and not any(row["output"]), f"{tag} incorrect unmatched row")
+            continue
+        k = indices[pos]
+        customer, amount, line = row["output"]
+        check(row["status"] == "one" and row["count"] == 1 and customer == f"客户{k%50000:05d}"
+              and line == f"LN-{k:08d}" and Decimal(amount) == Decimal(k*17%99991-10000)/100,
+              f"{tag} incorrect returned fields at {pos}")
+
+
+def query(call, n, result, pair, extended=False):
     _, tabs = library(call, n, pair)
     for name, tab in tabs.items():
         def find(tag, op="search", **args):
+            if op == "batch":
+                args["columnFilter"] = tab["column"]
             return call(f"{name}_{tag}", op, sheetScope=[tab], **args)
 
         for offset in (0, n//2, n-20):
@@ -65,12 +92,10 @@ def query(call, n, result, pair):
         for size in (500, 2000):
             if n < size*2:
                 continue
-            inputs = [f"OP-{(i//90)*100+i%90+9:08d}" for i in range(size-1)] + ["NO-SUCH-KEY"]
-            batch = find(f"batch{size}", "batch", entries=inputs, mode="reconcile",
-                         columnFilter=tab["column"], returnColumns=["客户名称", "金额", "明细唯一序号"],
-                         matchMode="exact")
-            check(batch["total"] == size-1 and batch["unmatchedKeywords"] == ["NO-SUCH-KEY"],
-                  f"Incorrect batch of {size}")
+            reconcile(find, size, n)
+            if pair and extended and size == 2000 and n >= 100_000:
+                for mode in ("exact", "contains"):
+                    reconcile(find, size, n, True, mode)
         if not pair:
             continue
         source = tabs["B" if name == "A" else "A"]
@@ -88,6 +113,15 @@ def query(call, n, result, pair):
                       "Incorrect linked scope")
                 verify(name, n, physical(key, name, n), linked["items"][0]["values"])
             result[f"{source_name}to{name}_{method}"] = summary(samples)
+        if extended:
+            for quick in (True, False):
+                page = find(f"region_{'quick' if quick else 'total'}",
+                            linkedCell=dict(source=source, column="分区", value="北区", matchMode="exact"),
+                            quick=quick, limit=50)
+                check(len(page["items"]) == 50 and all(hit["values"][6] == "北区" for hit in page["items"]),
+                      "Wrong regional filter")
+                if not quick:
+                    check(page["total"] == n//28*7 + min(n%28, 7), "Incorrect total for 北区")
         if name == "B":
             for key, expected in ((1, 0), (3, 2)):
                 linked = find(f"duplicates{key}", linkedCell=dict(source=source, column=source["column"],

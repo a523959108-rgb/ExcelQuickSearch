@@ -576,6 +576,62 @@ fn may_index_formula(row: &rusqlite::Row<'_>) -> Fallible<bool> {
     Ok(meta.contains("indexFormula") || meta.contains('\\'))
 }
 
+fn split_columns(s: &str) -> Option<&str> {
+    s.strip_prefix("split-columns-v1:")
+        .or_else(|| s.strip_prefix("split-columns-v2:")?.splitn(3, ':').nth(2))
+}
+
+// Only target whole published blocks here. A sheet filter alone happens
+// *after* FTS enumeration. A common value such as 北区 could otherwise make
+// opening B read millions of candidates belonging only to A. A missing or
+// old envelope disables pruning. Keep all original predicates in the scan.
+fn fts_window(
+    c: &Connection,
+    clauses: &[String],
+    params: &[String],
+) -> Fallible<Option<(i64, i64)>> {
+    if clauses.is_empty() {
+        return Ok(None);
+    }
+    let scope = clauses.join(" AND ");
+    let sql = format!(
+        "SELECT a.path_key,a.fingerprint FROM
+          (SELECT f.id file_id,f.path_key,v.fingerprint,s.id sheet_id,s.sheet_name,s.block_key
+           FROM files f JOIN file_versions v ON v.id=f.active_version_id
+           JOIN sheets s ON s.version_id=v.id) a
+         WHERE {scope}"
+    );
+    let mut stmt = c.prepare(&sql)?;
+    let mut blocks = stmt.query(rusqlite::params_from_iter(params))?;
+    let mut bounds = (i64::MAX, 0);
+    while let Some(row) = blocks.next()? {
+        if !row.get_ref(0)?.as_str()?.starts_with("eqs:split:") {
+            return Ok(None);
+        }
+        let fingerprint: Option<String> = row.get(1)?;
+        let Some(data) = fingerprint
+            .as_deref()
+            .and_then(|v| v.strip_prefix("split-columns-v2:"))
+        else {
+            return Ok(None);
+        };
+        let mut parts = data.splitn(3, ':');
+        let (Some(lo), Some(hi), Some(_)) = (
+            parts.next().and_then(|s| s.parse::<i64>().ok()),
+            parts.next().and_then(|s| s.parse::<i64>().ok()),
+            parts.next(),
+        ) else {
+            return Ok(None);
+        };
+        if lo <= 0 || hi < lo {
+            return Ok(None);
+        }
+        bounds.0 = bounds.0.min(lo);
+        bounds.1 = bounds.1.max(hi);
+    }
+    Ok(Some(bounds))
+}
+
 fn sheet_scope_sql(sheet_id: &str) -> String {
     format!(
         "{sheet_id} IN (SELECT s.id FROM json_each(?) j
@@ -716,26 +772,41 @@ pub(super) fn run_with(
     let mut seed_pass = expand;
     let mut keys = HashSet::new();
     let mut supplement_count = 0;
-    let mut grams = if expand {
+    // A selected workspace may still contain v1/v2 rows. Never apply a
+    // newer mandatory gram to an older snapshot. Scope the feature check by
+    // the very same file IDs that the query filters below.
+    let scope = &a["sheetScope"];
+    let index_rules = if expand
+        || (linked.is_none()
+            && (extended
+                || yes(&a["searchFormulas"])
+                || (batch.is_none() && matches!(q, Query::All))))
+    {
+        0
+    } else if list(scope).is_empty() {
+        c.query_row(
+            "SELECT coalesce(min(rules_revision),0) FROM file_versions WHERE state='ready'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )?
+    } else {
+        c.query_row(
+            "SELECT coalesce(min(rules_revision),0) FROM file_versions WHERE state='ready'
+             AND file_id IN (SELECT json_extract(value,'$.fileId') FROM json_each(?))",
+            [scope.to_string()],
+            |r| r.get::<_, i64>(0),
+        )?
+    };
+    let extended_grams = index_rules >= query::INDEX_RULES;
+    let grams = if index_rules < 2 {
         None
     } else if let Some(cell) = &linked {
-        cell.fts(c, &a["sheetScope"])?
-    } else if extended || yes(&a["searchFormulas"]) {
-        None
+        cell.fts(c, scope, extended_grams)?
     } else if let Some(b) = &batch {
-        b.fts()
+        b.fts(extended_grams)
     } else {
-        q.fts()
+        q.fts(extended_grams)
     };
-    if grams.is_some()
-        && c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM file_versions WHERE state='ready' AND rules_revision<2)",
-            [],
-            |r| r.get::<_, bool>(0),
-        )?
-    {
-        grams = None
-    }
     let view = if yes(&a["history"]) {
         "published_rows"
     } else {
@@ -791,6 +862,13 @@ pub(super) fn run_with(
             params.push(group.to_owned());
         }
     }
+    if fts {
+        if let Some((lo, hi)) = fts_window(c, &restrictions[1..], &params[1..])? {
+            restrictions
+                .push("rows_fts.rowid BETWEEN CAST(? AS INTEGER) AND CAST(? AS INTEGER)".into());
+            params.extend([lo.to_string(), hi.to_string()]);
+        }
+    }
     let ids = list(&a["selection"]["ids"]);
     let by_id = !planned
         && profile.is_none()
@@ -836,12 +914,21 @@ pub(super) fn run_with(
     // Neither Unicode lowercase nor width folding can map a non-Han
     // character to a Han character, so those searches need no allocation.
     let han = term.is_some_and(|v| v.chars().all(|c| ('\u{3400}'..='\u{9fff}').contains(&c)));
+    // A conservative rejection test for noisy numeric candidates in wide
+    // rows, including older indexes. Escapes, formulas or full-width numbers
+    // require the normal parser. Always verify matches in individual cells.
+    let raw_probe = term.filter(|s| {
+        !expand
+            && !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_digit() || ('\u{3400}'..='\u{9fff}').contains(&c))
+    });
     let browsing = (display || profile.is_some())
         && !expand
         && !planned
         && !sort
         && !special
-        && linked.is_none()
+        && (linked.is_none() || op == "search")
         && batch.is_none()
         && (matches!(q, Query::All) || term.is_some())
         && filters.is_empty()
@@ -850,9 +937,10 @@ pub(super) fn run_with(
     // The importer writes one whole block at a time in increasing source
     // order. The tree, the home screen and group pages can all skip complete
     // blocks. A quick first page should never wait for coverage scans.
-    let mut blocks = (browsing && op == "search" && matches!(q, Query::All) && !quick)
-        .then(|| browse::Reader::new(c, view, a, offset, limit, rev, coverage))
-        .transpose()?;
+    let mut blocks =
+        (browsing && linked.is_none() && op == "search" && matches!(q, Query::All) && !quick)
+            .then(|| browse::Reader::new(c, view, a, offset, limit, rev, coverage))
+            .transpose()?;
     let sql = if blocks.is_some() {
         browse::block_sql(&restrictions)
     } else {
@@ -899,12 +987,35 @@ pub(super) fn run_with(
                 }
                 (h, row.get(17)?)
             } else if let Some(row) = rows.next()? {
+                if let Some(word) = raw_probe {
+                    let raw = row.get_ref(8)?.as_str()?;
+                    if !raw.contains(word)
+                        && !raw.contains('\\')
+                        && (han || !raw.chars().any(|c| ('\u{ff10}'..='\u{ff19}').contains(&c)))
+                        && !may_index_formula(row)?
+                    {
+                        continue;
+                    }
+                }
                 let sheet_id = row.get(17)?;
                 if let Some((prev, h)) = adjacent.as_mut() {
                     if sheet_id == *prev
                         && (profile.is_some() || count < offset || hits.len() >= limit)
                         && (term.is_none() || !may_index_formula(row)?)
                     {
+                        if let Some(cell) = &mut linked {
+                            let matches = match cell.off_page(h, row)? {
+                                Some(ok) => ok,
+                                None => {
+                                    read_values(row, h)?;
+                                    h.matched_columns.clear();
+                                    cell.accepts(h, &pref, a)
+                                }
+                            };
+                            if !matches {
+                                continue;
+                            }
+                        }
                         if let Some(word) = term {
                             read_values(row, h)?;
                             if !h.values.iter().any(|v| {

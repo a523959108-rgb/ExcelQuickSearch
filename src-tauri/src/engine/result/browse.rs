@@ -138,7 +138,7 @@ impl<'db, 'a> Reader<'db, 'a> {
                     let fingerprint = block.get::<_, Option<String>>(4)?;
                     if let Some(bits) = fingerprint
                         .as_deref()
-                        .and_then(|v| v.strip_prefix("split-columns-v1:"))
+                        .and_then(super::split_columns)
                         .filter(|v| {
                             v.len() == key.width && v.bytes().all(|b| matches!(b, b'0' | b'1'))
                         })

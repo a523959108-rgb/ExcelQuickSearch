@@ -234,8 +234,8 @@ pub fn index_split_source(
         )?;
         tx.execute(
             "INSERT INTO file_versions(file_id,state,mtime_ns,size_bytes,rules_revision,built_ms)
-             VALUES(?1,'staging',?2,?3,2,?4)",
-            params![file,mtime,size,now()],
+             VALUES(?1,'staging',?2,?3,?5,?4)",
+            params![file,mtime,size,now(),query::INDEX_RULES],
         )?;
         let version = tx.last_insert_rowid();
         let mut staged = false;
@@ -266,9 +266,11 @@ pub fn index_split_source(
             check(task)?;
             let tx = window.take().ok_or(INVALID)?;
             revision(&tx, &json!({"dbId":db_id,"revision":rev}))?;
-            let count: usize = tx.query_row(
-                "SELECT count(*) FROM rows WHERE sheet_id=?1",
-                [writer.sheet.ok_or(INVALID)?], |r| r.get(0),
+            // Record the actual envelope, including holes. Never infer an
+            // FTS rowid from Excel row numbers, sheet order or the source path.
+            let (count, lo, hi): (usize, i64, i64) = tx.query_row(
+                "SELECT count(*),coalesce(min(id),0),coalesce(max(id),0) FROM rows WHERE sheet_id=?1",
+                [writer.sheet.ok_or(INVALID)?], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
             )?;
             if count != writer.total || count != writer.written || count != reported {
                 return Err(INVALID.into());
@@ -276,7 +278,7 @@ pub fn index_split_source(
             let stamp = now();
             let bits: String = writer.present.iter().map(|&v| if v { '1' } else { '0' }).collect();
             tx.execute("UPDATE file_versions SET fingerprint=?1 WHERE id=?2 AND state='staging'",
-                       params![format!("split-columns-v1:{bits}"),version])?;
+                       params![format!("split-columns-v2:{lo}:{hi}:{bits}"),version])?;
             if let Some(index) = replacement {
                 index.publish(&tx, count)?;
             }

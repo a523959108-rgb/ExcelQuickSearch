@@ -9,13 +9,13 @@ permissions:
   contents: read
 jobs:
   verify:
-    name: '0.6.0-beta.5 · paired baseline · ${{ matrix.rows }} rows per side'
+    name: 'Partitioned / 100 columns · ${{ matrix.rows }} rows per side'
     runs-on: windows-2022
     timeout-minutes: 355
     strategy:
       fail-fast: false
       matrix:
-        rows: [100000, 10000000]
+        rows: [100000, 1000000, 10000000]
     env:
       PYTHONUTF8: '1'
       CARGO_INCREMENTAL: '0'
@@ -56,38 +56,70 @@ jobs:
         run: python -B -u tools/wide/measure.py seedA --root "$env:WIDE_ROOT" --engine src-tauri/target/release/examples/wide.exe --report wide-reports --rows "$env:WIDE_ROWS"
       - name: Stream A into the query library
         run: python -B -u tools/wide/measure.py ingestA --root "$env:WIDE_ROOT" --engine src-tauri/target/release/examples/wide.exe --report wide-reports --rows "$env:WIDE_ROWS"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: improved-ingestA-${{ matrix.rows }}-${{ github.run_number }}-${{ github.run_attempt }}
+          path: wide-reports/*.json
+          if-no-files-found: warn
+          retention-days: 30
       - name: Single wide snapshot · search, deep pages and 500/2000 keys
         run: python -B -u tools/wide/measure.py single --root "$env:WIDE_ROOT" --engine src-tauri/target/release/examples/wide.exe --report wide-reports --rows "$env:WIDE_ROWS"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: improved-single-${{ matrix.rows }}-${{ github.run_number }}-${{ github.run_attempt }}
+          path: wide-reports/*.json
+          if-no-files-found: warn
+          retention-days: 30
       - name: Build B · permuted rows and duplicate keys
         run: python -B -u tools/wide/measure.py seedB --root "$env:WIDE_ROOT" --engine src-tauri/target/release/examples/wide.exe --report wide-reports --rows "$env:WIDE_ROWS"
       - name: Look up last page and last column in both split libraries
         run: python -B -u tools/wide/measure.py warehouse --root "$env:WIDE_ROOT" --engine src-tauri/target/release/examples/wide.exe --report wide-reports --rows "$env:WIDE_ROWS"
       - name: Stream B into the same query library
         run: python -B -u tools/wide/measure.py ingestB --root "$env:WIDE_ROOT" --engine src-tauri/target/release/examples/wide.exe --report wide-reports --rows "$env:WIDE_ROWS"
-      - name: Two wide snapshots · bidirectional lookups and reconciliation
-        run: python -B -u tools/wide/measure.py lookup --root "$env:WIDE_ROOT" --engine src-tauri/target/release/examples/wide.exe --report wide-reports --rows "$env:WIDE_ROWS"
       - uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: baseline-lookup-${{ matrix.rows }}-${{ github.run_number }}-${{ github.run_attempt }}
+          name: improved-ingestB-${{ matrix.rows }}-${{ github.run_number }}-${{ github.run_attempt }}
+          path: wide-reports/*.json
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Two wide snapshots · bidirectional lookups and reconciliation
+        run: python -B -u tools/wide/measure.py lookup --root "$env:WIDE_ROOT" --engine src-tauri/target/release/examples/wide.exe --report wide-reports --rows "$env:WIDE_ROWS" --extended
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: improved-lookup-${{ matrix.rows }}-${{ github.run_number }}-${{ github.run_attempt }}
           path: wide-reports/*.json
           if-no-files-found: warn
           retention-days: 30
       - name: A to B · join and amount verification
-        run: python -B -u tools/wide/measure.py AB --root "$env:WIDE_ROOT" --engine src-tauri/target/release/examples/wide.exe --report wide-reports --rows "$env:WIDE_ROWS" --first-only
+        run: python -B -u tools/wide/measure.py AB --root "$env:WIDE_ROOT" --engine src-tauri/target/release/examples/wide.exe --report wide-reports --rows "$env:WIDE_ROWS"
       - uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: baseline-AB-${{ matrix.rows }}-${{ github.run_number }}-${{ github.run_attempt }}
+          name: improved-AB-${{ matrix.rows }}-${{ github.run_number }}-${{ github.run_attempt }}
           path: wide-reports/*.json
           if-no-files-found: warn
           retention-days: 30
       - name: B to A · join and amount verification
-        run: python -B -u tools/wide/measure.py BA --root "$env:WIDE_ROOT" --engine src-tauri/target/release/examples/wide.exe --report wide-reports --rows "$env:WIDE_ROWS" --first-only
+        run: python -B -u tools/wide/measure.py BA --root "$env:WIDE_ROOT" --engine src-tauri/target/release/examples/wide.exe --report wide-reports --rows "$env:WIDE_ROWS"
       - uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: baseline-BA-${{ matrix.rows }}-${{ github.run_number }}-${{ github.run_attempt }}
+          name: improved-BA-${{ matrix.rows }}-${{ github.run_number }}-${{ github.run_attempt }}
+          path: wide-reports/*.json
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Unique keys in column 100 · shuffled one-to-one join
+        run: python -B -u tools/wide/measure.py ABtail --root "$env:WIDE_ROOT" --engine src-tauri/target/release/examples/wide.exe --report wide-reports --rows "$env:WIDE_ROWS"
+      - name: Reverse unique keys in column 100
+        run: python -B -u tools/wide/measure.py BAtail --root "$env:WIDE_ROOT" --engine src-tauri/target/release/examples/wide.exe --report wide-reports --rows "$env:WIDE_ROWS"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: improved-BAtail-${{ matrix.rows }}-${{ github.run_number }}-${{ github.run_attempt }}
           path: wide-reports/*.json
           if-no-files-found: warn
           retention-days: 30

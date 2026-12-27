@@ -117,7 +117,7 @@ def run(opts, result):
     else:
         with client(opts, result) as call:
             if stage in ("single", "lookup"):
-                query(call, n, result, stage == "lookup")
+                query(call, n, result, stage == "lookup", opts.extended)
             else:
                 align(call, n, result, stage[:2], not opts.first_only, stage.endswith("tail"))
 
@@ -132,6 +132,7 @@ if __name__ == "__main__":
     cmd.add_argument("--report", type=Path, required=True)
     cmd.add_argument("--reserve-mib", type=int, default=4096)
     cmd.add_argument("--first-only", action="store_true")
+    cmd.add_argument("--extended", action="store_true", help="Also verify scattered keys and frequent values")
     opts = cmd.parse_args()
     opts.engine = opts.engine.resolve()
     opts.root = opts.root.resolve()
@@ -146,12 +147,14 @@ if __name__ == "__main__":
     sampler.start()
     try:
         run(opts, result)
+        check(result["peakBytes"].get("rssTogether", 0) > 0, "Memory sampling failed")
         result["passed"] = True
     finally:
         done.set()
         sampler.join()
         result["wallSec"] = round(monotonic()-start, 3)
         result["dbBytes"] = size(opts.root/"wide.db")
+        result["remainingWalBytes"] = size(opts.root/"wide.db-wal")
         result["freeBytes"] = shutil.disk_usage(opts.root).free
         (opts.report/f"{opts.stage}.json").write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
         print({k: v for k, v in result.items() if k != "ms"}, flush=True)

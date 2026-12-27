@@ -28,6 +28,7 @@ pub(super) struct LinkedCell {
     exact: bool,
     last_schema: String,
     targets: Vec<(usize, Part)>,
+    projection: Option<alignment::projection::Projection>,
 }
 
 fn normalized(s: &str) -> String {
@@ -123,7 +124,7 @@ fn implied_role(name: &str) -> Option<Role> {
     let label = normalized(name);
     Field::parse(&label)
         .map(|f| f.first)
-        .or_else(|| match label.as_str() {
+        .or(match label.as_str() {
             "客户" | "公司" | "项目" | "名称" | "供应商" | "企业" => Some(Role::Name),
             "编码" | "编号" | "id" => Some(Role::Code),
             _ => None,
@@ -470,6 +471,7 @@ impl LinkedCell {
             last_block: (0, String::new(), String::new()),
             specific,
             targets: Vec::new(),
+            projection: None,
         }))
     }
 
@@ -563,7 +565,12 @@ impl LinkedCell {
         Ok(false)
     }
 
-    pub fn fts(&self, c: &Connection, scope: &Value) -> Fallible<Option<String>> {
+    pub fn fts(
+        &self,
+        c: &Connection,
+        scope: &Value,
+        extended_grams: bool,
+    ) -> Fallible<Option<String>> {
         // A whole-cell hash cannot find OP-001 inside "OP-001 / 北区项目".
         // Keep that fast path whenever no matching paired column exists.
         Ok(Query::Term {
@@ -571,7 +578,7 @@ impl LinkedCell {
             value: self.value.clone(),
             exact: self.exact && !self.may_split(c, scope)?,
         }
-        .fts())
+        .fts(extended_grams))
     }
 
     pub fn accepts(&mut self, h: &mut Hit, pref: &Value, scope: &Value) -> bool {
@@ -606,6 +613,14 @@ impl LinkedCell {
                         .filter_map(|(i, name)| self.columns.target(name).map(|part| (i, part))),
                 );
             }
+            self.projection = match self.targets.as_slice() {
+                [(i, _)] => Some(alignment::projection::Projection::new(
+                    *i,
+                    &[],
+                    h.headers.len(),
+                )),
+                _ => None,
+            };
         }
         for &(i, part) in &self.targets {
             let Some(value) = h.values.get(i) else {
@@ -626,6 +641,35 @@ impl LinkedCell {
             }
         }
         !h.matched_columns.is_empty()
+    }
+
+    // Once an accepted row established the column and its interpretation,
+    // a count-only row of the same sheet needs just that cell. This path
+    // has no per-row filters or hidden-column mask. Multi-target mappings
+    // retain the same row semantics as the fully materialized page.
+    pub(super) fn off_page(&self, h: &Hit, row: &rusqlite::Row<'_>) -> Fallible<Option<bool>> {
+        if h.schema.is_empty()
+            || h.schema != self.last_schema
+            || (self.specific.is_some()
+                && (h.file_id != self.last_block.0
+                    || h.sheet != self.last_block.1
+                    || h.block != self.last_block.2))
+        {
+            return Ok(None);
+        }
+        let (Some(p), [(_, part)]) = (&self.projection, self.targets.as_slice()) else {
+            return Ok(None);
+        };
+        let (ok, _) = p.read(row.get_ref(8)?.as_bytes()?, &|value| {
+            let actual = normalized(value);
+            let key = part.extract(&actual);
+            if self.exact {
+                key == self.value
+            } else {
+                key.contains(&self.value)
+            }
+        })?;
+        Ok(Some(ok))
     }
 }
 

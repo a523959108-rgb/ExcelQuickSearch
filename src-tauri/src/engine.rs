@@ -1,4 +1,5 @@
 //! Local, read-only source indexing. A file is published by a single SQLite transaction.
+pub(crate) mod align_progress;
 mod batch;
 pub(crate) mod coverage;
 mod manage;
@@ -309,6 +310,9 @@ fn ticket() -> u64 {
     CANCEL.load(Ordering::SeqCst)
 }
 fn check(t: u64) -> Fallible<()> {
+    if align_progress::cancelled() {
+        return Err("比对已停止".into());
+    }
     if ticket() != t {
         Err("任务已取消".into())
     } else {
@@ -394,7 +398,7 @@ fn ingest(
                 "UPDATE files SET state='pending' WHERE id=?1 AND state!='missing'",
                 [id],
             )?;
-            tx.execute("INSERT INTO file_versions(file_id,state,mtime_ns,size_bytes,rules_revision,built_ms) VALUES(?1,'staging',?2,?3,2,?4)",params![id,mtime,size,now()])?;
+            tx.execute("INSERT INTO file_versions(file_id,state,mtime_ns,size_bytes,rules_revision,built_ms) VALUES(?1,'staging',?2,?3,?5,?4)",params![id,mtime,size,now(),query::INDEX_RULES])?;
             let v = tx.last_insert_rowid();
             bump(&tx)?;
             tx.commit()?;
@@ -863,6 +867,14 @@ pub fn command(db: &Path, op: &str, args: Value) -> Res<Value> {
     )
 }
 fn exec(db: &Path, op: &str, args: &Value) -> Fallible<Value> {
+    if matches!(op, "align_progress" | "align_cancel") {
+        return Ok(align_progress::control(op, args)?);
+    }
+    let _compare = if matches!(op, "align" | "align_prepare" | "align_page") {
+        align_progress::enter(args)?
+    } else {
+        None
+    };
     if op == "cancel_screen" {
         cancel_screen(args);
         return Ok(Value::Null);

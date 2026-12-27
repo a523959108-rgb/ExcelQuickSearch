@@ -166,7 +166,7 @@ impl Batch {
             detail,
         })
     }
-    pub fn fts(&self) -> Option<String> {
+    pub fn fts(&self, extended_grams: bool) -> Option<String> {
         if self.matcher.is_none() {
             Some(
                 self.keys
@@ -176,7 +176,20 @@ impl Batch {
                     .join(" OR "),
             )
         } else {
-            None
+            // Every alternative must have at least one necessary gram. A
+            // single short/unindexable input requires the original full scan.
+            // Aho-Corasick still checks the complete input within each cell.
+            let mut candidates = BTreeMap::new();
+            for key in self.keys.keys() {
+                candidates.insert(query::terms(key, extended_grams, 3)?, ());
+            }
+            (!candidates.is_empty()).then(|| {
+                candidates
+                    .keys()
+                    .map(|terms| format!("({terms})"))
+                    .collect::<Vec<_>>()
+                    .join(" OR ")
+            })
         }
     }
     pub fn accepts(

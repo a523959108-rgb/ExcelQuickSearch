@@ -355,3 +355,118 @@ fn switching_sheets_cancels_only_the_old_screen() -> Fallible<()> {
     assert_eq!(command(&db, "search", json!({"query":""}))?["total"], 0);
     Ok(())
 }
+
+#[test]
+fn numeric_windows_keep_fullwidth_cell_boundaries_and_legacy_results() -> Fallible<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("inputs");
+    fs::create_dir(&root)?;
+    fs::write(
+        root.join("客户.csv"),
+        concat!(
+            "客户名称,说明,机会点编码\n",
+            "客户00007,正常,OP-01876543\n",
+            "客户,00007,OP-07876543\n",
+            "客户００００７,全角,OP-０１８７６５４３\n",
+            "甲方x9,短码,OP-999\n"
+        ),
+    )?;
+    let db = dir.path().join("wide.db");
+    init(&db)?;
+    assert_eq!(sync(&db, Some(&root), |_, _, _| {})?.rows, 4);
+    let verify = || -> Fallible<()> {
+        for (query, n) in [
+            ("客户00007", 2),
+            ("客户００００７", 2),
+            ("00007", 3),
+            ("01876543", 2),
+            ("18765", 2),
+            ("018765", 2),
+            ("客户00007|x9", 3),
+            ("名称:客户00007", 2),
+        ] {
+            let v = command(&db, "search", json!({"query":query,"limit":1}))?;
+            assert_eq!(v["total"], n, "{query}");
+        }
+        let v = command(
+            &db,
+            "batch",
+            json!({"mode":"reconcile","entries":["客户00007","x9","不存在"],"columnFilter":"客户名称","returnColumns":["说明"],"matchMode":"contains"}),
+        )?;
+        assert_eq!(v["total"], 3);
+        assert_eq!(v["main"][0]["count"], 2);
+        assert_eq!(v["main"][1]["count"], 1);
+        assert_eq!(v["unmatchedKeywords"], json!(["不存在"]));
+        Ok(())
+    };
+    verify()?;
+    // Model an older compact library with only 3- and 6-digit windows.
+    let c = open(&db)?;
+    c.execute_batch("UPDATE file_versions SET rules_revision=2;
+        DELETE FROM rows_fts;
+        INSERT INTO rows_fts(rowid,tokens)
+            SELECT id, '客 户 客户 000 007 018 187 876 765 654 543 018765 187654 876543' FROM rows;")?;
+    drop(c);
+    verify()?;
+    Ok(())
+}
+
+#[test]
+fn off_page_link_checks_the_selected_column_and_counts_only_true_matches() -> Fallible<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("inputs");
+    fs::create_dir(&root)?;
+    fs::write(
+        root.join("主表.csv"),
+        "CRM 机会点编码,区域\nOP-12345678,北区\n",
+    )?;
+    fs::write(
+        root.join("目标.csv"),
+        concat!(
+            "说明,机会点编码,末页非空,仅无关行,区域\n",
+            "首条,OP-12345678,,,北区\n",
+            "次条,OP-12345678,,,北区\n",
+            "OP-12345678,OP-22222222,,无关,南区\n",
+            "OP-12345678,OP-33333333,,无关,北区\n",
+            "全角,ＯＰ－１２３４５６７８,,,北区\n",
+            "末条,OP-12345678,最后一项,,南区\n"
+        ),
+    )?;
+    let db = dir.path().join("wide.db");
+    init(&db)?;
+    assert_eq!(sync(&db, Some(&root), |_, _, _| {})?.rows, 7);
+    let cat = command(&db, "catalog", json!({}))?;
+    let source = list(&cat)
+        .iter()
+        .find(|x| text(&x["file"]) == "主表.csv")
+        .unwrap();
+    let target = list(&cat)
+        .iter()
+        .find(|x| text(&x["file"]) == "目标.csv")
+        .unwrap();
+    for (mode, value) in [("exact", "OP-12345678"), ("contains", "1234567")] {
+        let mut args = json!({"sheetScope":[target],"linkedCell":{"source":source,"column":"CRM 机会点编码","value":value,"matchMode":mode}});
+        for grouping in ["sheet", "schema", "union"] {
+            args["groupBy"] = grouping.into();
+            args["limit"] = 100.into();
+            args["offset"] = 0.into();
+            let full = command(&db, "search", args.clone())?;
+            assert_eq!(full["total"], 4);
+            assert_eq!(full["groups"][0]["empty"], json!(["仅无关行"]));
+            args["limit"] = 1.into();
+            for i in 0..4 {
+                args["offset"] = i.into();
+                let page = command(&db, "search", args.clone())?;
+                assert_eq!(page["total"], 4);
+                assert_eq!(page["groups"], full["groups"]);
+                assert_eq!(page["items"][0], full["items"][i as usize]);
+            }
+        }
+        args["offset"] = 0.into();
+        args["sourceFilters"] = json!([{"column":"区域","values":["北区"]}]);
+        let f = command(&db, "search", args)?;
+        assert_eq!(f["total"], 3);
+        assert_eq!(f["groups"][0]["empty"], json!(["末页非空", "仅无关行"]));
+    }
+    Ok(())
+}

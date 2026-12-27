@@ -70,9 +70,43 @@ async function run(kind){
     await label('目标比对列').selectOption('客户名称/编码')
     if(kind==='L02name')await label('混合列取值').selectOption('name')
     await p.locator('.al-preview').getByText(/甲公司 \/ A001 → 甲公司/).waitFor()
+    if(kind==='L02'){
+     // Force a long request. A late rejection must never start a second
+     // (plain mode) comparison or replace the next successful page.
+     await p.evaluate(()=>{
+      const bridge=window.__TAURI_INTERNALS__,invoke=bridge.invoke
+      let blocked,stop,armed=true
+      bridge.invoke=async(command,msg)=>{
+       if(command==='engine_cmd'){
+        if(armed&&['align','align_prepare'].includes(msg?.op)){
+         armed=false;blocked=msg.args.comparisonId
+         return new Promise((_,reject)=>{stop=()=>reject(Error('比对已停止'))})
+        }
+        if(msg?.op==='align_progress'&&blocked&&msg.args.comparisonId===blocked)
+         return {stage:'target',done:8192,total:10000000}
+        if(msg?.op==='align_cancel'&&blocked&&msg.args.comparisonId===blocked){
+         window.stopped=blocked
+         blocked=null
+         setTimeout(stop,120)
+         return null
+        }
+       }
+       return invoke(command,msg)
+      }
+     })
+     await click('开始比对')
+     await p.getByText('正在读取目标表 · 8,192 / 10,000,000 行').waitFor()
+     await click('停止比对')
+     await p.getByText('已停止比对',{exact:true}).waitFor()
+     assert.ok(await p.evaluate(()=>window.stopped))
+    }
     await click('开始比对')
     await p.getByText('1 条匹配明细 · 1 条独立目标记录',{exact:true}).waitFor()
     await label('目标表明细').getByText('HT-999',{exact:true}).first().waitFor()
+    if(kind==='L02')assert.ok(await p.evaluate(()=>{
+     const requests=window.calls.filter(a=>['align','align_prepare'].includes(a.args?.op))
+     return requests.length===1&&requests[0].args.args.comparisonId!==window.stopped
+    }))
    }
   }
   assert.deepEqual(errors,[])

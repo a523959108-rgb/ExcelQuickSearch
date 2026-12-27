@@ -193,6 +193,12 @@ export function Alignment({source,targets,lookup,query,pref,patch,revision,close
   }catch(e){if(request===requestId.current){fail(String(e));show(undefined)}}
   finally{if(request===requestId.current)pending(false)}
  }
+ function stop(){
+  requestId.current++
+  session.reset()
+  pending(false);progress("");fail("")
+  note(report?"已停止比对，仍显示上一次结果":"已停止比对")
+ }
  async function copy(){
   if(!report?.items.length)return
   const indexes=(s:Source,fields:string[])=>fields.map(n=>s.headers.indexOf(n))
@@ -212,7 +218,7 @@ export function Alignment({source,targets,lookup,query,pref,patch,revision,close
   lanes.forEach(el=>{if(Math.abs(el.scrollTop-y)>.5)el.scrollTop=y})
  }
  const count=report?report.one+report.many+report.none+report.blank:0
- const detail=busy?step:report?describeEngine(report.stats):mode==="gpu"?"仅发送整数匹配键到本机显卡。无法使用显卡时自动切换到 CPU。":
+ const detail=busy?step:report?describeEngine(report.stats):message?message:mode==="gpu"?"仅发送整数匹配键到本机显卡。无法使用显卡时自动切换到 CPU。":
   mode==="cpu"?"按可用处理器并行比对，翻页时复用结果。":"按需逐页比对，使用单个 CPU 线程。"
  const selected=status==="all"?"全部":title[status as State]??outcome[status as Verdict]
  const compareHint="按文本核对，只忽略首尾空白。单边空算差异，双方全空单独统计。未匹配和主键空不参与。"
@@ -247,7 +253,8 @@ export function Alignment({source,targets,lookup,query,pref,patch,revision,close
     <label>计算方式<select aria-label="计算方式" value={mode} disabled={busy} onChange={e=>patch({alignmentMode:e.target.value as Mode})}>
      {Object.entries(modes).map(([key,label])=><option key={key} value={key}>{label}</option>)}
     </select></label>
-    <button className="primary" disabled={!mayCompare||busy} onClick={()=>run(0,"all",!!pref.lookupHideEmpty,true)}>{busy&&<RefreshCw className="spin"/>}{busy?"比对中…":"开始比对"}</button>
+    {busy?<button key="stop" onClick={stop}><RefreshCw className="spin" aria-hidden="true"/>停止比对</button>:
+     <button key="run" className="primary" disabled={!mayCompare} onClick={()=>run(0,"all",!!pref.lookupHideEmpty,true)}>开始比对</button>}
     <Tick label="忽略全空列" v={!!pref.lookupHideEmpty} change={v=>{if(!busy){patch({lookupHideEmpty:v});if(report)void run(offset,status,v)}}}/>
     <small className="clip grow" title={lookup.filter}>沿用主表{lookup.sourceFilters?.length?" "+lookup.sourceFilters.length+" 列":""}筛选{lookup.filter?"及搜索词「"+lookup.filter+"」":""} · 按编码或名称整格匹配，空值不互配</small>
     <label>每页<select aria-label="比对每页行数" value={limit} disabled={busy} onChange={e=>{

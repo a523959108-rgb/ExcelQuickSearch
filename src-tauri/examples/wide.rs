@@ -51,10 +51,10 @@ fn ingest(db: &Path, side: &str, rows: usize, reserve: u64) -> Result<(), String
         },
     )?;
     assert_eq!(result.rows, if side == "A" { rows } else { rows * 2 });
-    println!(
-        "{}",
-        json!({"total":result.rows,"elapsedUs":t.elapsed().as_micros()})
-    );
+    let elapsed = t.elapsed().as_micros();
+    // Exercise clean shutdown and measure the complete main file after WAL checkpoint.
+    eqs_core::database::lock(db);
+    println!("{}", json!({"total":result.rows,"elapsedUs":elapsed}));
     Ok(())
 }
 fn main() -> Result<(), String> {
@@ -90,5 +90,6 @@ fn main() -> Result<(), String> {
         println!("{}", json!({"elapsedUs":elapsed,"data":response}));
         io::stdout().flush().unwrap();
     }
+    eqs_core::database::lock(db);
     Ok(())
 }

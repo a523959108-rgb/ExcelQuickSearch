@@ -3,7 +3,19 @@ use super::*;
 use pinyin::ToPinyin;
 use std::collections::HashSet;
 
+use std::borrow::Cow;
+use std::fmt::Write;
+
+// The first two versions are still readable without re-importing any source.
+// Rev 3 adds five- and eight-digit windows and Han/number boundaries.
+// The old three- and six-character windows,
+// single and adjacent Han characters and whole-cell hashes remain searchable.
+pub(super) const INDEX_RULES: i64 = 3;
+
 pub(super) fn fold(s: &str) -> String {
+    if s.is_ascii() {
+        return s.to_ascii_lowercase();
+    }
     s.chars()
         .map(|ch| match ch {
             '\u{3000}' => ' ',
@@ -14,63 +26,142 @@ pub(super) fn fold(s: &str) -> String {
         .collect()
 }
 
-fn grams(text: &str, index: bool, out: &mut HashSet<String>) {
-    let mut run = Vec::new();
-    let mut size = 0;
-    for c in text.chars().chain([' ']) {
-        let n = match c {
+// The overwhelmingly common spreadsheet cells (numbers, symbols, lowercase
+// ASCII and Han) need neither an owned copy nor a Unicode lowercase iterator.
+fn normalized(s: &str) -> Cow<'_, str> {
+    if s.chars().all(|c| match c {
+        '\u{3400}'..='\u{9fff}' => true,
+        _ => c.is_ascii() && !c.is_ascii_uppercase(),
+    }) {
+        Cow::Borrowed(s)
+    } else {
+        Cow::Owned(fold(s))
+    }
+}
+
+// Only references into the folded cell are emitted. No Vec<char> per run,
+// heap-allocated String per gram or double assembly of the resulting row.
+fn grams<'a>(text: &'a str, index: bool, extended_grams: bool, mut emit: impl FnMut(&'a str)) {
+    let mut start = 0;
+    let mut kind = 0;
+    for (i, c) in text.char_indices().chain([(text.len(), ' ')]) {
+        let next = match c {
             '\u{3400}'..='\u{9fff}' => 2,
             c if c.is_ascii_alphanumeric() => 3,
             _ => 0,
         };
-        if size != n {
-            if size > 0 {
-                if size == 2 && (index || run.len() == 1) {
-                    out.extend(run.iter().map(char::to_string));
+        if next == kind {
+            continue;
+        }
+        let run = &text[start..i];
+        if kind == 2 {
+            // Each codepoint in this range occupies exactly three UTF-8 bytes.
+            for j in (0..run.len()).step_by(3) {
+                if index || run.len() == 3 {
+                    emit(&run[j..j + 3]);
                 }
-                if size == 3 && index && run.len() <= 128 {
-                    out.insert(run.iter().collect());
+                if j + 6 <= run.len() {
+                    emit(&run[j..j + 6]);
                 }
-                // Long numeric substrings with repeated triples need a more selective
-                // candidate set. These overlapping windows also work inside mixed codes.
-                if size == 3 {
-                    out.extend(
-                        run.windows(6)
-                            .filter(|w| w.iter().all(char::is_ascii_digit))
-                            .map(|w| w.iter().collect::<String>()),
-                    );
-                }
-                // Never truncate sliding windows: an ID may be buried at the end of a long cell.
-                out.extend(run.windows(size).map(|s| s.iter().collect::<String>()));
             }
-            size = n;
-            run.clear();
+        } else if kind == 3 {
+            let mut digits: usize = 0;
+            for (j, b) in run.bytes().enumerate() {
+                let end = j + 1;
+                digits = if b.is_ascii_digit() { digits + 1 } else { 0 };
+                if end >= 3 {
+                    emit(&run[end - 3..end]);
+                }
+                if extended_grams && digits >= 5 {
+                    emit(&run[end - 5..end]);
+                    // A short numeric suffix is common to many order, account
+                    // and price fields. Keep the adjacent Han character when
+                    // it is part of this cell (e.g. 客户00007 versus HT-00007).
+                    if end == 5
+                        && text[..start]
+                            .chars()
+                            .next_back()
+                            .is_some_and(|c| ('\u{3400}'..='\u{9fff}').contains(&c))
+                    {
+                        emit(&text[start - 3..start + end]);
+                    }
+                }
+                if digits >= 6 {
+                    emit(&run[end - 6..end]);
+                }
+                if extended_grams && digits >= 8 {
+                    emit(&run[end - 8..end]);
+                }
+            }
         }
-        if n > 0 {
-            run.push(c)
-        }
+        kind = next;
+        start = i;
     }
 }
 
 pub(super) fn tokens(values: &[String], meta: &Value) -> String {
-    let mut out = HashSet::new();
     let formulas = list(&meta["formulas"])
         .iter()
         .filter(|_| yes(&meta["indexFormula"]))
         .filter_map(Value::as_str);
-    for val in values.iter().map(String::as_str).chain(formulas) {
-        let folded = fold(val);
-        grams(&folded, true, &mut out);
-        if !folded.trim().is_empty() {
-            out.insert(cell_term(folded.trim()));
+    let cells = values
+        .iter()
+        .map(String::as_str)
+        .chain(formulas)
+        .filter(|s| !s.is_empty())
+        .map(normalized)
+        .collect::<Vec<_>>();
+    let mut distinct = HashSet::with_capacity(cells.len());
+    let mut grams_seen = HashSet::with_capacity(cells.len() * 2);
+    let mut out = String::with_capacity(cells.len() * 28);
+    for value in &cells {
+        let s = value.trim();
+        if s.is_empty() || !distinct.insert(s) {
+            continue;
         }
-        if folded.chars().any(|c| c.to_pinyin().is_some()) {
-            let (py, initials) = romanize(&folded, &Value::Null);
-            out.insert(format!("py{py}"));
-            out.insert(format!("py{initials}"));
+        // Pinyin, initials and nickname expansion are evaluated against the
+        // current user dictionary by more(), never by the FTS query planner.
+        // Do not store unused transliterations or arbitrary whole ASCII runs.
+        write!(out, "eq{:016x} ", cell_hash(s)).unwrap();
+        grams(s, true, true, |word| {
+            if grams_seen.insert(word) {
+                out.push_str(word);
+                out.push(' ');
+            }
+        });
+    }
+    out.pop();
+    out
+}
+
+// FTS only narrows down the candidates. Prefer long digit windows to avoid
+// intersecting huge postings for every overlapping "000", "001", etc.
+// Sorting bounded *query* tokens does not affect stream indexing memory.
+pub(super) fn terms(value: &str, extended_grams: bool, limit: usize) -> Option<String> {
+    let mut seen = HashSet::new();
+    grams(value, false, extended_grams, |w| {
+        seen.insert(w);
+    });
+    if seen.is_empty() {
+        return None;
+    }
+    let mut words: Vec<_> = seen.into_iter().collect();
+    words.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    let mut kept: Vec<&str> = Vec::new();
+    for word in words {
+        if !kept.iter().any(|w| w.contains(word)) {
+            kept.push(word);
+        }
+        if kept.len() == limit {
+            break;
         }
     }
-    out.into_iter().collect::<Vec<_>>().join(" ")
+    Some(
+        kept.into_iter()
+            .map(|s| format!("\"{s}\""))
+            .collect::<Vec<_>>()
+            .join(" AND "),
+    )
 }
 
 #[derive(Debug)]
@@ -242,7 +333,7 @@ impl Query {
     }
 
     /// A missing gram in any OR branch requires a full scan for that disjunction.
-    pub(super) fn fts(&self) -> Option<String> {
+    pub(super) fn fts(&self, extended_grams: bool) -> Option<String> {
         match self {
             Self::Term {
                 field,
@@ -252,26 +343,17 @@ impl Query {
                 Some(format!("\"{}\"", cell_term(value)))
             }
             Self::Term { field, value, .. } if !matches!(field.as_str(), "file" | "sheet") => {
-                let mut words = HashSet::new();
-                grams(value, false, &mut words);
-                // A subset of positive terms is safe since we verify the full query below.
-                let mut words: Vec<_> = words.into_iter().collect();
-                words.sort_unstable();
-                (!words.is_empty()).then(|| {
-                    words
-                        .into_iter()
-                        .take(24)
-                        .map(|s| format!("\"{s}\""))
-                        .collect::<Vec<_>>()
-                        .join(" AND ")
-                })
+                terms(value, extended_grams, 24)
             }
             Self::And(terms) => {
-                let parts: Vec<_> = terms.iter().filter_map(Self::fts).collect();
+                let parts: Vec<_> = terms.iter().filter_map(|q| q.fts(extended_grams)).collect();
                 (!parts.is_empty()).then(|| format!("({})", parts.join(" AND ")))
             }
             Self::Or(terms) => {
-                let parts: Vec<_> = terms.iter().map(Self::fts).collect::<Option<_>>()?;
+                let parts: Vec<_> = terms
+                    .iter()
+                    .map(|q| q.fts(extended_grams))
+                    .collect::<Option<_>>()?;
                 Some(format!("({})", parts.join(" OR ")))
             }
             _ => None,
@@ -314,9 +396,9 @@ impl Query {
             } => {
                 let test = |s: &str| {
                     if *exact {
-                        fold(s.trim()) == *value
+                        normalized(s.trim()) == value.as_str()
                     } else {
-                        fold(s).contains(value)
+                        normalized(s).contains(value)
                     }
                 };
                 match field.as_str() {
@@ -329,17 +411,17 @@ impl Query {
                     if !allows(h, pref, scope, field, i) {
                         continue;
                     }
-                    let field = h.headers[i].clone();
+                    let field = &h.headers[i];
                     let direct = test(&h.values[i]);
                     let formula = (yes(&scope["searchFormulas"]) || yes(&h.meta["indexFormula"]))
                         && test(text(&h.meta["formulas"][i]));
                     let extra = if extended && !*exact {
-                        more(&field, &h.values[i], value, pref, scope)
+                        more(field, &h.values[i], value, pref, scope)
                     } else {
                         vec![]
                     };
                     if direct || formula || !extra.is_empty() {
-                        if !h.matched_columns.contains(&field) {
+                        if !h.matched_columns.contains(field) {
                             h.matched_columns.push(field.clone())
                         }
                         if formula {
@@ -359,10 +441,12 @@ impl Query {
 
 /// A compact FTS term for equality. Hash collisions only add candidates and never imply a match.
 pub(super) fn cell_term(s: &str) -> String {
-    let n = s.bytes().fold(14695981039346656037u64, |h, b| {
+    format!("eq{:016x}", cell_hash(s))
+}
+fn cell_hash(s: &str) -> u64 {
+    s.bytes().fold(14695981039346656037u64, |h, b| {
         (h ^ u64::from(b)).wrapping_mul(1099511628211)
-    });
-    format!("eq{n:016x}")
+    })
 }
 
 pub(super) fn allows(h: &Hit, pref: &Value, scope: &Value, field: &str, i: usize) -> bool {
@@ -376,7 +460,7 @@ pub(super) fn allows(h: &Hit, pref: &Value, scope: &Value, field: &str, i: usize
     if field.is_empty() {
         return true;
     }
-    let name = fold(&h.headers[i]);
+    let name = normalized(&h.headers[i]);
     if let Some(raw) = field.strip_prefix('=') {
         return name == raw;
     }
