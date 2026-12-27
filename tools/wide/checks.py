@@ -402,4 +402,18 @@ def order(call, n, result):
             for i, item in enumerate(page["items"], start=offset):
                 key = n-1-i if desc else i
                 verify(name, n, physical(key, name, n), item["values"])
+        # Export the last 50 ranks. Only the middle ten may include
+        # the customer field. A withheld cell must stay blank after the union.
+        group = page["groups"][0]["key"]
+        fields = ["明细唯一序号", "客户名称"]
+        ranges = [dict(group=group, first=n-50, last=n-1, columns=fields[:1]),
+                  dict(group=group, first=n-30, last=n-21, columns=fields[1:])]
+        selection = dict(ids=[], ranges=ranges, columns={group: fields})
+        rows = call(f"{name}_selection", "visit_sorted", **base, query="", groupBy="sheet",
+                    sort=dict(column="明细唯一序号", desc=desc), selection=selection)
+        check(len(rows) == 50, "Missing deep rows in sorted export")
+        for i, (titles, v) in enumerate(rows):
+            k = 49-i if desc else n-50+i
+            client = f"客户{k%50000:05d}" if 20 <= i < 30 else ""
+            check(titles == fields and v == [f"LN-{k:08d}", client], "Selection scope/order changed")
     result["counts"] = dict(sorted=n*2, mixed=us, districts=regions)

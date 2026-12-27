@@ -84,10 +84,23 @@ fn main() -> Result<(), String> {
                 | "align_prepare"
                 | "align_page"
                 | "align_drop"
+                | "visit_sorted"
         ));
         let args = input["args"].clone();
         let t = Instant::now();
-        let response = engine::command(db, op, args)?;
+        let response = if op == "visit_sorted" {
+            let mut sample = Vec::new();
+            engine::visit_selected(db, &args, &mut |h| {
+                if sample.len() >= 128 {
+                    return Err("宽表选区超出预期".into());
+                }
+                sample.push(json!([h.headers, h.values]));
+                Ok(())
+            })?;
+            Value::Array(sample)
+        } else {
+            engine::command(db, op, args)?
+        };
         let elapsed = t.elapsed().as_micros();
         println!("{}", json!({"elapsedUs":elapsed,"data":response}));
         io::stdout().flush().unwrap();

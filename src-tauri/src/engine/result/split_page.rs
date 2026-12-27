@@ -5,6 +5,8 @@
 use super::*;
 use std::sync::Arc;
 mod order;
+mod output;
+pub(super) use output::Output;
 mod scan;
 
 // A sheet is one contiguous run of rowids. The (sheet_id,excel_row_num)
@@ -203,6 +205,7 @@ impl Request<'_> {
         q: &Query,
         filters: &[SourceFilter],
         choices: Option<&mut dyn source_filter::ValueMenu>,
+        output: Option<Output<'_>>,
         check: &impl Fn() -> Fallible<()>,
     ) -> Fallible<Option<Page>> {
         let Some((sheet, flags)) = &self.bounds.single else {
@@ -318,7 +321,7 @@ impl Request<'_> {
         };
         check()?;
         let mut hits = Vec::new();
-        for offset in found.rows.page(self.offset, self.limit) {
+        let mut fetch_hit = |offset: u32| -> Fallible<Option<Hit>> {
             check()?;
             let mut rs = fetch.query([lo + i64::from(offset), *sheet])?;
             let Some(row) = rs.next()? else {
@@ -335,7 +338,17 @@ impl Request<'_> {
             {
                 return Ok(None);
             }
-            hits.push(h);
+            Ok(Some(h))
+        };
+        if let Some(output) = output {
+            self.deliver(&found.rows, &sample, output, &mut fetch_hit, check)?;
+        } else {
+            for offset in found.rows.page(self.offset, self.limit) {
+                let Some(h) = fetch_hit(offset)? else {
+                    return Ok(None);
+                };
+                hits.push(h);
+            }
         }
         check()?;
         if cold && found.rows.count > SPARSE {

@@ -842,8 +842,21 @@ pub fn visit_selected(
         return visit_alignment(db, a, usize::MAX, visit).map(|_| ());
     }
     let mut c = open(db).map_err(err)?;
+    let saved = if !yes(&args["memoryOnly"]) && list(&args["readSessionIds"]).is_empty() {
+        c.coverage()
+    } else {
+        None
+    };
+    let local = coverage::Cache::default();
     let tx = c.transaction().map_err(err)?;
-    let (_, hits) = result::run_with(&tx, args, "select", Some(visit), None).map_err(err)?;
+    let (_, hits) = result::run_with(
+        &tx,
+        args,
+        "select",
+        Some(visit),
+        Some(saved.as_deref().unwrap_or(&local)),
+    )
+    .map_err(err)?;
     for hit in hits {
         visit(hit)?;
     }
@@ -930,8 +943,10 @@ fn exec(db: &Path, op: &str, args: &Value) -> Fallible<Value> {
             let generation = (op == "search")
                 .then(|| redis_cache::generation(db, args))
                 .flatten();
-            let coverage = if matches!(op, "search" | "lookup_values" | "profile_values")
-                && !yes(&args["memoryOnly"])
+            let coverage = if matches!(
+                op,
+                "search" | "lookup_values" | "profile_values" | "summarize"
+            ) && !yes(&args["memoryOnly"])
                 && list(&args["readSessionIds"]).is_empty()
             {
                 c.coverage()

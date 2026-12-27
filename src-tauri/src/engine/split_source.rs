@@ -690,6 +690,70 @@ mod tests {
             }
         }
         let g = &page["items"][0]["group"];
+        // Compare streamed export with the original materialized contract.
+        // Include disjoint rectangles, deep ranks and a filtered selection.
+        let selected_id = page["items"][0]["id"].as_i64().unwrap();
+        let mut cols = json!({});
+        cols[text(g)] = json!(["币种", "客户", "分区"]);
+        let range = json!({"ids":[],"columns":cols,"ranges":[
+            {"group":g,"first":23,"last":21,"columns":["客户"]},
+            {"group":g,"first":22,"last":26,"columns":["币种"]},
+            {"group":g,"first":4088,"last":4112,"columns":["分区"]}]});
+        let mut cells = json!({});
+        cells[selected_id.to_string()] = json!(["客户"]);
+        for (sort, selection, filter) in [
+            (
+                json!({"column":"客户","desc":true}),
+                range.clone(),
+                json!([north]),
+            ),
+            (json!({"column":"层级"}), range.clone(), json!([])),
+            (Value::Null, range.clone(), json!([north])),
+            (
+                json!({"column":"客户"}),
+                json!({"all":true,"except":[selected_id],"columns":cols,"cells":cells}),
+                json!([client]),
+            ),
+            (
+                json!({"column":"分区"}),
+                json!({"all":true,"columns":cols}),
+                json!([client]),
+            ),
+        ] {
+            let a = json!({"fileId":tab["fileId"],"sheet":tab["sheet"],"block":tab["block"],"groupBy":"sheet",
+                "sort":sort,"selection":selection,"sourceFilters":filter,"limit":1});
+            let c = open(&db)?;
+            let expected = result::run(&c, &a, "select")?.1;
+            assert!(!expected.is_empty());
+            let mut actual = Vec::new();
+            let left = result::run_with(
+                &c,
+                &a,
+                "select",
+                Some(&mut |h| {
+                    actual.push(h);
+                    Ok(())
+                }),
+                Some(&cache),
+            )?
+            .1;
+            assert!(left.is_empty(), "unexpected materialization");
+            assert_eq!(actual.len(), expected.len());
+            for (received, reference) in actual.iter().zip(expected.iter()) {
+                assert_eq!(json!(received), json!(reference));
+            }
+            if !selection["ranges"].is_null() && !sort.is_null() {
+                let summary = result::run_with(&c, &a, "summarize", None, Some(&cache))?.0;
+                assert_eq!(summary, result::run(&c, &a, "summarize")?.0);
+            }
+            let mut received = 0;
+            assert!(visit_selected(&db, &a, &mut |_| {
+                received += 1;
+                Err("取消".into())
+            })
+            .is_err());
+            assert_eq!(received, 1);
+        }
         for cond in [
             json!({"column":"层级","exact":true,"value":"Ａ","group":g}),
             json!({"column":"层级","value":" A ","group":g}),

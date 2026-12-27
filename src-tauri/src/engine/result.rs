@@ -478,35 +478,41 @@ impl<'a> Selection<'a> {
             }
         }
         for h in hits {
-            if rectangles {
-                let union = &unions[&h.group];
-                let ordered: Vec<_> = self
-                    .ordered(h)
-                    .into_iter()
-                    .filter(|s| union.contains(s))
-                    .collect();
-                project(h, &ordered)?;
-                // Rectangles do not authorize unselected cells within their bounding box.
-                for (i, s) in h.headers.iter().enumerate() {
-                    if h.projection.contains(s) {
-                        continue;
-                    }
-                    h.values[i].clear();
-                    h.types[i] = "empty".into();
-                    for (k, blank) in [
-                        ("types", json!("empty")),
-                        ("raw", Value::Null),
-                        ("formulas", json!("")),
-                        ("units", json!("")),
-                    ] {
-                        if h.meta[k].is_array() {
-                            h.meta[k][i] = blank
-                        }
+            self.project_hit(h, unions.get(&h.group))?;
+        }
+        Ok(())
+    }
+    fn project_hit(&self, h: &mut Hit, union: Option<&HashSet<String>>) -> Fallible<()> {
+        if h.projection.is_empty() {
+            return Err("请至少选择一列".into());
+        }
+        if let Some(union) = union {
+            let ordered: Vec<_> = self
+                .ordered(h)
+                .into_iter()
+                .filter(|s| union.contains(s))
+                .collect();
+            project(h, &ordered)?;
+            // Rectangles do not authorize unselected cells within their bounding box.
+            for (i, s) in h.headers.iter().enumerate() {
+                if h.projection.contains(s) {
+                    continue;
+                }
+                h.values[i].clear();
+                h.types[i] = "empty".into();
+                for (k, blank) in [
+                    ("types", json!("empty")),
+                    ("raw", Value::Null),
+                    ("formulas", json!("")),
+                    ("units", json!("")),
+                ] {
+                    if h.meta[k].is_array() {
+                        h.meta[k][i] = blank
                     }
                 }
-            } else {
-                project(h, &h.projection.clone())?;
             }
+        } else {
+            project(h, &h.projection.clone())?;
         }
         Ok(())
     }
@@ -903,6 +909,10 @@ pub(super) fn run_with(
             params.push(group.to_owned());
         }
     }
+    // A sorted selection or rectangular range normally needs all matches
+    // before projection. One split sheet can instead walk the cached order.
+    let deliver = (visitor.is_some() && op == "select" && (sort || rectangles))
+        || (op == "summarize" && sort && !list(&a["selection"]["ranges"]).is_empty());
     let master = matches!(q, Query::All)
         && linked.is_none()
         && batch.is_none()
@@ -910,8 +920,9 @@ pub(super) fn run_with(
             || choices.is_some()
             || !rules.is_empty()
             || profile.is_some()
-            || sort)
-        && matches!(op, "search" | "lookup_values" | "profile_values");
+            || sort
+            || deliver)
+        && (matches!(op, "search" | "lookup_values" | "profile_values") || deliver);
     let envelope = if fts {
         fts_window(c, &restrictions[1..], &params[1..])?
     } else if master {
@@ -990,7 +1001,8 @@ pub(super) fn run_with(
         && !simple_union
         && batch.is_none()
         && !expand
-        && (op == "search" || master);
+        && !by_id
+        && (op == "search" || master || deliver);
     let browsing = (display || profile.is_some())
         && !expand
         && !planned
@@ -1031,6 +1043,14 @@ pub(super) fn run_with(
     let mut lookup = planned
         .then(|| c.prepare(&format!("SELECT {FIELDS} FROM {view} a WHERE a.row_id=?1")))
         .transpose()?;
+    let mut send = |h: Hit| -> Fallible<()> {
+        if let Some(visit) = visitor.as_mut() {
+            visit(h)?;
+        } else {
+            summary.ingest(&h);
+        }
+        Ok(())
+    };
     let mut ready_page = if single_scope {
         match (coverage, &envelope) {
             (Some(cache), Some(bounds)) if bounds.single.is_some() => split_page::Request {
@@ -1060,6 +1080,10 @@ pub(super) fn run_with(
                             .as_mut()
                             .map(|p| p as &mut dyn source_filter::ValueMenu)
                     }),
+                deliver.then_some(split_page::Output {
+                    rectangles,
+                    send: &mut send,
+                }),
                 &ensure_current,
             )?,
             _ => None,
@@ -1067,6 +1091,17 @@ pub(super) fn run_with(
     } else {
         None
     };
+    if deliver && ready_page.is_some() {
+        ensure_current()?;
+        return Ok((
+            if op == "summarize" {
+                summary.render()
+            } else {
+                Value::Null
+            },
+            vec![],
+        ));
+    }
     loop {
         ensure_current()?;
         if let Some(page) = ready_page.take() {
