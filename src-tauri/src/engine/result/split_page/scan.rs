@@ -161,7 +161,7 @@ impl Request<'_> {
         mut choices: Option<&mut dyn source_filter::ValueMenu>,
         check: &impl Fn() -> Fallible<()>,
     ) -> Fallible<Option<(Positions, Vec<bool>)>> {
-        let (sheet, flags) = self.bounds.single.as_ref().ok_or("拆分表范围已更改")?;
+        let SplitWindow { sheet, flags, .. } = self.bounds;
         let (lo, hi) = (self.bounds.lo, self.bounds.hi);
         let span = (hi - lo + 1) as usize;
         let c = self.c;

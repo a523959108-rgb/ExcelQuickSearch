@@ -870,6 +870,100 @@ mod tests {
     }
 
     #[test]
+    fn disjoint_snapshots_share_one_page_without_losing_masks_or_source_order() -> Fallible<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = tmp.path().join("查询.db");
+        init(&db)?;
+        let id = command(&db, "get", json!({}))?["dbId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let cache = coverage::Cache::default();
+        let load = |name: &str, col: &str, n: usize| -> Fallible<()> {
+            let src = tmp.path().join(name);
+            fs::write(&src, b"original")?;
+            index_split_source(
+                &db,
+                &id,
+                &src,
+                |send| {
+                    send(
+                        json!({"source":{"headers":["分区",col,"仅首表","仅次表","空白"],"total":n}}),
+                    )?;
+                    for start in (0..n).step_by(256) {
+                        let chunk = (start..(start + 256).min(n))
+                            .map(|i| {
+                                let north = i % 3 != 0;
+                                json!([
+                                    if north { "北区" } else { "南区" },
+                                    format!("{name}-{i:05}"),
+                                    if !north || name == "甲.duckdb" {
+                                        "有"
+                                    } else {
+                                        ""
+                                    },
+                                    if !north || name == "乙.duckdb" {
+                                        "有"
+                                    } else {
+                                        ""
+                                    },
+                                    if north {
+                                        ""
+                                    } else {
+                                        "样本不代表匹配行"
+                                    }
+                                ])
+                            })
+                            .collect::<Vec<_>>();
+                        send(json!({"chunk":chunk}))?;
+                    }
+                    Ok(n)
+                },
+                |_, _| {},
+            )?;
+            Ok(())
+        };
+        load("甲.duckdb", "客户", 8193)?;
+        load("乙.duckdb", "客户", 8193)?;
+        let verify = |query: &str, offset: usize, by: &str, scope: Value| -> Fallible<Value> {
+            let args =
+                json!({"query":query,"offset":offset,"limit":7,"groupBy":by,"sheetScope":scope});
+            let c = open(&db)?;
+            let a = result::run_with(&c, &args, "search", None, Some(&cache))?.0;
+            let b = result::run(&c, &args, "search")?.0;
+            for k in ["items", "groups", "total", "hasMore", "sheetCounts"] {
+                assert_eq!(a[k], b[k], "{k}, {args}");
+            }
+            Ok(a)
+        };
+        for by in ["sheet", "schema"] {
+            for (query, offset) in [
+                ("北区", 0),
+                ("分区:北区", 5459),
+                ("北区", 10918),
+                ("分区:北区", 10925),
+                ("分区:西区", 0),
+            ] {
+                let out = verify(query, offset, by, Value::Null)?;
+                if offset == 5459 {
+                    assert_eq!(out["total"], 10924);
+                    assert_eq!(
+                        out["groups"].as_array().unwrap().len(),
+                        if by == "sheet" { 2 } else { 1 }
+                    );
+                }
+            }
+        }
+        load("甲.duckdb", "合同", 8193)?;
+        verify("北区", 5459, "schema", command(&db, "catalog", json!({}))?)?;
+        verify("分区:北区", 5459, "sheet", Value::Null)?;
+        // Unsupported small windows must fall back with no partial output.
+        load("丙.duckdb", "合同", 42)?;
+        verify("北区", 10921, "sheet", Value::Null)?;
+        Ok(())
+    }
+
+    #[test]
     fn single_link_bitmap_matches_uncached_pages_and_invalidates_on_refresh() -> Fallible<()> {
         let tmp = tempfile::tempdir()?;
         let db = tmp.path().join("查询.db");

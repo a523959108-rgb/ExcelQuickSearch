@@ -276,6 +276,20 @@ impl Groups {
         }
         *n += rows;
     }
+    fn add_page(&mut self, sample: &Hit, source: bool, rows: usize, empty: Vec<bool>) {
+        // The sample supplies the schema, but it need not itself be a
+        // matching row. Merge only the masks of the actual matches.
+        if let Some(&i) = self.index.get(&sample.group) {
+            let (_, current, n, ..) = &mut self.groups[i];
+            *n += rows;
+            for (flag, part) in current.iter_mut().zip(empty) {
+                *flag &= part;
+            }
+        } else {
+            self.observe(sample, source, rows);
+            self.groups.last_mut().unwrap().1 = empty;
+        }
+    }
     // The first accepted row established the schema and any union mapping.
     // For adjacent off-page rows only the still-empty columns can change.
     fn count_adjacent(&mut self, prior: &mut Hit, row: &rusqlite::Row<'_>) -> Fallible<()> {
@@ -610,17 +624,30 @@ fn split_columns(s: &str) -> Option<&str> {
 struct SplitWindow {
     lo: i64,
     hi: i64,
-    single: Option<(i64, String)>,
+    sheet: i64,
+    flags: String,
 }
+struct SplitEnvelope {
+    lo: i64,
+    hi: i64,
+    windows: Vec<SplitWindow>,
+}
+const MAX_WINDOWS: usize = 8;
 fn fts_window(
     c: &Connection,
     clauses: &[String],
     params: &[String],
-) -> Fallible<Option<SplitWindow>> {
-    if clauses.is_empty() {
-        return Ok(None);
-    }
-    let scope = clauses.join(" AND ");
+    global: bool,
+) -> Fallible<Option<SplitEnvelope>> {
+    let scope = if clauses.is_empty() {
+        if !global {
+            return Ok(None);
+        }
+        // Do not turn an unscoped search into a walk of a large catalogue.
+        format!("1 LIMIT {}", MAX_WINDOWS + 1)
+    } else {
+        clauses.join(" AND ")
+    };
     let sql = format!(
         "SELECT a.path_key,a.fingerprint,a.sheet_id FROM
           (SELECT f.id file_id,f.path_key,v.fingerprint,s.id sheet_id,s.sheet_name,s.block_key
@@ -630,10 +657,10 @@ fn fts_window(
     );
     let mut stmt = c.prepare(&sql)?;
     let mut blocks = stmt.query(rusqlite::params_from_iter(params))?;
-    let mut bounds = SplitWindow {
+    let mut bounds = SplitEnvelope {
         lo: i64::MAX,
         hi: 0,
-        single: None,
+        windows: vec![],
     };
     while let Some(row) = blocks.next()? {
         if !row.get_ref(0)?.as_str()?.starts_with("eqs:split:") {
@@ -668,13 +695,32 @@ fn fts_window(
         if lo <= 0 || hi < lo {
             return Ok(None);
         }
-        bounds.single = if bounds.hi == 0 {
-            Some((row.get(2)?, flags.to_owned()))
-        } else {
-            None
-        };
+        if bounds.windows.len() <= MAX_WINDOWS {
+            bounds.windows.push(SplitWindow {
+                lo,
+                hi,
+                sheet: row.get(2)?,
+                flags: flags.to_owned(),
+            });
+        }
         bounds.lo = bounds.lo.min(lo);
         bounds.hi = bounds.hi.max(hi);
+    }
+    if bounds.windows.len() > MAX_WINDOWS {
+        if clauses.is_empty() {
+            return Ok(None);
+        }
+        bounds.windows.clear();
+    }
+    // FTS enumeration follows rowid, which can differ from file creation
+    // order when a previously imported source has just been refreshed.
+    bounds.windows.sort_unstable_by_key(|w| w.lo);
+    if bounds
+        .windows
+        .windows(2)
+        .any(|pair| pair[0].hi >= pair[1].lo)
+    {
+        return Ok(None);
     }
     Ok((bounds.hi > 0).then_some(bounds))
 }
@@ -924,13 +970,18 @@ pub(super) fn run_with(
             || deliver)
         && (matches!(op, "search" | "lookup_values" | "profile_values") || deliver);
     let envelope = if fts {
-        fts_window(c, &restrictions[1..], &params[1..])?
+        fts_window(
+            c,
+            &restrictions[1..],
+            &params[1..],
+            coverage.is_some() && op == "search",
+        )?
     } else if master {
         let scope = restrictions
             .iter()
             .map(|s| s.replace("seq.sheet_id", "a.sheet_id"))
             .collect::<Vec<_>>();
-        fts_window(c, &scope, &params)?
+        fts_window(c, &scope, &params, false)?
     } else {
         None
     };
@@ -958,7 +1009,7 @@ pub(super) fn run_with(
     }
     // A sequential browse rarely reuses data pages. Bound the private cache
     // of each concurrent reader. engine::open resets it on every pool checkout.
-    if display && !planned && (!sort || envelope.as_ref().is_some_and(|w| w.single.is_some())) {
+    if display && !planned && (!sort || envelope.as_ref().is_some_and(|w| w.windows.len() == 1)) {
         c.execute_batch("PRAGMA cache_size=-8192")?;
     }
     let mut groups = Groups::default();
@@ -1051,47 +1102,58 @@ pub(super) fn run_with(
         }
         Ok(())
     };
-    let mut ready_page = if single_scope {
+    let mut ready_pages = if single_scope {
         match (coverage, &envelope) {
-            (Some(cache), Some(bounds)) if bounds.single.is_some() => split_page::Request {
-                c,
-                a,
-                rev,
-                pref: &pref,
-                view,
-                cache,
-                bounds,
-                terms: if fts { Some(&params[0]) } else { None },
-                offset,
-                limit,
-                quick,
-                by_source,
-                rules: &rules,
-            }
-            .run(
-                linked.as_mut(),
-                &q,
-                &filters,
-                choices
-                    .as_mut()
-                    .map(|v| v as &mut dyn source_filter::ValueMenu)
-                    .or_else(|| {
-                        profile
+            (Some(cache), Some(set)) if !set.windows.is_empty() => {
+                let req = split_page::Request {
+                    c,
+                    a,
+                    rev,
+                    pref: &pref,
+                    view,
+                    cache,
+                    bounds: &set.windows[0],
+                    terms: if fts { Some(&params[0]) } else { None },
+                    offset,
+                    limit,
+                    quick,
+                    by_source,
+                    rules: &rules,
+                };
+                if set.windows.len() > 1 {
+                    if fts && !sort && !quick && linked.is_none() && op == "search" {
+                        req.across(&set.windows, &q, &filters, &ensure_current)?
+                    } else {
+                        None
+                    }
+                } else {
+                    req.run(
+                        linked.as_mut(),
+                        &q,
+                        &filters,
+                        choices
                             .as_mut()
-                            .map(|p| p as &mut dyn source_filter::ValueMenu)
-                    }),
-                deliver.then_some(split_page::Output {
-                    rectangles,
-                    send: &mut send,
-                }),
-                &ensure_current,
-            )?,
+                            .map(|v| v as &mut dyn source_filter::ValueMenu)
+                            .or_else(|| {
+                                profile
+                                    .as_mut()
+                                    .map(|p| p as &mut dyn source_filter::ValueMenu)
+                            }),
+                        deliver.then_some(split_page::Output {
+                            rectangles,
+                            send: &mut send,
+                        }),
+                        &ensure_current,
+                    )?
+                    .map(|page| vec![page])
+                }
+            }
             _ => None,
         }
     } else {
         None
     };
-    if deliver && ready_page.is_some() {
+    if deliver && ready_pages.is_some() {
         ensure_current()?;
         return Ok((
             if op == "summarize" {
@@ -1104,14 +1166,15 @@ pub(super) fn run_with(
     }
     loop {
         ensure_current()?;
-        if let Some(page) = ready_page.take() {
-            count = page.count;
-            complete = page.complete;
-            hits = page.hits;
-            if count > 0 {
-                count_sheet(&page.sample, count);
-                groups.observe(&page.sample, by_source, count);
-                groups.groups[0].1 = page.empty;
+        if let Some(pages) = ready_pages.take() {
+            for page in pages {
+                count += page.count;
+                complete &= page.complete;
+                hits.extend(page.hits);
+                if page.count > 0 {
+                    count_sheet(&page.sample, page.count);
+                    groups.add_page(&page.sample, by_source, page.count, page.empty);
+                }
             }
             break;
         }

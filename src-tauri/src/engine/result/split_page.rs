@@ -92,7 +92,7 @@ impl Positions {
     }
 
     fn page(&self, mut skip: usize, limit: usize) -> Vec<u32> {
-        if skip >= self.count {
+        if limit == 0 || skip >= self.count {
             return Vec::new();
         }
         if self.bits.is_empty() {
@@ -199,6 +199,37 @@ impl Test<'_> {
 }
 
 impl Request<'_> {
+    /// For disjoint snapshots the global FTS order is the concatenation of
+    /// their individual orders. Consume the requested page only once, but
+    /// collect counts and blank-column masks from every matching table.
+    /// No output is streamed before all parts have agreed on the fast path.
+    pub fn across(
+        &self,
+        windows: &[SplitWindow],
+        q: &Query,
+        filters: &[SourceFilter],
+        check: &impl Fn() -> Fallible<()>,
+    ) -> Fallible<Option<Vec<Page>>> {
+        let (mut offset, mut limit) = (self.offset, self.limit);
+        let mut pages = Vec::with_capacity(windows.len());
+        for bounds in windows {
+            check()?;
+            let req = Request {
+                bounds,
+                offset,
+                limit,
+                ..*self
+            };
+            let Some(page) = req.run(None, q, filters, None, None, check)? else {
+                return Ok(None);
+            };
+            offset = offset.saturating_sub(page.count);
+            limit = limit.saturating_sub(page.hits.len());
+            pages.push(page);
+        }
+        Ok(Some(pages))
+    }
+
     pub fn run(
         &self,
         mut cell: Option<&mut linked::LinkedCell>,
@@ -208,9 +239,7 @@ impl Request<'_> {
         output: Option<Output<'_>>,
         check: &impl Fn() -> Fallible<()>,
     ) -> Fallible<Option<Page>> {
-        let Some((sheet, flags)) = &self.bounds.single else {
-            return Ok(None);
-        };
+        let SplitWindow { sheet, flags, .. } = self.bounds;
         let (lo, hi) = (self.bounds.lo, self.bounds.hi);
         let span = (hi - lo + 1) as usize;
         if span <= SPARSE || span > MAX_SPAN {

@@ -119,8 +119,33 @@ def region_pages(find, name, n, label_prefix, **criteria):
             check(hit["values"][6] == "北区", "Non-match in regional page")
 
 
+def global_pages(call, n, tabs):
+    """A single result page can straddle whole snapshots in rowid order."""
+    total = n//28*7 + min(n % 28, 7)
+    for mode, term in [("any", "北区"), ("column", "分区:北区")]:
+        for label, offset in [("first", 0), ("boundary", total-10), ("last", 2*total-20)]:
+            page = call(f"global_{mode}_{label}", "search", query=term, groupBy="sheet",
+                        limit=20, offset=offset)
+            check(page["total"] == 2*total and len(page["groups"]) == 2 and
+                  page["hasMore"] == (offset+20 < 2*total), "Incorrect combined result size")
+            a = range(offset, min(offset+20, total))
+            expected = [("A", i//7*28+i % 7) for i in a]
+            expected += [("B", i) for i in region_b(n, max(offset-total, 0), 20-len(a))]
+            check(len(expected) == 20, "Reference page incomplete")
+            for (side, i), hit in zip(expected, page["items"], strict=True):
+                check(hit["fileId"] == tabs[side]["fileId"] and hit["values"][6] == "北区",
+                      "Cross-window row misplaced")
+                verify(side, n, i+1, hit["values"])
+    key = call("global_code", "search", query="OP-00000009")
+    check(key["total"] == 2, "Global key search missed a table")
+    for side, hit in zip("AB", key["items"], strict=True):
+        verify(side, n, physical(9, side, n), hit["values"])
+
+
 def query(call, n, result, pair, extended=False):
     _, tabs = library(call, n, pair)
+    if pair and extended:
+        global_pages(call, n, tabs)
     for name, tab in tabs.items():
         def find(tag, op="search", **args):
             if op == "batch":

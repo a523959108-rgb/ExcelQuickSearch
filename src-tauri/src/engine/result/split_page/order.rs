@@ -239,7 +239,7 @@ impl Positions {
         else {
             return Ok(());
         };
-        let (sheet, _) = req.bounds.single.as_ref().ok_or(DAMAGED)?;
+        let sheet = &req.bounds.sheet;
         let (lo, hi) = (req.bounds.lo, req.bounds.hi);
         let span = (hi - lo + 1) as usize;
         let c = req.c;
