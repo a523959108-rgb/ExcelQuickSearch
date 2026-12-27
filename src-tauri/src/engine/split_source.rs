@@ -677,6 +677,18 @@ mod tests {
         run("search", json!({"sourceFilters":[level]}))?;
         run("search", json!({"query":"层级:a","offset":4000}))?;
         run("search", json!({"query":"分区:北区","limit":50}))?;
+        for word in ["客户", "层级:a", "分区:南区", "客户:户006", "币种:USD"] {
+            for off in [0, 1_997] {
+                run(
+                    "search",
+                    json!({"query":word,"sourceFilters":[south],"limit":23,"offset":off}),
+                )?;
+                run(
+                    "search",
+                    json!({"query":word,"sourceFilters":[level,north],"limit":23,"offset":off}),
+                )?;
+            }
+        }
         let g = &page["items"][0]["group"];
         for cond in [
             json!({"column":"层级","exact":true,"value":"Ａ","group":g}),
@@ -699,6 +711,26 @@ mod tests {
                 "profile_values",
                 json!({"column":"币种","group":g,"filters":[cond,south]}),
             )?;
+        }
+        for col in ["分区", "层级", "客户", "南区字段", "全空", "无此列"] {
+            for desc in [false, true] {
+                let sort = json!({"column":col,"desc":desc});
+                for off in [0, 7974, 8198] {
+                    run("search", json!({"sort":sort,"limit":16,"offset":off}))?;
+                }
+                run(
+                    "search",
+                    json!({"sort":sort,"limit":12,"offset":800,"query":"币种:USD","sourceFilters":[level]}),
+                )?;
+                run(
+                    "search",
+                    json!({"sort":sort,"limit":12,"offset":23,"filters":[north]}),
+                )?;
+                run(
+                    "search",
+                    json!({"sort":sort,"limit":12,"offset":1,"sourceFilters":[client]}),
+                )?;
+            }
         }
         for col in ["客户", "层级", "南区字段", "无此列"] {
             for q in ["", "户081", "Ａ"] {

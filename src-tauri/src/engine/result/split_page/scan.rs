@@ -104,6 +104,7 @@ impl Request<'_> {
         {
             return Ok(None);
         }
+        let unfiltered = active.is_empty();
         let Some(mut plan) = Plan::new(c, *sheet, span, &sample.headers, active, check)? else {
             return Ok(None);
         };
@@ -117,6 +118,19 @@ impl Request<'_> {
         }
         let mut positions = Positions::default();
         let mut presence = Presence::new(flags);
+        if unfiltered && matches!(test, Test::Master) && choices.is_none() {
+            positions.bits = vec![u64::MAX; span.div_ceil(64)];
+            if !span.is_multiple_of(64) {
+                if let Some(last) = positions.bits.last_mut() {
+                    *last = (1u64 << (span % 64)) - 1;
+                }
+            }
+            positions.count = span;
+            return Ok(Some((
+                positions,
+                flags.bytes().map(|b| b == b'0').collect(),
+            )));
+        }
         let projection = if let Some(choice) = choices.as_mut() {
             let Some(i) = source_filter::column_index(sample, choice.column(), self.pref, self.a)
             else {
@@ -208,9 +222,13 @@ impl Request<'_> {
                  WHERE rows_fts MATCH ?1 AND rows_fts.rowid BETWEEN ?2 AND ?3
                  AND r.sheet_id=?4 ORDER BY rows_fts.rowid"
         } else {
-            "SELECT id,values_json FROM rows WHERE id BETWEEN ?2 AND ?3 AND sheet_id=?4 ORDER BY id"
+            ROW_WINDOW
         })?;
-        let mut rs = stmt.query(params![terms, lo, hi, sheet])?;
+        let mut rs = if let Some(terms) = terms {
+            stmt.query(params![terms, lo, hi, sheet])?
+        } else {
+            stmt.query(params![lo, hi, sheet])?
+        };
         let mut scanned = 0usize;
         while let Some(row) = rs.next()? {
             if scanned.is_multiple_of(256) {

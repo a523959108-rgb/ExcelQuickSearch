@@ -133,31 +133,48 @@ fn value<'a>(h: &'a Hit, column: &str) -> &'a str {
 // Retain a short sort key, never all source values or cell metadata, for a sorted page.
 type Source = Rc<(String, String, String)>;
 struct Rank {
-    value: String,
-    numeric: Option<f64>,
+    field: SortField,
     source: Source,
     row: u32,
     id: i64,
 }
 impl Rank {
     fn new(h: &Hit, sort: &Value, source: Source) -> Self {
-        let value = value(h, text(&sort["column"])).trim().to_string();
-        let numeric = if matches!(text(&sort["type"]), "date" | "text") {
-            None
-        } else {
-            value
-                .replace(',', "")
-                .parse::<f64>()
-                .ok()
-                .filter(|x| x.is_finite())
-        };
         Self {
-            value,
-            numeric,
+            field: SortField::new(value(h, text(&sort["column"])), sort),
             source,
             row: h.row,
             id: h.id,
         }
+    }
+    fn compare(&self, other: &Self, desc: bool) -> Cmp {
+        self.field.compare(&other.field, desc).then_with(|| {
+            (&self.source, self.row, self.id).cmp(&(&other.source, other.row, other.id))
+        })
+    }
+}
+
+// The in-memory and external sort must agree, including on mixed columns,
+// negative zero, strings with thousands separators, and blanks in DESC.
+struct SortField {
+    value: String,
+    numeric: Option<f64>,
+}
+impl SortField {
+    fn new(raw: &str, sort: &Value) -> Self {
+        let value = raw.trim().to_owned();
+        let numeric = if matches!(text(&sort["type"]), "date" | "text") {
+            None
+        } else {
+            if value.contains(',') {
+                value.replace(',', "").parse::<f64>()
+            } else {
+                value.parse::<f64>()
+            }
+            .ok()
+            .filter(|x| x.is_finite())
+        };
+        Self { value, numeric }
     }
     fn compare(&self, other: &Self, desc: bool) -> Cmp {
         let empty = self.value.is_empty().cmp(&other.value.is_empty());
@@ -173,9 +190,7 @@ impl Rank {
         if desc {
             by_field = by_field.reverse()
         }
-        by_field.then_with(|| {
-            (&self.source, self.row, self.id).cmp(&(&other.source, other.row, other.id))
-        })
+        by_field
     }
 }
 
@@ -891,7 +906,11 @@ pub(super) fn run_with(
     let master = matches!(q, Query::All)
         && linked.is_none()
         && batch.is_none()
-        && (!filters.is_empty() || choices.is_some() || !rules.is_empty() || profile.is_some())
+        && (!filters.is_empty()
+            || choices.is_some()
+            || !rules.is_empty()
+            || profile.is_some()
+            || sort)
         && matches!(op, "search" | "lookup_values" | "profile_values");
     let envelope = if fts {
         fts_window(c, &restrictions[1..], &params[1..])?
@@ -928,7 +947,7 @@ pub(super) fn run_with(
     }
     // A sequential browse rarely reuses data pages. Bound the private cache
     // of each concurrent reader. engine::open resets it on every pool checkout.
-    if display && !planned && !sort {
+    if display && !planned && (!sort || envelope.as_ref().is_some_and(|w| w.single.is_some())) {
         c.execute_batch("PRAGMA cache_size=-8192")?;
     }
     let mut groups = Groups::default();
@@ -968,9 +987,7 @@ pub(super) fn run_with(
         && !yes(&a["visibleOnly"])
         && !special
         && !planned
-        && !sort
         && !simple_union
-        && (filters.is_empty() || master)
         && batch.is_none()
         && !expand
         && (op == "search" || master);

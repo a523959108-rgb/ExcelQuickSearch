@@ -9,7 +9,7 @@ use std::hash::{BuildHasher, RandomState};
 
 mod heavy;
 mod record;
-mod store;
+pub(in crate::engine::result) mod store;
 mod view;
 use record::*;
 use store::{Batch, Capacity, Positions, Span, Store};

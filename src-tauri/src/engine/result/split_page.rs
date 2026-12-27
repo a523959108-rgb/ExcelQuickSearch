@@ -4,8 +4,14 @@
 //! from the public view inside the same read transaction.
 use super::*;
 use std::sync::Arc;
+mod order;
 mod scan;
 
+// A sheet is one contiguous run of rowids. The (sheet_id,excel_row_num)
+// index can otherwise make SQLite sort *all* values_json in temp_store
+// before returning the first row, even when the caller only reads a key.
+const ROW_WINDOW: &str = "SELECT id,values_json FROM rows NOT INDEXED
+                         WHERE id BETWEEN ?1 AND ?2 AND sheet_id=?3 ORDER BY id";
 const SPARSE: usize = 512;
 const MAX_SPAN: usize = 32 * 1024 * 1024;
 
@@ -22,6 +28,21 @@ struct Key {
 mod tests {
     use super::*;
 
+    #[test]
+    fn wide_row_window_does_not_materialize_a_temp_sort() -> Fallible<()> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch("CREATE TABLE rows(id INTEGER PRIMARY KEY, sheet_id INTEGER, excel_row_num INTEGER, values_json TEXT, UNIQUE(sheet_id,excel_row_num));")?;
+        let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {ROW_WINDOW}"))?;
+        let plan = stmt
+            .query_map([1, 10_000_000, 1], |r| r.get::<_, String>(3))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert!(plan.iter().all(|s| !s.contains("TEMP B-TREE")), "{plan:?}");
+        assert!(
+            plan.iter().any(|s| s.contains("INTEGER PRIMARY KEY")),
+            "{plan:?}"
+        );
+        Ok(())
+    }
     #[test]
     fn ranks_across_sparse_to_dense_conversion_and_the_last_partial_word() {
         for n in [0, 1, 63, 64, 65, SPARSE, SPARSE + 1, 1_003] {
@@ -202,6 +223,7 @@ impl Request<'_> {
                 &self.a["query"],
                 &self.a["sourceFilters"],
                 &self.a["filters"],
+                &self.a["sort"],
                 self.by_source,
                 &self.pref["aliases"],
             ))?)
@@ -248,6 +270,7 @@ impl Request<'_> {
             h
         };
         let cold = prior.is_none();
+        let choices_disabled = choices.is_none();
         let found = if let Some(saved) = prior {
             saved
         } else {
@@ -279,11 +302,14 @@ impl Request<'_> {
             } else {
                 return Ok(None);
             };
-            let Some((positions, empty)) =
+            let Some((mut positions, empty)) =
                 self.collect(&mut sample, &test, filters, choices, check)?
             else {
                 return Ok(None);
             };
+            if choices_disabled {
+                positions.ranked(self, &sample, check)?;
+            }
             Arc::new(Matches {
                 key,
                 rows: positions,

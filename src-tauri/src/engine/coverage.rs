@@ -1,4 +1,4 @@
-//! Positional non-blank flags and one bounded result bitmap in the
+//! Positional non-blank flags and one bounded result bitmap or row order in the
 //! unlocked library's pool. No paths, headers or cell values are retained.
 use super::Fallible;
 use std::{

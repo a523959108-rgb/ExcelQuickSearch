@@ -26,7 +26,7 @@ struct Page {
     bytes: usize,
 }
 
-pub(super) struct Store {
+pub(in crate::engine::result) struct Store {
     file: File,
     key: Zeroizing<[u8; 32]>,
     end: u64,
@@ -85,12 +85,34 @@ impl Store {
 }
 
 #[derive(Default)]
-pub(super) struct Batch {
+pub(in crate::engine::result) struct Batch {
     pages: Vec<Page>,
     buffer: Vec<u8>,
 }
 
+/// A forward-only reader for a finished run. Authenticated descriptors
+/// stay private to this module. Hold only one decrypted page per reader.
+pub(in crate::engine::result) struct Forward {
+    pages: std::vec::IntoIter<Page>,
+}
+impl Forward {
+    pub fn advance(&mut self, store: &mut Store, data: &mut Vec<u8>) -> Fallible<bool> {
+        let Some(page) = self.pages.next() else {
+            return Ok(false);
+        };
+        store.read(page, data)?;
+        Ok(true)
+    }
+}
+
 impl Batch {
+    pub fn into_reader(mut self, store: &mut Store) -> Fallible<Forward> {
+        self.finish(store)?;
+        Ok(Forward {
+            pages: self.pages.into_iter(),
+        })
+    }
+
     pub fn reserve(&mut self, store: &mut Store, size: usize) -> Fallible<&mut Vec<u8>> {
         if size > MAX_RECORD {
             return Err(Capacity.into());

@@ -360,3 +360,46 @@ def left(call, n, result):
                 check((row["left"][5] != row["right"][5]) == (row["verdict"] == "different"),
                       "Incorrect regional amount")
     call("drop", "align_drop", **args)
+
+
+def order(call, n, result):
+    """Wide sheets must not buffer complete rows or re-sort every page."""
+    _, tabs = library(call, n, True)
+    regions = {v: n//28*7 + min(max(n%28-7*i, 0), 7)
+               for i, v in enumerate(("北区", "南区", "东区", "西区"))}
+    north = dict(column="分区", values=["北区"])
+    us = (n+27)//28
+    for name, tab in tabs.items():
+        base = {i: tab[i] for i in ("fileId", "sheet", "block")}
+
+        def find(tag, **args):
+            return call(f"{name}_{tag}", "search", **base, groupBy="sheet", limit=50, **args)
+
+        for offset, tag in [(0, "first"), (us-50, "last")]:
+            page = find(f"mixed_{tag}", query="币种:USD", sourceFilters=[north], offset=offset)
+            check(page["total"] == us and len(page["items"]) == 50, "Filter plus search lost rows")
+            check(all(i["values"][6] == "北区" and i["values"][97] == "USD" for i in page["items"]),
+                  "Filter plus search false match")
+        for desc in (False, True):
+            prior = sum(total for district, total in regions.items()
+                        if (district > "北区" if desc else district < "北区"))
+            for skip, tag in [(0, "first"), (regions["北区"]-50, "last")]:
+                page = find(f"district_{'desc' if desc else 'asc'}_{tag}", query="",
+                            sort=dict(column="分区", desc=desc), offset=prior+skip)
+                check(page["total"] == n and len(page["items"]) == 50, "Incomplete sorted region page")
+                expected = ([i//7*28+i%7 for i in range(skip, skip+50)] if name == "A"
+                            else region_b(n, skip, 50))
+                for item, pos in zip(page["items"], expected, strict=True):
+                    check(item["values"][6] == "北区", "Wrong district sort direction")
+                    verify(name, n, pos+1, item["values"])
+
+        desc = name == "B"
+        for tag, offset in (("first", 0), ("middle", n//2), ("last", n-50), ("back", 0)):
+            page = find(f"line_{tag}", query="", sort=dict(column="明细唯一序号", desc=desc),
+                        offset=offset)
+            check(page["total"] == n and len(page["items"]) == 50 and page["hasMore"] == (offset+50 < n),
+                  "Wrong page for unique key in column 100")
+            for i, item in enumerate(page["items"], start=offset):
+                key = n-1-i if desc else i
+                verify(name, n, physical(key, name, n), item["values"])
+    result["counts"] = dict(sorted=n*2, mixed=us, districts=regions)
