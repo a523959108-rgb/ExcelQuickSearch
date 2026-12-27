@@ -1,5 +1,6 @@
 name: Wide tables
 on:
+  workflow_dispatch:
   push:
     branches: [perf/wide-100]
     paths:
@@ -7,20 +8,87 @@ on:
 permissions:
   contents: read
 jobs:
-  capacity:
+  verify:
+    name: '0.6.0-beta.5 · paired baseline · ${{ matrix.rows }} rows per side'
+    runs-on: windows-2022
+    timeout-minutes: 355
     strategy:
+      fail-fast: false
       matrix:
-        platform: [windows-2022, ubuntu-24.04]
-    runs-on: ${{ matrix.platform }}
-    steps:
-      - name: Report storage for synthetic fixtures
+        rows: [100000, 10000000]
+    env:
+      PYTHONUTF8: '1'
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: never
+    defaults:
+      run:
         shell: pwsh
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Prepare benchmark dependencies
         run: |
-          Get-PSDrive -PSProvider FileSystem | Select-Object Name,Root,Used,Free | Format-Table -AutoSize
-          if ($IsWindows) {
-            Get-CimInstance Win32_ComputerSystem | Select-Object TotalPhysicalMemory,NumberOfLogicalProcessors
-          } else {
-            df -h /mnt
-            free -h
-          }
+          Get-PSDrive -PSProvider FileSystem | Select-Object Name,Root,Used,Free
+          python -m pip install duckdb==1.5.4 openpyxl==3.1.5 psutil==7.2.2
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustup default stable-x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustc --version
+          New-Item -ItemType Directory -Force -Path src-tauri/npu-runtime,src-tauri/splitter-runtime
+          "WIDE_ROOT=$env:GITHUB_WORKSPACE/wide-data" >> $env:GITHUB_ENV
+          "WIDE_ROWS=${{ matrix.rows }}" >> $env:GITHUB_ENV
+      - uses: actions/cache/restore@v5
+        with:
+          key: eqs-win-release-${{ hashFiles('src-tauri/Cargo.lock', 'src-tauri/Cargo.toml') }}-v1
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            src-tauri/target/release/deps
+            src-tauri/target/release/build
+            src-tauri/target/release/.fingerprint
+      - name: Build native measurement bridge
+        run: cargo build --release --locked --manifest-path src-tauri/Cargo.toml --example wide
+      - name: Build A · 100-column formal history
+        run: python -B -u tools/wide/measure.py seedA --root "$env:WIDE_ROOT" --engine src-tauri/target/release/examples/wide.exe --report wide-reports --rows "$env:WIDE_ROWS"
+      - name: Stream A into the query library
+        run: python -B -u tools/wide/measure.py ingestA --root "$env:WIDE_ROOT" --engine src-tauri/target/release/examples/wide.exe --report wide-reports --rows "$env:WIDE_ROWS"
+      - name: Single wide snapshot · search, deep pages and 500/2000 keys
+        run: python -B -u tools/wide/measure.py single --root "$env:WIDE_ROOT" --engine src-tauri/target/release/examples/wide.exe --report wide-reports --rows "$env:WIDE_ROWS"
+      - name: Build B · permuted rows and duplicate keys
+        run: python -B -u tools/wide/measure.py seedB --root "$env:WIDE_ROOT" --engine src-tauri/target/release/examples/wide.exe --report wide-reports --rows "$env:WIDE_ROWS"
+      - name: Look up last page and last column in both split libraries
+        run: python -B -u tools/wide/measure.py warehouse --root "$env:WIDE_ROOT" --engine src-tauri/target/release/examples/wide.exe --report wide-reports --rows "$env:WIDE_ROWS"
+      - name: Stream B into the same query library
+        run: python -B -u tools/wide/measure.py ingestB --root "$env:WIDE_ROOT" --engine src-tauri/target/release/examples/wide.exe --report wide-reports --rows "$env:WIDE_ROWS"
+      - name: Two wide snapshots · bidirectional lookups and reconciliation
+        run: python -B -u tools/wide/measure.py lookup --root "$env:WIDE_ROOT" --engine src-tauri/target/release/examples/wide.exe --report wide-reports --rows "$env:WIDE_ROWS"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: baseline-lookup-${{ matrix.rows }}-${{ github.run_number }}-${{ github.run_attempt }}
+          path: wide-reports/*.json
+          if-no-files-found: warn
+          retention-days: 30
+      - name: A to B · join and amount verification
+        run: python -B -u tools/wide/measure.py AB --root "$env:WIDE_ROOT" --engine src-tauri/target/release/examples/wide.exe --report wide-reports --rows "$env:WIDE_ROWS" --first-only
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: baseline-AB-${{ matrix.rows }}-${{ github.run_number }}-${{ github.run_attempt }}
+          path: wide-reports/*.json
+          if-no-files-found: warn
+          retention-days: 30
+      - name: B to A · join and amount verification
+        run: python -B -u tools/wide/measure.py BA --root "$env:WIDE_ROOT" --engine src-tauri/target/release/examples/wide.exe --report wide-reports --rows "$env:WIDE_ROWS" --first-only
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: baseline-BA-${{ matrix.rows }}-${{ github.run_number }}-${{ github.run_attempt }}
+          path: wide-reports/*.json
+          if-no-files-found: warn
+          retention-days: 30
 

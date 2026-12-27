@@ -2,6 +2,8 @@
 
 Windows 本地表格检索、批量对账、图钉对照和带列头导出。数据保存在本机，日常搜索和导出无需安装办公软件。以 Windows 11 x64 为主，支持调用 Excel 和 WPS 表格。
 
+> 百列宽表专项测试使用两份各 1,000 万行的合成拆分库，核对整库接入、双向左右联查、批量查询和逐行比对。测试入口见 [tools/wide/measure.py](tools/wide/measure.py)，测量数据以 Windows 实跑报告为准。
+
 ## 0.6.0-beta.5 · 千万行拆分与整库联查
 
 [下载 Windows x64 安装包](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.5/ExcelQuickSearch-0.6.0-beta.5-x64-setup.exe) · [便携版](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.5/ExcelQuickSearch-0.6.0-beta.5-x64-portable.zip) · [发布说明](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.6.0-beta.5) · [SHA-256](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.5/SHA256SUMS.txt) · [稳定版 0.4.0](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.4.0)

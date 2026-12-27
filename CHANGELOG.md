@@ -1,5 +1,9 @@
 # ExcelQuickSearch 变更记录
 
+## 未发布 · 百列宽表专项测试
+
+- 新增 Windows 双库压力测试。两表各 100 列，覆盖乱序、重码、空键、金额差异及末列查询，分别记录各阶段内存、磁盘和耗时。
+
 ## 0.6.0-beta.5 · 千万行拆分与整库联查
 
 [Windows 下载](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.6.0-beta.5) · [操作步骤、容量边界与复测命令](docs/beta6/scale-065.md) · [10 步演练和 5 本样表](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.5/ExcelQuickSearch-Beta5-checks.zip)
