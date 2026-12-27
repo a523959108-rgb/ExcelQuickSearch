@@ -71,6 +71,25 @@ def reconcile(find, size, n, spread=False, mode="exact"):
               f"{tag} incorrect returned fields at {pos}")
 
 
+def region_b(n, skip, take):
+    positions = []
+    for turn in range(37):
+        lo = max(0, (turn*n-17+36)//37)
+        hi = min(n, ((turn+1)*n-17+36)//37)
+        cycle = [i for i in range(28) if ((lo+i)*37+17-turn*n) % 28 < 7]
+        whole, rest = divmod(hi-lo, 28)
+        count = whole*len(cycle) + sum(i < rest for i in cycle)
+        if skip >= count:
+            skip -= count
+            continue
+        for i in range(skip, min(count, skip + take - len(positions))):
+            positions.append(lo + i//len(cycle)*28 + cycle[i%len(cycle)])
+        if len(positions) == take:
+            return positions
+        skip = 0
+    return positions
+
+
 def query(call, n, result, pair, extended=False):
     _, tabs = library(call, n, pair)
     for name, tab in tabs.items():
@@ -122,6 +141,24 @@ def query(call, n, result, pair, extended=False):
                       "Wrong regional filter")
                 if not quick:
                     check(page["total"] == n//28*7 + min(n%28, 7), "Incorrect total for 北区")
+            # Jump by rank, then validate source order including the permuted B
+            # sheet. The expected positions use an independent 28-row cycle.
+            total = page["total"]
+            for label, offset in (("middle", total//2), ("last", total-50), ("back", 0)):
+                window = find(f"region_{label}", group=page["groups"][0]["key"],
+                              linkedCell=dict(source=source, column="分区", value="北区", matchMode="exact"),
+                              quick=True, itemsOnly=True, limit=50, offset=offset)
+                check(len(window["items"]) == 50 and window["hasMore"] == (offset+50 < total),
+                      f"Wrong regional page {label}")
+                if name == "A":
+                    expected = [i//7*28+i%7 for i in range(offset, offset+50)]
+                else:
+                    # B wraps every n/37 rows. Count matches over full cycles
+                    # per segment. Do not allocate a Python list of n positions.
+                    expected = region_b(n, offset, 50)
+                for pos, hit in zip(expected, window["items"], strict=True):
+                    verify(name, n, pos+1, hit["values"])
+                    check(hit["values"][6] == "北区", "Non-match in regional page")
         if name == "B":
             for key, expected in ((1, 0), (3, 2)):
                 linked = find(f"duplicates{key}", linkedCell=dict(source=source, column=source["column"],
@@ -187,3 +224,43 @@ def align(call, n, result, direction, full=True, tail=False):
             check(page("return")["items"] == first["items"], "Unstable first page")
     call("drop", "align_drop", **args)
 
+
+
+def repeated(call, n, result):
+    """One live engine. High fan-out totals must never materialize the product."""
+    info, tabs = library(call, n, True)
+    check(n % 50_000 == 0 and n >= 100_000, "Repeated key fixture size")
+    for field, direction in (("客户名称", "AB"), ("分区", "BA"), ("客户名称", "BA"), ("分区", "AB")):
+        left, right = direction
+        customer = field == "客户名称"
+        prefix = ("customer_" if customer else "region_") + direction
+        groups = [n//28*7 + min(7, max(0, n%28-i*7)) for i in range(4)]
+        total = n * (n//50_000) if customer else sum(k*k for k in groups)
+        args = dict(source=dict(tabs[left], column=field), target=dict(tabs[right], column=field),
+                    dbId=info["dbId"], revision=info["revision"], limit=50, hideEmpty=True)
+        plan = call(prefix+"_prepare", "align_prepare", **args)
+        args["planId"] = plan["planId"]
+        result.setdefault("fanout", {})[prefix] = dict(expected=total, reason=plan.get("reason"))
+        for label, offset, unique in (("first", 0, False), ("middle", total//2, False),
+                                      ("last", total-50, False), ("distinct", n-50, True)):
+            v = call(prefix+"_"+label, "align_page", offset=offset, status="all", uniqueTargets=unique, **args)
+            check(v["total"] == (n if unique else total) and v["distinct"] == n
+                  and v["many"] == n and len(v["items"]) == 50, f"{prefix} {label} fan-out totals")
+            if label == "first":
+                result["fanout"][prefix].update(total=v["total"], distinct=v["distinct"])
+                check(v["items"][0]["sourceRow"] == 1, "Fan-out lost first row")
+            if label == "last":
+                check(v["items"][-1]["sourceRow"] == n, "Fan-out lost last row")
+            for item in v["items"]:
+                check(item["status"] == "many", "Expected one-to-many")
+                verify(left, n, item["sourceRow"], item["left"])
+                verify(right, n, item["targetRow"], item["right"])
+                key = 3 if customer else 6
+                check(item["left"][key] == item["right"][key], "Repeated field mismatch")
+        # A linked lookup in the same process must be independent of the active plan.
+        link = call(prefix+"_link", "search", sheetScope=[tabs[right]], limit=1,
+                    linkedCell=dict(source=tabs[left], column=tabs[left]["column"],
+                                    value="OP-00000009", matchMode="exact"))
+        check(link["total"] == 1, "Lost the linked query while a comparison was open")
+        verify(right, n, physical(9, right, n), link["items"][0]["values"])
+        call(prefix+"_drop", "align_drop", **args)

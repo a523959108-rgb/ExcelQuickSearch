@@ -589,6 +589,95 @@ mod tests {
     }
 
     #[test]
+    fn single_link_bitmap_matches_uncached_pages_and_invalidates_on_refresh() -> Fallible<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = tmp.path().join("查询.db");
+        init(&db)?;
+        let id = command(&db, "get", json!({}))?["dbId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let a = tmp.path().join("A.duckdb");
+        let b = tmp.path().join("B.duckdb");
+        fs::write(&a, b"a")?;
+        fs::write(&b, b"b")?;
+        import(&db, &id, &a, json!([["NA", "北区"]]))?;
+        let fill = |change: bool| {
+            index_split_source(
+                &db,
+                &id,
+                &b,
+                |send| {
+                    send(
+                        json!({"source":{"headers":["分区","备注","只在南区有","最后一条","空白","序号"],"total":2089}}),
+                    )?;
+                    for begin in (0..2089).step_by(128) {
+                        let chunk = (begin..(begin + 128).min(2089))
+                            .map(|i| {
+                                let north = (i % 2 == 0) != change;
+                                json!([
+                                    if north { "北区" } else { "南区" },
+                                    "北区",
+                                    if north { "" } else { "有" },
+                                    if i == 2088 { "末" } else { "" },
+                                    " ",
+                                    format!("{i:06}")
+                                ])
+                            })
+                            .collect::<Vec<_>>();
+                        send(json!({"chunk":chunk}))?;
+                    }
+                    Ok(2089)
+                },
+                |_, _| {},
+            )
+        };
+        fill(false)?;
+        let tabs = command(&db, "catalog", json!({}))?;
+        let mut request = json!({"linkedCell":{"source":tabs[0],"column":"分区","value":"北区","matchMode":"exact"},
+                              "sheetScope":[tabs[1]],"groupBy":"sheet","limit":19,"quick":true});
+        let cache = coverage::Cache::default();
+        let run = |args: &Value| -> Fallible<Value> {
+            let c = open(&db)?;
+            let got = result::run_with(&c, args, "search", None, Some(&cache))?.0;
+            let expected = result::run(&c, args, "search")?.0;
+            for field in ["items", "total", "hasMore", "groups", "sheetCounts"] {
+                assert_eq!(got[field], expected[field], "{field}");
+            }
+            Ok(got)
+        };
+        assert!(run(&request)?["total"].is_null());
+        assert!(cache.linked.lock().unwrap().is_none());
+        request["quick"] = false.into();
+        let first = run(&request)?;
+        assert_eq!(first["total"], 1045);
+        assert_eq!(first["groups"][0]["empty"], json!(["只在南区有", "空白"]));
+        assert!(cache.linked.lock().unwrap().is_some());
+        request["group"] = first["groups"][0]["key"].clone();
+        for offset in [65, 516, 1026, 1045, 1100] {
+            request["offset"] = offset.into();
+            for quick in [true, false] {
+                request["quick"] = quick.into();
+                run(&request)?;
+            }
+        }
+        request["offset"] = 0.into();
+        request["linkedCell"]["value"] = "南区".into();
+        assert_eq!(run(&request)?["total"], 1044);
+        request["linkedCell"]["value"] = "北区".into();
+        run(&request)?;
+        fill(true)?;
+        request["sheetScope"] = json!([command(&db, "catalog", json!({}))?[1]]);
+        request["group"] = Value::Null;
+        let changed = run(&request)?;
+        assert_eq!(changed["total"], 1044);
+        assert_eq!(changed["items"][0]["values"][5], "000001");
+        request["sheetScope"] = json!([]);
+        assert_eq!(run(&request)?["total"], 0);
+        Ok(())
+    }
+
+    #[test]
     fn split_source_works_on_either_side_and_only_in_query_scope() -> Res<()> {
         let tmp = tempfile::tempdir().map_err(err)?;
         let db = tmp.path().join("快速查询.db");

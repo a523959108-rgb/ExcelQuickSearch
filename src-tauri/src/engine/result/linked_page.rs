@@ -1,0 +1,267 @@
+//! Single split-block link. An exact count already visits every candidate.
+//! Retain just the accepted positions so a page change never needs to rescan
+//! millions of 100-column rows. Each page reads fresh rows (including pins)
+//! from the public view inside the same read transaction.
+use super::*;
+use std::sync::Arc;
+
+const SPARSE: usize = 512;
+const MAX_SPAN: usize = 32 * 1024 * 1024;
+
+#[derive(PartialEq, Eq)]
+struct Key {
+    revision: i64,
+    sheet: i64,
+    lo: i64,
+    hi: i64,
+    link: [u8; 32],
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ranks_across_sparse_to_dense_conversion_and_the_last_partial_word() {
+        for n in [0, 1, 63, 64, 65, SPARSE, SPARSE + 1, 1_003] {
+            let list: Vec<u32> = (0..n).map(|i| (7 * i + 2) as u32).collect();
+            let mut pos = Positions::default();
+            for i in &list {
+                pos.push(*i as usize, n * 7)
+            }
+            for offset in [0, 1, 63, 64, 512, n.saturating_sub(10), n, usize::MAX] {
+                assert_eq!(
+                    pos.page(offset, 50),
+                    list.iter()
+                        .copied()
+                        .skip(offset)
+                        .take(50)
+                        .collect::<Vec<_>>()
+                );
+            }
+            assert_eq!(pos.bits.is_empty(), n <= SPARSE);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Positions {
+    count: usize,
+    small: Vec<u32>,
+    bits: Vec<u64>,
+}
+
+impl Positions {
+    fn push(&mut self, offset: usize, span: usize) {
+        self.count += 1;
+        if self.count <= SPARSE {
+            self.small.push(offset as u32);
+            return;
+        }
+        if self.bits.is_empty() {
+            self.bits.resize(span.div_ceil(64), 0);
+            for i in self.small.drain(..).map(|v| v as usize) {
+                self.bits[i / 64] |= 1 << (i % 64);
+            }
+        }
+        self.bits[offset / 64] |= 1 << (offset % 64);
+    }
+
+    fn page(&self, mut skip: usize, limit: usize) -> Vec<u32> {
+        if skip >= self.count {
+            return Vec::new();
+        }
+        if self.bits.is_empty() {
+            return self.small.iter().skip(skip).take(limit).copied().collect();
+        }
+        let mut page = Vec::with_capacity(limit.min(self.count - skip));
+        for (index, &word) in self.bits.iter().enumerate() {
+            let n = word.count_ones() as usize;
+            if skip >= n {
+                skip -= n;
+                continue;
+            }
+            let mut left = word;
+            while left != 0 {
+                if skip > 0 {
+                    skip -= 1;
+                } else {
+                    page.push(index as u32 * 64 + left.trailing_zeros());
+                    if page.len() == limit {
+                        return page;
+                    }
+                }
+                left &= left - 1;
+            }
+        }
+        page
+    }
+}
+
+pub(in crate::engine) struct Matches {
+    key: Key,
+    rows: Positions,
+    empty: Vec<bool>,
+}
+
+pub(super) struct Page {
+    pub sample: Hit,
+    pub hits: Vec<Hit>,
+    pub empty: Vec<bool>,
+    pub count: usize,
+    pub complete: bool,
+}
+
+pub(super) struct Request<'a> {
+    pub c: &'a Connection,
+    pub a: &'a Value,
+    pub pref: &'a Value,
+    pub rev: i64,
+    pub view: &'a str,
+    pub cache: &'a coverage::Cache,
+    pub bounds: &'a SplitWindow,
+    pub terms: &'a str,
+    pub offset: usize,
+    pub limit: usize,
+    pub quick: bool,
+    pub by_source: bool,
+}
+
+impl Request<'_> {
+    pub fn run(
+        &self,
+        cell: &mut linked::LinkedCell,
+        check: &impl Fn() -> Fallible<()>,
+    ) -> Fallible<Option<Page>> {
+        let Some((sheet, flags)) = &self.bounds.single else {
+            return Ok(None);
+        };
+        let (lo, hi) = (self.bounds.lo, self.bounds.hi);
+        let span = (hi - lo + 1) as usize;
+        if span <= SPARSE || span > MAX_SPAN {
+            return Ok(None);
+        }
+        let key = Key {
+            revision: self.rev,
+            sheet: *sheet,
+            lo,
+            hi,
+            link: Sha256::digest(serde_json::to_vec(&self.a["linkedCell"])?).into(),
+        };
+        let prior = self
+            .cache
+            .linked
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().filter(|m| m.key == key).cloned());
+        if self.quick && prior.is_none() {
+            // A cold first page must not wait for an exact count or mask.
+            return Ok(None);
+        }
+
+        // In a published split snapshot, visibility and schema are constant
+        // for a sheet. Recheck them even on a cache hit. Never widen a scope.
+        let mut fetch = self.c.prepare(&format!(
+            "SELECT {FIELDS} FROM {} a WHERE a.row_id=?1 AND a.sheet_id=?2",
+            self.view
+        ))?;
+        let mut sample = {
+            let mut rs = fetch.query([lo, *sheet])?;
+            let Some(row) = rs.next()? else {
+                return Ok(None);
+            };
+            let mut h = read(row, self.by_source)?;
+            if !yes(&h.meta["splitSource"])
+                || h.schema.is_empty()
+                || !query::in_scope(&h, self.a)
+                || (h.stale && yes(&self.a["onlineOnly"]))
+                || (!text(&self.a["group"]).is_empty() && text(&self.a["group"]) != h.group)
+                || flags.len() != h.headers.len()
+                || !flags.bytes().all(|b| b == b'0' || b == b'1')
+            {
+                return Ok(None);
+            }
+            cell.accepts(&mut h, self.pref, self.a);
+            if cell.projected(row.get_ref(8)?.as_bytes()?)?.is_none() {
+                return Ok(None);
+            }
+            h
+        };
+        let cold = prior.is_none();
+        let found = if let Some(saved) = prior {
+            saved
+        } else {
+            let mut positions = Positions::default();
+            let mut empty = vec![true; sample.headers.len()];
+            // A column absent from the entire sheet is also absent here.
+            // For all other columns, inspect the accepted subset only.
+            let mut unknown: Vec<_> = flags
+                .bytes()
+                .enumerate()
+                .filter(|(_, f)| *f == b'1')
+                .map(|(i, _)| i)
+                .collect();
+            let mut stmt = self.c.prepare(
+                "SELECT r.id,r.values_json FROM rows_fts
+                 CROSS JOIN rows r ON r.id=rows_fts.rowid
+                 WHERE rows_fts MATCH ?1 AND rows_fts.rowid BETWEEN ?2 AND ?3
+                 AND r.sheet_id=?4 ORDER BY rows_fts.rowid",
+            )?;
+            let mut rs = stmt.query(params![self.terms, lo, hi, sheet])?;
+            let mut scanned = 0usize;
+            while let Some(row) = rs.next()? {
+                if scanned.is_multiple_of(256) {
+                    check()?;
+                }
+                scanned += 1;
+                let raw = row.get_ref(1)?.as_bytes()?;
+                if !cell.projected(raw)?.ok_or("联查列已更改，请刷新")? {
+                    continue;
+                }
+                let id = row.get::<_, i64>(0)?;
+                positions.push((id - lo) as usize, span);
+                if !unknown.is_empty() {
+                    replace_values(raw, &mut sample)?;
+                    unknown.retain(|&i| {
+                        empty[i] = sample.values.get(i).is_none_or(|s| s.trim().is_empty());
+                        empty[i]
+                    });
+                }
+            }
+            Arc::new(Matches {
+                key,
+                rows: positions,
+                empty,
+            })
+        };
+        check()?;
+        let mut hits = Vec::new();
+        for offset in found.rows.page(self.offset, self.limit) {
+            check()?;
+            let mut rs = fetch.query([lo + i64::from(offset), *sheet])?;
+            let Some(row) = rs.next()? else {
+                return Ok(None);
+            };
+            let mut h = read(row, self.by_source)?;
+            if !cell.accepts(&mut h, self.pref, self.a) {
+                return Ok(None);
+            }
+            hits.push(h);
+        }
+        check()?;
+        if cold && found.rows.count > SPARSE {
+            if let Ok(mut slot) = self.cache.linked.lock() {
+                *slot = Some(Arc::clone(&found));
+            }
+        }
+        let end = self.offset.saturating_add(self.limit);
+        let complete = !self.quick || found.rows.count <= end;
+        Ok(Some(Page {
+            hits,
+            sample,
+            complete,
+            empty: found.empty.clone(),
+            count: if complete { found.rows.count } else { end },
+        }))
+    }
+}

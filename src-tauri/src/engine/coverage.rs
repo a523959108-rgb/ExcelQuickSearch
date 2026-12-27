@@ -1,5 +1,5 @@
-//! Whole-sheet browsing only. Keep positional non-blank flags in the unlocked
-//! library's pool. No paths, headers, cell values or row sets are retained.
+//! Positional non-blank flags and one bounded linked-result bitmap in the
+//! unlocked library's pool. No paths, headers or cell values are retained.
 use super::Fallible;
 use std::{
     collections::VecDeque,
@@ -23,6 +23,7 @@ type Entry = (Key, Arc<[bool]>);
 #[derive(Default)]
 pub(crate) struct Cache {
     entries: Mutex<VecDeque<Entry>>,
+    pub(super) linked: Mutex<Option<Arc<super::result::linked_page::Matches>>>,
     #[cfg(test)]
     pub(super) hits: std::sync::atomic::AtomicUsize,
 }

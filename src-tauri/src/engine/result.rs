@@ -5,6 +5,7 @@ mod browse;
 mod column_filter;
 mod layout;
 mod linked;
+pub(super) mod linked_page;
 #[cfg(test)]
 mod scan_tests;
 mod source_filter;
@@ -585,17 +586,22 @@ fn split_columns(s: &str) -> Option<&str> {
 // *after* FTS enumeration. A common value such as 北区 could otherwise make
 // opening B read millions of candidates belonging only to A. A missing or
 // old envelope disables pruning. Keep all original predicates in the scan.
+struct SplitWindow {
+    lo: i64,
+    hi: i64,
+    single: Option<(i64, String)>,
+}
 fn fts_window(
     c: &Connection,
     clauses: &[String],
     params: &[String],
-) -> Fallible<Option<(i64, i64)>> {
+) -> Fallible<Option<SplitWindow>> {
     if clauses.is_empty() {
         return Ok(None);
     }
     let scope = clauses.join(" AND ");
     let sql = format!(
-        "SELECT a.path_key,a.fingerprint FROM
+        "SELECT a.path_key,a.fingerprint,a.sheet_id FROM
           (SELECT f.id file_id,f.path_key,v.fingerprint,s.id sheet_id,s.sheet_name,s.block_key
            FROM files f JOIN file_versions v ON v.id=f.active_version_id
            JOIN sheets s ON s.version_id=v.id) a
@@ -603,7 +609,11 @@ fn fts_window(
     );
     let mut stmt = c.prepare(&sql)?;
     let mut blocks = stmt.query(rusqlite::params_from_iter(params))?;
-    let mut bounds = (i64::MAX, 0);
+    let mut bounds = SplitWindow {
+        lo: i64::MAX,
+        hi: 0,
+        single: None,
+    };
     while let Some(row) = blocks.next()? {
         if !row.get_ref(0)?.as_str()?.starts_with("eqs:split:") {
             return Ok(None);
@@ -616,7 +626,7 @@ fn fts_window(
             return Ok(None);
         };
         let mut parts = data.splitn(3, ':');
-        let (Some(lo), Some(hi), Some(_)) = (
+        let (Some(lo), Some(hi), Some(flags)) = (
             parts.next().and_then(|s| s.parse::<i64>().ok()),
             parts.next().and_then(|s| s.parse::<i64>().ok()),
             parts.next(),
@@ -626,10 +636,15 @@ fn fts_window(
         if lo <= 0 || hi < lo {
             return Ok(None);
         }
-        bounds.0 = bounds.0.min(lo);
-        bounds.1 = bounds.1.max(hi);
+        bounds.single = if bounds.hi == 0 {
+            Some((row.get(2)?, flags.to_owned()))
+        } else {
+            None
+        };
+        bounds.lo = bounds.lo.min(lo);
+        bounds.hi = bounds.hi.max(hi);
     }
-    Ok(Some(bounds))
+    Ok((bounds.hi > 0).then_some(bounds))
 }
 
 fn sheet_scope_sql(sheet_id: &str) -> String {
@@ -862,12 +877,15 @@ pub(super) fn run_with(
             params.push(group.to_owned());
         }
     }
-    if fts {
-        if let Some((lo, hi)) = fts_window(c, &restrictions[1..], &params[1..])? {
-            restrictions
-                .push("rows_fts.rowid BETWEEN CAST(? AS INTEGER) AND CAST(? AS INTEGER)".into());
-            params.extend([lo.to_string(), hi.to_string()]);
-        }
+    let envelope = if fts {
+        fts_window(c, &restrictions[1..], &params[1..])?
+    } else {
+        None
+    };
+    if let Some(bounds) = &envelope {
+        restrictions
+            .push("rows_fts.rowid BETWEEN CAST(? AS INTEGER) AND CAST(? AS INTEGER)".into());
+        params.extend([bounds.lo.to_string(), bounds.hi.to_string()]);
     }
     let ids = list(&a["selection"]["ids"]);
     let by_id = !planned
@@ -963,8 +981,43 @@ pub(super) fn run_with(
     let mut lookup = planned
         .then(|| c.prepare(&format!("SELECT {FIELDS} FROM {view} a WHERE a.row_id=?1")))
         .transpose()?;
+    let mut ready_page = if browsing && op == "search" && !simple_union {
+        match (&mut linked, coverage, &envelope) {
+            (Some(cell), Some(cache), Some(bounds)) if bounds.single.is_some() => {
+                linked_page::Request {
+                    c,
+                    a,
+                    rev,
+                    pref: &pref,
+                    view,
+                    cache,
+                    bounds,
+                    terms: &params[0],
+                    offset,
+                    limit,
+                    quick,
+                    by_source,
+                }
+                .run(cell, &ensure_current)?
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
     loop {
         ensure_current()?;
+        if let Some(page) = ready_page.take() {
+            count = page.count;
+            complete = page.complete;
+            hits = page.hits;
+            if count > 0 {
+                count_sheet(&page.sample, count);
+                groups.observe(&page.sample, by_source, count);
+                groups.groups[0].1 = page.empty;
+            }
+            break;
+        }
         if let Some(reader) = &mut blocks {
             let Some(block) = rows.next()? else { break };
             if let Some((sample, len)) =

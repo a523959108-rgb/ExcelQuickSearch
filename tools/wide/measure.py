@@ -13,7 +13,7 @@ from time import monotonic
 
 import psutil
 
-from checks import query, align, check
+from checks import query, align, check, repeated
 
 
 def size(path):
@@ -55,6 +55,8 @@ def client(opts, result):
     env = dict(os.environ, TMP=str(opts.root), TEMP=str(opts.root), TMPDIR=str(opts.root))
     with subprocess.Popen([opts.engine, opts.root], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env) as p:
         try:
+            engine = psutil.Process(p.pid)
+
             def read(label):
                 line = p.stdout.readline()
                 if not line:
@@ -63,6 +65,13 @@ def client(opts, result):
                 elapsed = record["elapsedUs"]/1000
                 result["ms"][label] = elapsed
                 if "_link_" not in label:
+                    mem = engine.memory_info()
+                    cpu = engine.cpu_times()
+                    io = engine.io_counters() if hasattr(engine, "io_counters") else None
+                    result.setdefault("afterCall", {})[label] = dict(
+                        rss=mem.rss, peakWS=getattr(mem, "peak_wset", 0),
+                        private=getattr(mem, "private", 0), cpuSec=round(cpu.user+cpu.system, 4),
+                        readBytes=getattr(io, "read_bytes", None))
                     print(f"{label} ms={elapsed}", flush=True)
                 return record.get("data")
 
@@ -116,7 +125,9 @@ def run(opts, result):
                 check(v["total"] == (1 if q else n) and len(v["rows"][0]) == 100, "Bad split lookup")
     else:
         with client(opts, result) as call:
-            if stage in ("single", "lookup"):
+            if stage == "repeat":
+                repeated(call, n, result)
+            elif stage in ("single", "lookup"):
                 query(call, n, result, stage == "lookup", opts.extended)
             else:
                 align(call, n, result, stage[:2], not opts.first_only, stage.endswith("tail"))
@@ -125,7 +136,7 @@ def run(opts, result):
 if __name__ == "__main__":
     cmd = argparse.ArgumentParser(description=__doc__)
     cmd.add_argument("stage", choices=["seedA", "seedB", "ingestA", "ingestB", "single",
-                                      "warehouse", "lookup", "AB", "BA", "ABtail", "BAtail"])
+                                      "warehouse", "lookup", "AB", "BA", "ABtail", "BAtail", "repeat"])
     cmd.add_argument("--rows", type=int, default=100_000)
     cmd.add_argument("--engine", type=Path, default=Path("src-tauri/target/release/examples/wide"))
     cmd.add_argument("--root", type=Path, required=True)
@@ -157,5 +168,5 @@ if __name__ == "__main__":
         result["remainingWalBytes"] = size(opts.root/"wide.db-wal")
         result["freeBytes"] = shutil.disk_usage(opts.root).free
         (opts.report/f"{opts.stage}.json").write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
-        print({k: v for k, v in result.items() if k != "ms"}, flush=True)
+        print({k: v for k, v in result.items() if k not in ("ms", "afterCall")}, flush=True)
 

@@ -121,10 +121,11 @@ def display_columns(store):
     # numbers come from the original splitter's columns_catalog INTEGER keys.
     ids = dict(store.db.execute("SELECT field_key,id FROM columns_catalog").fetchall())
     def display(col):
-        # Render stored amounts at full precision, omitting only the fixed
-        # DECIMAL scale padding. Search the same spelling that users can copy.
-        return (f"CASE WHEN union_tag({col})='m' AND contains({col}::VARCHAR,'.') THEN "
-                f"rtrim(rtrim({col}::VARCHAR,'0'),'.') ELSE {col}::VARCHAR END")
+        # Fast paths for text / BIGINT. m is always DECIMAL(38,12): strip
+        # fractional padding up to the dot, never zeros from the integer.
+        # Preserve DuckDB's display of booleans, doubles and typed NULLs.
+        return (f"coalesce({col}.s,{col}.i::VARCHAR,"
+                f"rtrim(rtrim({col}.m::VARCHAR,'0'),'.'),{col}::VARCHAR,'')")
 
     return {label: display(f"f{int(ids[key])}") for label, (_, key) in fields.items()}
 
@@ -169,17 +170,18 @@ def query_source(store, event, emit):
     emit(header)
     cancelled(event)
 
-    # A streaming relation avoids materialising an entire result in Python.
-    # Bound both the number of rows and the encoded UTF-8 size of each frame.
+    # Serialize the string vector once, in DuckDB. Fetching one Python object
+    # per cell and encoding it again costs a billion conversions on a 100x10M
+    # sheet. Keep the *original* width for the sort budget, not one JSON column.
     cols = ",".join(columns.values())
-    query = f"SELECT {cols},source_id,source_row FROM details"
+    query = f"SELECT to_json(list_value({cols})),source_id,source_row FROM details"
     prefix, suffix = b'{"chunk":[', b']}\n'
     budget = SOURCE_BYTES - len(prefix) - len(suffix)
     chunk = []
     size = count = 0
     for row in ordered_rows(store.db, query, [], len(columns), total, lambda: cancelled(event)):
         cancelled(event)
-        data = encode(display_row(row))
+        data = row[0].encode("utf-8")
         if len(data) > budget:
             raise ValueError(f"拆分库第 {count + 1} 条明细过长，无法加载为查询数据源。")
         if chunk and (len(chunk) == 256 or size + 1 + len(data) > budget):

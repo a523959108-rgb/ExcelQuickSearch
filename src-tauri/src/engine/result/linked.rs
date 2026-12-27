@@ -657,10 +657,17 @@ impl LinkedCell {
         {
             return Ok(None);
         }
+        self.projected(row.get_ref(8)?.as_bytes()?)
+    }
+
+    pub(super) fn projected(&self, raw: &[u8]) -> Fallible<Option<bool>> {
         let (Some(p), [(_, part)]) = (&self.projection, self.targets.as_slice()) else {
             return Ok(None);
         };
-        let (ok, _) = p.read(row.get_ref(8)?.as_bytes()?, &|value| {
+        let (ok, _) = p.read(raw, &|value| {
+            if matches!(part, Part::Whole) && value.trim() == self.value {
+                return true;
+            }
             let actual = normalized(value);
             let key = part.extract(&actual);
             if self.exact {

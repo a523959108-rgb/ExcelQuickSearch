@@ -255,6 +255,41 @@ class SplitWorkerTests(unittest.TestCase):
         self.assertIsNone(event.store)
         self.assertEqual(Path(self.db).read_bytes(), before)
 
+    def test_wide_json_pipe_and_lookup_agree_across_ordering_bands(self):
+        from core import sheet_columns
+        from ordered import row_budget
+        from warehouse import CELL
+
+        headers = ["编号", "金额", "备注", "开关", "折扣"] + [f"列{i}" for i in range(6, 101)]
+        n = row_budget(100) + 19
+        special = '引号"、反斜杠\\、换行\r\n制表\t符与中文🚆'
+        with closing(Warehouse(self.db)) as store, store.transaction():
+            store.prepare_columns([sheet_columns(headers)], None)
+            store.db.execute("INSERT INTO sources VALUES (1,'test','A','B','test',?)", [n])
+            # Interleave every UNION member and NULL, including typed NULL
+            # and the literal text 'NULL'. Preserve exact order, not storage order.
+            store.db.execute(f"""
+                INSERT INTO details (source_id,source_row,f0,f1,f2,f3,f4,f99)
+                SELECT 1,i+2,union_value(s:=lpad(i::VARCHAR,8,'0'))::{CELL},
+                   union_value(m:=('-12345678901234567890123456.123456789010')::DECIMAL(38,12))::{CELL},
+                   CASE i%4 WHEN 0 THEN union_value(s:=?::VARCHAR)::{CELL}
+                            WHEN 1 THEN union_value(s:='NULL')::{CELL}
+                            WHEN 2 THEN union_value(i:=NULL::BIGINT)::{CELL} END,
+                   union_value(b:=i%2=0)::{CELL},union_value(n:=0.125::DOUBLE)::{CELL},
+                   union_value(i:=(9223372036854775807-i)::BIGINT)::{CELL}
+                FROM range(?) t(i) ORDER BY i DESC
+            """, [special, n])
+            store.publish("test", None)
+        names, rows = self.read_source()
+        self.assertEqual(names, headers)
+        self.assertEqual(len(rows), n)
+        for i, row in enumerate(rows):
+            self.assertEqual(row, [f"{i:08}", "-12345678901234567890123456.12345678901",
+                                   [special, "NULL", "NULL", ""][i % 4],
+                                   "true" if i % 2 == 0 else "false", "0.125"] +
+                             [""] * 94 + [str(9223372036854775807 - i)])
+        self.assertEqual(dispatch("lookup", dict(self.query, offset=n-24))["rows"], rows[-24:])
+
     def test_query_source_rejects_invalid_empty_missing_and_extra_arguments(self):
         db = Path(self.db)
         frames = []
