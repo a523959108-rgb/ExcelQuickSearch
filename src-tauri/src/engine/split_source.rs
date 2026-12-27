@@ -1,6 +1,7 @@
 //! A split source is a read-only, manually refreshed snapshot. Only the query
 //! database is opened here. The splitter owns authorization and the DuckDB reader.
 use super::*;
+mod full_text;
 
 pub(super) const PREFIX: &str = "eqs:split:";
 pub(super) const READ_ONLY: &str = "拆分库是只读数据源，请通过「刷新拆分库」更新快照";
@@ -66,6 +67,8 @@ pub(super) fn detach(tx: &rusqlite::Transaction<'_>, workspace: i64) -> Fallible
 // FTS tombstones in one WAL transaction. Only drain an unpublished version,
 // rechecking ownership under the write lock on each pass.
 pub(super) fn discard(c: &Connection, version: i64) -> Fallible<()> {
+    let mut first = true;
+    let mut drain = full_text::Drain::Normal;
     loop {
         let tx = begin(c)?;
         let owner: Option<i64> = tx.query_row(
@@ -74,11 +77,18 @@ pub(super) fn discard(c: &Connection, version: i64) -> Fallible<()> {
             [version], |r| r.get(0),
         ).optional()?;
         let Some(file) = owner else { return Ok(()) };
-        let removed = tx.execute(
-            "DELETE FROM rows WHERE id IN (SELECT r.id FROM sheets s JOIN rows r ON r.sheet_id=s.id
-             WHERE s.version_id=?1 LIMIT ?2)",
-            params![version, BATCH_ROWS],
-        )?;
+        if first
+            && crate::database::compact_index(&tx)?
+            && tx.query_row(
+                "SELECT path_key GLOB 'eqs:split:*' FROM files WHERE id=?1",
+                [file],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            drain = full_text::retire(&tx, version)?;
+        }
+        first = false;
+        let removed = drain.batch(&tx, version)?;
         if removed < BATCH_ROWS {
             tx.execute("DELETE FROM file_versions WHERE id=?1", [version])?;
             tx.execute(
@@ -108,6 +118,7 @@ pub(super) fn recover(c: &Connection) -> Fallible<()> {
 
 struct Writer<'a> {
     c: &'a Connection,
+    replacement: Option<&'a str>,
     task: u64,
     version: i64,
     sheet: Option<i64>,
@@ -173,7 +184,8 @@ impl Writer<'_> {
                         )
                     })
                     .collect();
-                self.written += write_chunk(self.c, sheet, &[], &mut buffer, self.task)?;
+                self.written +=
+                    write_chunk(self.c, sheet, &[], &mut buffer, self.task, self.replacement)?;
             }
             _ => return Err(INVALID.into()),
         }
@@ -228,7 +240,9 @@ pub fn index_split_source(
         let version = tx.last_insert_rowid();
         let mut staged = false;
         let job = (|| -> Fallible<Stats> {
-            let mut writer = Writer { c: &c, task, version, sheet: None, width: 0, total: 0, written: 0, bytes: 0, present: vec![], pending: vec![] };
+            let replacement = full_text::Replacement::start(&tx, old, version)?;
+            let mut writer = Writer { c: &c, task, version, sheet: None, width: 0, total: 0, written: 0, bytes: 0, present: vec![], pending: vec![],
+                replacement: replacement.as_ref().map(|r| r.target()) };
             let mut start = 0;
             // Take/replace the transaction on batch boundaries. An error drops
             // the pending tail before we reclaim any previously committed pages.
@@ -263,6 +277,9 @@ pub fn index_split_source(
             let bits: String = writer.present.iter().map(|&v| if v { '1' } else { '0' }).collect();
             tx.execute("UPDATE file_versions SET fingerprint=?1 WHERE id=?2 AND state='staging'",
                        params![format!("split-columns-v1:{bits}"),version])?;
+            if let Some(index) = replacement {
+                index.publish(&tx, count)?;
+            }
             publish_version(&tx, file, old, version, stamp)?;
             if tx.execute(
                 "UPDATE workspaces SET enabled=1,root_path=?2,state='online',last_scan_ms=?3,error_msg=NULL
@@ -420,6 +437,135 @@ mod tests {
             0
         );
         assert_eq!(fs::read(source)?, b"original");
+        Ok(())
+    }
+
+    #[test]
+    fn large_replacement_rolls_back_recovers_and_preserves_independent_sources() -> Fallible<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = tmp.path().join("日更.db");
+        crate::database::unlock(&db, "encrypted daily data".into());
+        init(&db)?;
+        let id = command(&db, "get", json!({}))?["dbId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let root = tmp.path().join("临时");
+        fs::create_dir(&root)?;
+        let csv = root.join("客户.csv");
+        fs::write(&csv, "机会点编码,名称\nTEMP01,临时甲\nTEMP02,临时乙\n")?;
+        sync(&db, Some(&root), |_, _, _| {})?;
+        let second = tmp.path().join("其他.duckdb");
+        fs::write(&second, b"also read-only")?;
+        let other = import(&db, &id, &second, json!([["OTHER01", "另一库"]]))?
+            .roots
+            .into_iter()
+            .find(|r| r.split_source)
+            .unwrap()
+            .id;
+        let source = tmp.path().join("日更.duckdb");
+        fs::write(&source, b"read-only")?;
+        let n = full_text::MIN_BULK;
+        let load = |last: &str| {
+            index_split_source(
+                &db,
+                &id,
+                &source,
+                |send| {
+                    send(json!({"source":{"headers":["编号","名称"],"total":n+1}}))?;
+                    let chunk = json!({"chunk":vec![["编号","客户"];256]});
+                    for _ in 0..n / 256 {
+                        send(chunk.clone())?;
+                    }
+                    send(json!({"chunk":[[last,"尾行"]]}))?;
+                    Ok(n + 1)
+                },
+                |_, _| {},
+            )
+        };
+        let hit = |q: &str| -> Fallible<u64> {
+            Ok(command(&db, "search", json!({"query":q}))?["total"]
+                .as_u64()
+                .unwrap())
+        };
+        let shadows = || -> Fallible<i64> {
+            Ok(open(&db)?.query_row(
+                "SELECT count(*) FROM sqlite_schema WHERE name GLOB 'eqs_split_fts_*'",
+                [],
+                |r| r.get(0),
+            )?)
+        };
+        let stats = load("OLD999")?;
+        let wid = stats
+            .roots
+            .iter()
+            .find(|r| r.split_source && r.id != other)
+            .unwrap()
+            .id;
+        let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            index_split_source(
+                &db,
+                &id,
+                &source,
+                |send| {
+                    windows(send)?;
+                    panic!("forced exit after committing a private FTS window")
+                },
+                |_, _| {},
+            )
+        }));
+        assert!(crashed.is_err());
+        assert!(shadows()? > 0);
+        assert_eq!(hit("OLD999")?, 1);
+        assert_eq!(hit("新快照")?, 0);
+        crate::database::lock(&db);
+        crate::database::unlock(&db, "encrypted daily data".into());
+        init(&db)?;
+        assert_eq!(shadows()?, 0);
+        counts(&db, n + 4)?;
+        // Reject the publication *after* the index has been renamed.
+        open(&db)?.execute_batch(
+            "CREATE TRIGGER stop_publication BEFORE UPDATE OF state ON file_versions
+            WHEN NEW.state='ready' BEGIN SELECT RAISE(ABORT,'fail publication'); END;",
+        )?;
+        let failed = import(&db, &id, &source, json!([["FAIL999", "不要发布"]]));
+        open(&db)?.execute_batch("DROP TRIGGER stop_publication")?;
+        assert!(
+            matches!(failed,Err(ref e) if e.contains("fail publication")),
+            "{failed:?}"
+        );
+        assert_eq!(shadows()?, 0);
+        assert_eq!(hit("OLD999")?, 1);
+        assert_eq!(hit("FAIL999")?, 0);
+        // Disabled sources must remain indexed through swaps and removals.
+        open(&db)?.execute("UPDATE workspaces SET enabled=0 WHERE id=?1", [other])?;
+        load("NEW999")?;
+        crate::database::lock(&db);
+        crate::database::unlock(&db, "encrypted daily data".into());
+        init(&db)?;
+        assert_eq!(shadows()?, 0);
+        assert_eq!(hit("OLD999")?, 0);
+        assert_eq!(hit("NEW999")?, 1);
+        assert_eq!(hit("TEMP02")?, 1);
+        counts(&db, n + 4)?;
+        remove(&db, wid)?;
+        init(&db)?;
+        counts(&db, 3)?;
+        open(&db)?.execute("UPDATE workspaces SET enabled=1 WHERE id=?1", [other])?;
+        assert_eq!(hit("OTHER01")?, 1);
+        assert_eq!(hit("TEMP01")?, 1);
+        assert_eq!(hit("NEW999")?, 0);
+        fs::write(&csv, "机会点编码,名称\nTEMP12345,新客户\n")?;
+        sync(&db, None, |_, _, _| {})?;
+        assert_eq!(hit("TEMP02")?, 0);
+        assert_eq!(hit("TEMP12345")?, 1);
+        counts(&db, 2)?;
+        assert_eq!(fs::read(source)?, b"read-only");
+        open(&db)?.execute(
+            "INSERT INTO rows_fts(rows_fts,rank) VALUES('integrity-check',1)",
+            [],
+        )?;
+        crate::database::lock(&db);
         Ok(())
     }
 

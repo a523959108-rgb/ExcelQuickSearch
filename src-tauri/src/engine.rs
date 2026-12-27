@@ -430,7 +430,7 @@ fn ingest(
                     }
                     buffer.push((row, values, meta));
                 }
-                written += write_chunk(c, sheet, &key_indices, &mut buffer, task)?;
+                written += write_chunk(c, sheet, &key_indices, &mut buffer, task, None)?;
                 if initial || written - last_log >= 10000 {
                     crate::diagnostics::progress(id, written);
                     last_log = written;
@@ -499,6 +499,7 @@ fn write_chunk(
     keys: &[usize],
     buffer: &mut Vec<(u32, Vec<String>, Value)>,
     task: u64,
+    replacement: Option<&str>,
 ) -> Fallible<usize> {
     if buffer.is_empty() {
         return Ok(0);
@@ -548,9 +549,15 @@ fn write_chunk(
         let mut insert=c.prepare("INSERT INTO rows(sheet_id,excel_row_num,values_json,cell_meta_json,row_digest,tokens,business_key) VALUES(?1,?2,?3,?4,?5,?6,?7)")?;
         // Legacy libraries let rows_ai index the stored token string. In the
         // compact format insert it only into FTS, in this same transaction.
-        let mut fts = crate::database::compact_index(c)?
-            .then(|| c.prepare("INSERT INTO rows_fts(rowid,tokens) VALUES(?1,?2)"))
-            .transpose()?;
+        let mut fts = if let Some(table) = replacement {
+            // Generated only from the numeric staging version, never a path
+            // or a name supplied by the workbook.
+            Some(c.prepare(&format!("INSERT INTO {table}(rowid,tokens) VALUES(?1,?2)"))?)
+        } else if crate::database::compact_index(c)? {
+            Some(c.prepare("INSERT INTO rows_fts(rowid,tokens) VALUES(?1,?2)")?)
+        } else {
+            None
+        };
         for (row, data, meta, digest, tokens, key) in ready {
             let stored = if fts.is_some() { "" } else { tokens.as_str() };
             let id = insert.insert(params![sheet, row, data, meta, digest, stored, key])?;
