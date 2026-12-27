@@ -166,6 +166,32 @@ fn available(c: &Connection, count: usize) -> Fallible<bool> {
             [], |r| r.get::<_,bool>(0))?)
 }
 impl Dictionary {
+    // A positive witness only. A non-match here says nothing about other
+    // columns (including those dropped at the distinct-value limit).
+    pub fn containing(
+        c: &Connection,
+        sheet: i64,
+        count: usize,
+        word: &str,
+    ) -> Fallible<Option<Self>> {
+        if !available(c, count)? {
+            return Ok(None);
+        }
+        let mut cols = c.prepare_cached(
+            "SELECT col FROM split_facets_v1
+             WHERE sheet_id=?1 AND col>=0 AND part=0 ORDER BY col LIMIT ?2",
+        )?;
+        let mut rows = cols.query(params![sheet, MAX_COLUMNS])?;
+        while let Some(row) = rows.next()? {
+            if let Some(dict) = Self::open(c, sheet, row.get(0)?, count)? {
+                if dict.labels.iter().any(|s| s.contains(word)) {
+                    return Ok(Some(dict));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     pub fn open(c: &Connection, sheet: i64, column: usize, count: usize) -> Fallible<Option<Self>> {
         if !available(c, count)? {
             return Ok(None);

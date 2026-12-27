@@ -621,7 +621,11 @@ mod tests {
                                 json!([
                                     if north { "北区" } else { "南区" },
                                     (["a", "Ａ", " A ", "B", ""][i % 5]),
-                                    format!("客户{i:05}"),
+                                    if i == 8197 {
+                                        "客户08197北区".to_owned()
+                                    } else {
+                                        format!("客户{i:05}")
+                                    },
                                     if i % 4 == 1 { "USD" } else { "CNY" },
                                     if north { "" } else { "仅南区" },
                                     ""
@@ -677,6 +681,16 @@ mod tests {
         run("search", json!({"sourceFilters":[level]}))?;
         run("search", json!({"query":"层级:a","offset":4000}))?;
         run("search", json!({"query":"分区:北区","limit":50}))?;
+        // A matching high-cardinality field in a 南区 row must survive even
+        // if the region dictionary proves the other 4,100 matches.
+        assert_eq!(
+            run("search", json!({"query":"北区","offset":4098,"limit":8}))?["total"],
+            4101
+        );
+        assert_eq!(
+            run("search", json!({"query":"北区","sourceFilters":[south]}))?["total"],
+            1
+        );
         for word in ["客户", "层级:a", "分区:南区", "客户:户006", "币种:USD"] {
             for off in [0, 1_997] {
                 run(

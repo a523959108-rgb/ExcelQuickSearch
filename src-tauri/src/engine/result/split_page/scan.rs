@@ -80,6 +80,69 @@ impl Presence {
 }
 
 impl Request<'_> {
+    // Most hits for a common name such as 北区 can be proved from a
+    // low-cardinality column. Never assume this is the only such column.
+    // Verify all other FTS candidates against the original cells. If those
+    // are numerous, keep the old streaming path and leave the mask intact.
+    fn prove_han(
+        &self,
+        sheet: i64,
+        span: usize,
+        mask: &mut Mask,
+        test: &Test<'_>,
+        check: &impl Fn() -> Fallible<()>,
+    ) -> Fallible<bool> {
+        let (Test::Han(word), Some(terms)) = (test, self.terms) else {
+            return Ok(false);
+        };
+        let c = self.c;
+        let Some(dict) = Dictionary::containing(c, sheet, span, word)? else {
+            return Ok(false);
+        };
+        let mut proven = Mask::default();
+        proven.intersect(c, span, &dict, |s| s.contains(*word), check)?;
+        for (bits, allowed) in proven.0.iter_mut().zip(&mask.0) {
+            *bits &= allowed;
+        }
+        let (lo, hi) = (self.bounds.lo, self.bounds.hi);
+        let mut st = c.prepare(
+            "SELECT rowid FROM rows_fts WHERE rows_fts MATCH ?1
+             AND rowid BETWEEN ?2 AND ?3 ORDER BY rowid",
+        )?;
+        let mut rs = st.query(params![terms, lo, hi])?;
+        let mut extra = Vec::new();
+        let mut scanned = 0_usize;
+        while let Some(row) = rs.next()? {
+            if scanned.is_multiple_of(4096) {
+                check()?
+            }
+            scanned += 1;
+            let i = (row.get::<_, i64>(0)? - lo) as usize;
+            if mask.accepts(i) && !proven.accepts(i) {
+                if extra.len() == 8192 {
+                    return Ok(false);
+                }
+                extra.push(i);
+            }
+        }
+        let mut fetch =
+            c.prepare_cached("SELECT values_json FROM rows WHERE id=?1 AND sheet_id=?2")?;
+        for (n, i) in extra.into_iter().enumerate() {
+            if n.is_multiple_of(256) {
+                check()?
+            }
+            let mut rows = fetch.query(params![lo + i as i64, sheet])?;
+            let Some(row) = rows.next()? else {
+                return Ok(false);
+            };
+            if test.passes(row.get_ref(0)?.as_bytes()?)? {
+                proven.0[i / 64] |= 1u64 << (i % 64);
+            }
+        }
+        *mask = proven;
+        Ok(true)
+    }
+
     pub(super) fn collect(
         &self,
         sample: &mut Hit,
@@ -115,6 +178,9 @@ impl Request<'_> {
                     .intersect(c, span, &dict, |s| test.matches(s), check)?;
                 indexed = true;
             }
+        }
+        if !indexed && plan.indexed() && choices.is_none() {
+            indexed = self.prove_han(*sheet, span, &mut plan.mask, test, check)?;
         }
         let mut positions = Positions::default();
         let mut presence = Presence::new(flags);
