@@ -17,6 +17,7 @@ from pathlib import Path
 
 import duckdb
 import core
+from ordered import detail_page, ordered_rows
 from warehouse import WIDE_EXPORT_COLUMNS, Warehouse, cancelled, file_revision
 from compact import copy_to_compact, verify_compact
 
@@ -132,7 +133,7 @@ def display_row(row):
     return ["" if v is None else str(v) for v in row]
 
 
-def lookup(store, args):
+def lookup(store, args, event=None):
     columns = display_columns(store)
     if not columns:
         return dict(fields=[], rows=[], total=0)
@@ -150,9 +151,8 @@ def lookup(store, args):
     rows = []
     if total > args["offset"]:
         cols = ",".join(columns.values())
-        query = f"""SELECT {cols} FROM details {conditions}
-                    ORDER BY source_id,source_row LIMIT {args['limit']} OFFSET {args['offset']}"""
-        records = store.db.execute(query, params).fetchall()
+        records = detail_page(store.db, cols, conditions, params, args["offset"], args["limit"],
+                              lambda: cancelled(event))
         rows = [display_row(row) for row in records]
     return dict(fields=list(columns), rows=rows, total=total)
 
@@ -172,16 +172,13 @@ def query_source(store, event, emit):
     # A streaming relation avoids materialising an entire result in Python.
     # Bound both the number of rows and the encoded UTF-8 size of each frame.
     cols = ",".join(columns.values())
-    records = store.db.sql(f"SELECT {cols} FROM details ORDER BY source_id,source_row")
+    query = f"SELECT {cols},source_id,source_row FROM details"
     prefix, suffix = b'{"chunk":[', b']}\n'
     budget = SOURCE_BYTES - len(prefix) - len(suffix)
     chunk = []
     size = count = 0
-    while True:
+    for row in ordered_rows(store.db, query, [], len(columns), total, lambda: cancelled(event)):
         cancelled(event)
-        row = records.fetchone()
-        if row is None:
-            break
         data = encode(display_row(row))
         if len(data) > budget:
             raise ValueError(f"拆分库第 {count + 1} 条明细过长，无法加载为查询数据源。")
@@ -336,7 +333,9 @@ def plan(store, op, args, progress, event):
     query, params, _ = store.export_query(*options, today, grouped=True)
     groups = store.db.execute(
         f"""SELECT folder,area,customer_name,n,sum(n) OVER (),
-                   sum((n-1)//{core.MAX_DATA_ROWS}+1) OVER ()
+                   sum((n-1)//{core.MAX_DATA_ROWS}+1) OVER (),
+                   count(*) OVER (), max(n) OVER (),
+                   count(*) FILTER (WHERE n>{core.MAX_DATA_ROWS}) OVER ()
             FROM ({query}) ORDER BY folder,area,customer_name LIMIT 100""", params
     ).fetchall()
     # A generated label gains asterisks only when a real header has taken
@@ -358,7 +357,9 @@ def plan(store, op, args, progress, event):
                 conflicts.append(dict(source=source, label=label, alias=alias))
                 break
     return dict(rows=groups[0][4] if groups else 0, files=groups[0][5] if groups else 0,
-                groups=[dict(date=d, region=r, customer=c, rows=n) for d, r, c, n, _, _ in groups],
+                groupCount=groups[0][6] if groups else 0, largestGroupRows=groups[0][7] if groups else 0,
+                multipartGroups=groups[0][8] if groups else 0, maxDataRows=core.MAX_DATA_ROWS,
+                groups=[dict(date=d, region=r, customer=c, rows=n) for d, r, c, n, *_ in groups],
                 conflicts=conflicts, stamp=stamp)
 
 
@@ -392,6 +393,12 @@ def import_budget_mib(available):
 
 
 def configure_job(db, op, progress):
+    if op in {"query_source", "preview", "export", "lookup"}:
+        budget = min(1024, import_budget_mib(available_memory_mib()))
+        db.execute(f"SET memory_limit='{budget}MiB'")
+        if op in {"lookup", "query_source"}:
+            db.execute("SET threads=1")
+        return
     if op not in EXCEL_JOBS and op not in {"migrate", "compact_copy"}:
         db.execute("SET memory_limit='1GiB'")
         return
@@ -446,7 +453,7 @@ def dispatch(op, args, progress=lambda message: None, event=None, *, emit=None):
         create(db)
     readonly = op not in {"import", "import_checked", "migrate", "checkpoint"}
     scratch = (tempfile.TemporaryDirectory(prefix="eqs-source-")
-               if op in {"query_source", "import_preview", "export"} else nullcontext())
+               if op in {"query_source", "import_preview", "export", "lookup", "preview"} else nullcontext())
     with scratch as tmp, closing(Warehouse(db, read_only=readonly, must_exist=True, read_temp=tmp)) as store:
         configure_job(store.db, op, progress)
         if event is not None:
@@ -454,7 +461,7 @@ def dispatch(op, args, progress=lambda message: None, event=None, *, emit=None):
         try:
             cancelled(event)
             if op == "lookup":
-                return lookup(store, args)
+                return lookup(store, args, event)
             if op == "query_source":
                 return query_source(store, event, emit or write_line)
             if op in {"preview", "export"}:

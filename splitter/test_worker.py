@@ -324,11 +324,14 @@ class SplitWorkerTests(unittest.TestCase):
             preview = dispatch("preview", self.plan)
             self.assertEqual(len(preview["groups"]), 100)
             self.assertEqual((preview["rows"], preview["files"]), (210, 210))
+            self.assertEqual((preview["groupCount"], preview["largestGroupRows"],
+                              preview["multipartGroups"], preview["maxDataRows"]), (105, 2, 105, 1))
             self.assertEqual(preview["groups"][0]["rows"], 2)
             selected = dict(self.plan, names=["A001"])
             preview = dispatch("preview", selected)
             result = dispatch("export", dict(selected, stamp=preview["stamp"]))
             self.assertEqual(preview["files"], 2)
+            self.assertEqual((preview["groupCount"], preview["multipartGroups"]), (1, 1))
             self.assertEqual(result["files"], 2)
 
     def test_migration_allows_old_splitter_only(self):

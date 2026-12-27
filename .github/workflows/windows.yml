@@ -36,9 +36,35 @@ jobs:
         with:
           persist-credentials: false
       - run: cargo test --manifest-path src-tauri/Cargo.toml --locked --lib engine::redis_cache::tests::redis_live -- --ignored --exact
+  scale:
+    name: Verify 10M split, XLSX readback and daily replacement
+    if: github.ref == 'refs/heads/beta' || github.event_name == 'workflow_dispatch'
+    runs-on: windows-2022
+    timeout-minutes: 150
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Test synthetic history, 10M delivery and two 500k XLSX batches
+        shell: pwsh
+        run: |
+          python -m pip install duckdb==1.5.4 openpyxl==3.1.5
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python splitter/verify_scale.py --full --day-rows 500000 --report "$env:RUNNER_TEMP/split-10m.json"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Split-10M-${{ github.run_number }}
+          path: ${{ runner.temp }}/split-10m.json
+          if-no-files-found: error
+          retention-days: 30
   build:
     runs-on: windows-2022
-    timeout-minutes: 45
+    timeout-minutes: 100
     env:
       PYTHONUTF8: '1'
       CARGO_TERM_COLOR: never
@@ -157,3 +183,18 @@ jobs:
           }
       - name: Check 1000 unchanged files and search during a 500000-row XLSX import
         run: cargo test --manifest-path src-tauri/Cargo.toml --release --features custom-protocol --locked --lib engine::validation::large_workbook_while_searching -- --ignored --exact --nocapture
+      - name: Index 10M from the packaged read-only worker and verify linked queries
+        if: github.ref == 'refs/heads/beta' || github.event_name == 'workflow_dispatch'
+        run: |
+          python -m pip install duckdb==1.5.4 openpyxl==3.1.5
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:EQS_SPLIT_PYTHON = (Get-Command python).Source
+          $env:EQS_SCALE_REPORT = Join-Path $env:RUNNER_TEMP 'snapshot-10m.json'
+          cargo test --manifest-path src-tauri/Cargo.toml --release --features custom-protocol --locked --bin ExcelQuickSearchBeta desktop::split::scale::whole_library -- --ignored --exact --nocapture
+      - uses: actions/upload-artifact@v6
+        if: github.ref == 'refs/heads/beta' || github.event_name == 'workflow_dispatch'
+        with:
+          name: Snapshot-10M-${{ github.run_number }}
+          path: ${{ runner.temp }}/snapshot-10m.json
+          if-no-files-found: error
+          retention-days: 30

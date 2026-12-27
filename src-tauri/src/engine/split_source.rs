@@ -27,6 +27,85 @@ enum Frame {
     Chunk(Vec<Vec<String>>),
 }
 
+// Publish by swapping the active pointer once. Until then a first-time
+// workspace is disabled and has no scan date. On refresh the previous version
+// and spelling of the source remain visible, including during recovery.
+const BATCH_ROWS: usize = 8192;
+const BATCH_BYTES: usize = 4 * 1024 * 1024;
+
+fn begin(c: &Connection) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+    rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)
+}
+
+// Retire a split workspace before draining it. Readers see either the complete
+// snapshot or no source, even if the application exits during reclamation.
+pub(super) fn detach(tx: &rusqlite::Transaction<'_>, workspace: i64) -> Fallible<Vec<i64>> {
+    if tx.execute(
+        "UPDATE workspaces SET enabled=0,last_scan_ms=NULL,error_msg=NULL
+         WHERE id=?1 AND path_key GLOB 'eqs:split:*'",
+        [workspace],
+    )? == 0
+    {
+        return Ok(Vec::new());
+    }
+    tx.execute(
+        "UPDATE files SET active_version_id=NULL WHERE workspace_id=?1",
+        [workspace],
+    )?;
+    let versions = tx
+        .prepare(
+            "UPDATE file_versions SET state='retired'
+         WHERE file_id IN (SELECT id FROM files WHERE workspace_id=?1) RETURNING id",
+        )?
+        .query_map([workspace], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
+    Ok(versions)
+}
+
+// Foreign-key cascades alone would put an entire 10M-row snapshot and its
+// FTS tombstones in one WAL transaction. Only drain an unpublished version,
+// rechecking ownership under the write lock on each pass.
+pub(super) fn discard(c: &Connection, version: i64) -> Fallible<()> {
+    loop {
+        let tx = begin(c)?;
+        let owner: Option<i64> = tx.query_row(
+            "SELECT v.file_id FROM file_versions v JOIN files f ON f.id=v.file_id
+             WHERE v.id=?1 AND v.state IN ('staging','retired') AND f.active_version_id IS NOT v.id",
+            [version], |r| r.get(0),
+        ).optional()?;
+        let Some(file) = owner else { return Ok(()) };
+        let removed = tx.execute(
+            "DELETE FROM rows WHERE id IN (SELECT r.id FROM sheets s JOIN rows r ON r.sheet_id=s.id
+             WHERE s.version_id=?1 LIMIT ?2)",
+            params![version, BATCH_ROWS],
+        )?;
+        if removed < BATCH_ROWS {
+            tx.execute("DELETE FROM file_versions WHERE id=?1", [version])?;
+            tx.execute(
+                "DELETE FROM workspaces WHERE enabled=0 AND last_scan_ms IS NULL
+                 AND path_key GLOB 'eqs:split:*' AND id=(SELECT workspace_id FROM files WHERE id=?1)
+                 AND NOT EXISTS(SELECT 1 FROM files f JOIN file_versions v ON v.file_id=f.id
+                                WHERE f.workspace_id=workspaces.id)",
+                [file],
+            )?;
+            tx.commit()?;
+            return Ok(());
+        }
+        tx.commit()?;
+    }
+}
+
+pub(super) fn recover(c: &Connection) -> Fallible<()> {
+    let abandoned = c
+        .prepare("SELECT id FROM file_versions WHERE state IN ('staging','retired')")?
+        .query_map([], |r| r.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in abandoned {
+        discard(c, id)?;
+    }
+    Ok(())
+}
+
 struct Writer<'a> {
     c: &'a Connection,
     task: u64,
@@ -35,6 +114,9 @@ struct Writer<'a> {
     width: usize,
     total: usize,
     written: usize,
+    bytes: usize,
+    present: Vec<bool>,
+    pending: Vec<usize>,
 }
 
 impl Writer<'_> {
@@ -50,6 +132,8 @@ impl Writer<'_> {
                     return Err(INVALID.into());
                 }
                 self.width = headers.len();
+                self.present = vec![false; self.width];
+                self.pending = (0..self.width).collect();
                 self.total = total as usize;
                 let raw = serde_json::to_string(&headers)?;
                 // No physical header row or permanent business key. Number the
@@ -70,6 +154,14 @@ impl Writer<'_> {
                 {
                     return Err(INVALID.into());
                 }
+                // Precompute column presence for the *complete* snapshot.
+                // A normally empty column should not force 10M JSON parses
+                // each time a user selects the source in the tree.
+                self.pending.retain(|&i| {
+                    self.present[i] = rows.iter().any(|row| !row[i].trim().is_empty());
+                    !self.present[i]
+                });
+                self.bytes += rows.iter().flatten().map(|v| v.len() + 3).sum::<usize>();
                 let mut buffer = rows
                     .into_iter()
                     .enumerate()
@@ -112,21 +204,19 @@ pub fn index_split_source(
         let name = source.file_name().and_then(|n| n.to_str()).ok_or("拆分库名称无效")?;
         let k = source_key(&canonical);
         let (mtime, size) = signature(actual)?;
-        let mut c = open(db)?;
-        // One WAL transaction hides even a new workspace until the worker's
-        // terminal count and file stamp agree. Drop/abort rolls back every frame,
-        // including the full-text index. Existing readers retain the old snapshot.
-        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        revision(&tx, &json!({"dbId":db_id}))?;
+        let c = open(db)?;
+        let tx = begin(&c)?;
+        let (_, rev) = revision(&tx, &json!({"dbId":db_id}))?;
         check(task)?;
-        let workspace: i64 = tx.query_row(
-            "INSERT INTO workspaces(root_path,path_key) VALUES(?1,?2)
-             ON CONFLICT(path_key) DO UPDATE SET root_path=excluded.root_path WHERE enabled=1 RETURNING id",
-            params![path, k], |r| r.get(0),
+        let (workspace, was_enabled): (i64,bool) = tx.query_row(
+            "INSERT INTO workspaces(root_path,path_key,enabled) VALUES(?1,?2,0)
+             ON CONFLICT(path_key) DO UPDATE SET path_key=excluded.path_key WHERE enabled=1
+             RETURNING id,enabled",
+            params![path, k], |r| Ok((r.get(0)?,r.get(1)?)),
         ).optional()?.ok_or("此拆分库已停用，请先在「来源与表头」中启用")?;
         let (file, old): (i64, Option<i64>) = tx.query_row(
             "INSERT INTO files(workspace_id,file_path,path_key,file_name) VALUES(?1,?2,?3,?4)
-             ON CONFLICT(path_key) DO UPDATE SET file_path=excluded.file_path,file_name=excluded.file_name
+             ON CONFLICT(path_key) DO UPDATE SET path_key=excluded.path_key
              WHERE workspace_id=excluded.workspace_id RETURNING id,active_version_id",
             params![workspace, path, k, name], |r| Ok((r.get(0)?,r.get(1)?)),
         )?;
@@ -136,39 +226,70 @@ pub fn index_split_source(
             params![file,mtime,size,now()],
         )?;
         let version = tx.last_insert_rowid();
-        let mut writer = Writer { c: &tx, task, version, sheet: None, width: 0, total: 0, written: 0 };
-        let reported = stream(&mut |frame| {
-            writer.receive(frame).map_err(err)?;
-            progress(writer.written, writer.total);
-            check(task).map_err(err)
-        })?;
-        check(task)?;
-        let count: usize = tx.query_row(
-            "SELECT count(*) FROM rows WHERE sheet_id=?1",
-            [writer.sheet.ok_or(INVALID)?], |r| r.get(0),
-        )?;
-        if count != writer.total || count != writer.written || count != reported {
-            return Err(INVALID.into());
+        let mut staged = false;
+        let job = (|| -> Fallible<Stats> {
+            let mut writer = Writer { c: &c, task, version, sheet: None, width: 0, total: 0, written: 0, bytes: 0, present: vec![], pending: vec![] };
+            let mut start = 0;
+            // Take/replace the transaction on batch boundaries. An error drops
+            // the pending tail before we reclaim any previously committed pages.
+            let mut window = Some(tx);
+            let reported = stream(&mut |frame| {
+                writer.receive(frame).map_err(err)?;
+                if writer.written < writer.total &&
+                   (writer.written - start >= BATCH_ROWS || writer.bytes >= BATCH_BYTES) {
+                    window.take().ok_or(INVALID)?.commit().map_err(err)?;
+                    staged = true;
+                    start = writer.written;
+                    writer.bytes = 0;
+                    if fs2::available_space(db).is_ok_and(|n| n < 128 * 1024 * 1024) {
+                        return Err("查询资料库所在磁盘剩余空间不足，请释放空间后重试".into());
+                    }
+                    window = Some(begin(&c).map_err(err)?);
+                }
+                progress(writer.written, writer.total);
+                check(task).map_err(err)
+            })?;
+            check(task)?;
+            let tx = window.take().ok_or(INVALID)?;
+            revision(&tx, &json!({"dbId":db_id,"revision":rev}))?;
+            let count: usize = tx.query_row(
+                "SELECT count(*) FROM rows WHERE sheet_id=?1",
+                [writer.sheet.ok_or(INVALID)?], |r| r.get(0),
+            )?;
+            if count != writer.total || count != writer.written || count != reported {
+                return Err(INVALID.into());
+            }
+            let stamp = now();
+            let bits: String = writer.present.iter().map(|&v| if v { '1' } else { '0' }).collect();
+            tx.execute("UPDATE file_versions SET fingerprint=?1 WHERE id=?2 AND state='staging'",
+                       params![format!("split-columns-v1:{bits}"),version])?;
+            publish_version(&tx, file, old, version, stamp)?;
+            if tx.execute(
+                "UPDATE workspaces SET enabled=1,root_path=?2,state='online',last_scan_ms=?3,error_msg=NULL
+                 WHERE id=?1 AND enabled=?4 AND path_key=?5",
+                params![workspace,path,stamp,was_enabled,k],
+            )? != 1 || tx.execute(
+                "UPDATE files SET file_path=?2,file_name=?3 WHERE id=?1 AND workspace_id=?4 AND path_key=?5",
+                params![file,path,name,workspace,k],
+            )? != 1 {
+                return Err("来源已更新，请重试".into());
+            }
+            bump(&tx)?;
+            let stats = Stats { updated: 1, ..summary(&tx)? };
+            if key(&canonical_path(source)?) != key(&canonical) || signature(actual)? != (mtime, size) {
+                return Err("读取期间拆分库已变化，请重新加载".into());
+            }
+            check(task)?;
+            tx.commit()?;
+            Ok(stats)
+        })();
+        // init() retries a failed cleanup. A successful pointer swap is final.
+        match job {
+            Ok(_) => if let Some(previous) = old { let _ = discard(&c, previous); },
+            Err(_) if staged => { let _ = discard(&c, version); },
+            Err(_) => {}
         }
-        let stamp = now();
-        publish_version(&tx, file, old, version, stamp)?;
-        tx.execute(
-            "UPDATE workspaces SET state='online',last_scan_ms=?2,error_msg=NULL WHERE id=?1",
-            params![workspace,stamp],
-        )?;
-        bump(&tx)?;
-        let stats = Stats { updated: 1, ..summary(&tx)? };
-        if key(&canonical_path(source)?) != key(&canonical) || signature(actual)? != (mtime, size) {
-            return Err("读取期间拆分库已变化，请重新加载".into());
-        }
-        check(task)?;
-        tx.commit()?;
-        // Retired rows are unreachable now. If cleanup fails, init() retries it
-        // next launch. Never report a failed refresh after committing a new one.
-        if let Some(previous) = old {
-            let _ = c.execute("DELETE FROM file_versions WHERE id=?1 AND state='retired'", [previous]);
-        }
-        Ok(stats)
+        job
     })().map_err(err)?;
     invalidate_alignment(db);
     redis_cache::invalidate(db);
@@ -178,6 +299,129 @@ pub fn index_split_source(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn windows(send: &mut dyn FnMut(Value) -> Res<()>) -> Res<()> {
+        send(json!({"source":{"headers":["编号","全空","末行才有"],"total":BATCH_ROWS+1}}))?;
+        let block = json!({"chunk":vec![["新快照","  ",""];256]});
+        for _ in 0..BATCH_ROWS / 256 {
+            send(block.clone())?;
+        }
+        Ok(())
+    }
+
+    fn counts(db: &Path, expected: usize) -> Fallible<()> {
+        let c = open(db)?;
+        for table in ["rows", "rows_fts"] {
+            let n: usize =
+                c.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?;
+            assert_eq!(n, expected, "{table}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn windows_are_private_until_complete_and_cleanup_is_recoverable() -> Fallible<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = tmp.path().join("查询.db");
+        let source = tmp.path().join("保留.duckdb");
+        fs::write(&source, b"original")?;
+        init(&db)?;
+        let id = command(&db, "get", json!({}))?["dbId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        // Simulate process exit after the first durable window without
+        // executing the usual error cleanup. No pending source may leak out.
+        let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            index_split_source(
+                &db,
+                &id,
+                &source,
+                |send| {
+                    windows(send)?;
+                    panic!("simulated interrupted process");
+                },
+                |_, _| {},
+            )
+        }));
+        assert!(crashed.is_err());
+        counts(&db, BATCH_ROWS)?;
+        assert_eq!(stats(&db)?.rows, 0);
+        assert_eq!(command(&db, "workspaces", json!({}))?["roots"], json!([]));
+        assert_eq!(command(&db, "catalog", json!({}))?, json!([]));
+        assert_eq!(
+            command(&db, "search", json!({"query":"新快照"}))?["total"],
+            0
+        );
+        init(&db)?;
+        counts(&db, 0)?;
+        let previous = import(&db, &id, &source, json!([["旧快照", "客户"]]))?;
+        let root = previous.roots[0].id;
+        let rev = command(&db, "get", json!({}))?["revision"].clone();
+        let failed = index_split_source(
+            &db,
+            &id,
+            &source,
+            |send| {
+                windows(send)?;
+                assert_eq!(stats(&db)?.rows, 1);
+                assert_eq!(
+                    command(&db, "search", json!({"query":"旧快照"}))?["total"],
+                    1
+                );
+                assert_eq!(
+                    command(&db, "search", json!({"query":"新快照"}))?["total"],
+                    0
+                );
+                Err("手动取消".into())
+            },
+            |_, _| {},
+        );
+        assert_eq!(failed.err().as_deref(), Some("手动取消"));
+        counts(&db, 1)?;
+        assert_eq!(command(&db, "get", json!({}))?["revision"], rev);
+        let current = index_split_source(
+            &db,
+            &id,
+            &source,
+            |send| {
+                windows(send)?;
+                send(json!({"chunk":[["尾部","","有值"]]}))?;
+                Ok(BATCH_ROWS + 1)
+            },
+            |_, _| {},
+        )?;
+        assert_eq!(current.rows, BATCH_ROWS + 1);
+        assert_eq!(current.roots[0].id, root);
+        counts(&db, BATCH_ROWS + 1)?;
+        let scope = command(&db, "catalog", json!({}))?;
+        let last = command(
+            &db,
+            "search",
+            json!({"sheetScope":scope,"offset":BATCH_ROWS,"limit":2}),
+        )?;
+        assert_eq!(last["total"], BATCH_ROWS + 1);
+        assert_eq!(last["items"][0]["values"], json!(["尾部", "", "有值"]));
+        assert_eq!(last["groups"][0]["empty"], json!(["全空"]));
+        assert_eq!(
+            command(&db, "search", json!({"query":"旧快照"}))?["total"],
+            0
+        );
+        // The active pointer must win over any stale cleanup call.
+        let c = open(&db)?;
+        let active: i64 = c.query_row("SELECT active_version_id FROM files", [], |r| r.get(0))?;
+        discard(&c, active)?;
+        counts(&db, BATCH_ROWS + 1)?;
+        assert_eq!(remove(&db, root)?.rows, 0);
+        counts(&db, 0)?;
+        assert_eq!(
+            c.query_row("SELECT count(*) FROM workspaces", [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+        assert_eq!(fs::read(source)?, b"original");
+        Ok(())
+    }
 
     fn import(db: &Path, id: &str, source: &Path, rows: Value) -> Res<Stats> {
         let n = list(&rows).len();

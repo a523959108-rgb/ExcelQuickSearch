@@ -11,6 +11,7 @@ export type ImportPreview={
 }
 export type Plan={db:string, fieldKeys:true, selected:string[], customer:string, region:string, regionConfig:string, start:string, end:string, names:string[], output:string, separate?:boolean}
 export type Preview={rows:number,files:number,groups:{date:string,region:string,customer:string|null,rows:number}[],
+  groupCount:number,largestGroupRows:number,multipartGroups:number,maxDataRows:number,
   conflicts:{source:string,label:string,alias:string}[],stamp:string}
 export type SplitResult={files:number,rows:number,manifest:string,output?:string,folderWarning?:string}
 export type SplitLookup={fields:string[],rows:string[][],total:number}

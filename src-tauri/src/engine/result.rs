@@ -847,16 +847,12 @@ pub(super) fn run_with(
         && filters.is_empty()
         && (profile.is_some() || rules.is_empty())
         && !yes(&a["visibleOnly"]);
-    // Scoped scans are block-ordered. Unscoped requests retain global row-id
-    // order, and a quick first page must not wait for exact counts.
-    let mut blocks = (browsing
-        && op == "search"
-        && matches!(q, Query::All)
-        && !quick
-        && !restrictions.is_empty()
-        && group.is_empty())
-    .then(|| browse::Reader::new(c, view, a, offset, limit, rev, coverage))
-    .transpose()?;
+    // The importer writes one whole block at a time in increasing source
+    // order. The tree, the home screen and group pages can all skip complete
+    // blocks. A quick first page should never wait for coverage scans.
+    let mut blocks = (browsing && op == "search" && matches!(q, Query::All) && !quick)
+        .then(|| browse::Reader::new(c, view, a, offset, limit, rev, coverage))
+        .transpose()?;
     let sql = if blocks.is_some() {
         browse::block_sql(&restrictions)
     } else {

@@ -92,6 +92,7 @@ pub fn token(values: &[String], columns: &[usize]) -> Token {
 
 pub struct Group {
     ordinals: Vec<u32>,
+    count: usize,
     blank: bool,
 }
 
@@ -104,25 +105,41 @@ pub struct Groups {
 }
 
 impl Groups {
-    pub fn add(&mut self, key: u32, values: Token, ordinal: u32, cost: &mut usize) {
+    pub fn register(&mut self, key: u32, values: Token, cost: &mut usize) -> Option<u32> {
         if values.is_empty() {
-            return;
+            return None;
         }
         let entry = self.ids.entry((key, values));
-        let id = *entry.or_insert_with_key(|(_, cells)| {
-            *cost += 112 + cells.iter().map(|c| c.len() + 24).sum::<usize>();
+        Some(*entry.or_insert_with_key(|(_, cells)| {
+            *cost += 152 + cells.iter().map(|c| c.len() + 24).sum::<usize>();
             let id = self.sets.len() as u32;
             self.sets.push(Group {
                 blank: cells.iter().all(String::is_empty),
                 ordinals: vec![],
+                count: 0,
             });
             id
-        });
-        *cost += 8;
-        self.sets[id as usize].ordinals.push(ordinal);
+        }))
+    }
+
+    pub fn add(&mut self, key: u32, values: Token, ordinal: u32, cost: &mut usize) {
+        if let Some(id) = self.register(key, values, cost) {
+            self.record(id, ordinal, true, cost);
+        }
+    }
+
+    pub fn record(&mut self, id: u32, ordinal: u32, cache: bool, cost: &mut usize) {
+        let group = &mut self.sets[id as usize];
+        group.count += 1;
+        if cache {
+            super::push_position(&mut group.ordinals, ordinal, cost);
+        }
     }
 
     pub fn find(&self, key: u32, values: Token) -> Option<u32> {
+        if values.is_empty() {
+            return None;
+        }
         self.ids.get(&(key, values)).copied()
     }
 }
@@ -136,12 +153,33 @@ pub enum Pick {
 }
 
 impl Pick {
+    // Detail selection is independent of previous source rows. A compact
+    // page index can reconstruct it for just one block at read time.
+    pub fn detail(filter: &str, equal: Option<u32>, sets: &[Group]) -> Self {
+        match filter {
+            "different" => equal.map_or(Self::All, Self::Except),
+            "same" | "bothBlank" => equal
+                .filter(|&g| sets[g as usize].blank == (filter == "bothBlank"))
+                .map_or(Self::None, Self::Only),
+            _ => Self::All,
+        }
+    }
+
     pub fn count(self, n: usize, sets: &[Group]) -> usize {
         match self {
             Self::All => n,
             Self::None => 0,
-            Self::Only(g) => sets[g as usize].ordinals.len(),
-            Self::Except(g) => n - sets[g as usize].ordinals.len(),
+            Self::Only(g) => sets[g as usize].count,
+            Self::Except(g) => n - sets[g as usize].count,
+        }
+    }
+
+    pub fn includes(self, group: Option<u32>) -> bool {
+        match self {
+            Self::All => true,
+            Self::None => false,
+            Self::Only(g) => Some(g) == group,
+            Self::Except(g) => Some(g) != group,
         }
     }
 
@@ -204,7 +242,7 @@ impl Summary {
         equal: Option<u32>,
         sets: &[Group],
     ) -> (Pick, Pick) {
-        let same = equal.map_or(0, |g| sets[g as usize].ordinals.len());
+        let same = equal.map_or(0, |g| sets[g as usize].count);
         let blank = equal.is_some_and(|g| sets[g as usize].blank);
         self.different += (n - same) as u64;
         if blank {
@@ -212,8 +250,8 @@ impl Summary {
         } else {
             self.same += same as u64;
         }
+        let detail = Pick::detail(filter, equal, sets);
         if filter == "different" {
-            let detail = equal.map_or(Pick::All, Pick::Except);
             // A first source row covers every target except its equal tuple.
             // The first different source tuple covers the entire remainder.
             let unique = if first {
@@ -228,7 +266,7 @@ impl Summary {
             };
             (detail, unique)
         } else if matches!(filter, "same" | "bothBlank") {
-            let Some(g) = equal.filter(|_| (filter == "bothBlank") == blank) else {
+            let Pick::Only(g) = detail else {
                 return (Pick::None, Pick::None);
             };
             (
@@ -252,8 +290,9 @@ mod tests {
     #[test]
     fn skipping_equal_ordinals_preserves_sparse_and_adjacent_targets() {
         for bits in 0..1024 {
-            let ordinals = (0..10).filter(|p| bits & (1 << p) != 0).collect();
+            let ordinals: Vec<_> = (0..10).filter(|p| bits & (1 << p) != 0).collect();
             let sets = [Group {
+                count: ordinals.len(),
                 ordinals,
                 blank: false,
             }];

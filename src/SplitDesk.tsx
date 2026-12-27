@@ -568,8 +568,9 @@ export function SplitDesk({folders}:{folders:string[]}) {
         </div>
         <div className="line">
           <strong>预计导出 {num(draft.preview.rows)} 行，{num(draft.preview.files)} 个文件</strong>
-          {draft.preview.groups.length>=100&&<small>仅显示前 100 组</small>}
+          {!!draft.preview.groupCount&&<small>共 {num(draft.preview.groupCount)} 组，最大一组 {num(draft.preview.largestGroupRows)} 行{draft.preview.groupCount>draft.preview.groups.length?' · 仅显示前 100 组':''}</small>}
         </div>
+        {!!draft.preview.multipartGroups&&<p className="warn">{num(draft.preview.multipartGroups)} 组超出单张工作表的容量，将自动分卷。每份最多 {num(draft.preview.maxDataRows)} 行明细，另含一行表头。预计文件数已含分卷。</p>}
         {draft.preview.rows?<div className="sd-sample previewtable">
           <table><thead><tr><th>日期目录</th><th>分区</th><th>客户</th><th>明细行数</th></tr></thead>
             <tbody>{draft.preview.groups.map((g,i)=><tr key={i}>

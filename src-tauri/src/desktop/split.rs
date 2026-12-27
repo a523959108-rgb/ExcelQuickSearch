@@ -78,6 +78,17 @@ impl Control {
             }
         }
     }
+
+    // Seal the read under the same mutex used by cancel_task. A stop that
+    // wins this race must leave the old snapshot intact. Once sealed, late
+    // requests for this task cannot cancel a later snapshot.
+    fn finish_source_read(&mut self) -> Reply<()> {
+        self.active = None;
+        if self.cancelled {
+            return Err("已取消读取拆分库，原快照未变".into());
+        }
+        Ok(())
+    }
 }
 
 // Persist only fingerprints of paths selected through the native splitter
@@ -591,9 +602,16 @@ pub(super) async fn split_cancel(app: AppHandle, task_id: String) -> Reply<()> {
 
 #[cfg(windows)]
 #[tauri::command]
-pub(super) async fn cancel_split_source(app: AppHandle) -> Reply<()> {
+pub(super) async fn cancel_split_source(app: AppHandle, task_id: String) -> Reply<()> {
     let state = app.state::<SplitState>();
-    state.source_control.lock().map_err(|_| BUSY)?.cancel();
+    if task_id.is_empty() || task_id.len() > 64 {
+        return Err("停止请求未指定有效任务".into());
+    }
+    state
+        .source_control
+        .lock()
+        .map_err(|_| BUSY)?
+        .cancel_task(task_id);
     Ok(())
 }
 
@@ -603,23 +621,52 @@ pub(super) async fn index_split_source(
     app: AppHandle,
     db: PathBuf,
     db_id: String,
+    task_id: String,
 ) -> Reply<eqs_core::engine::Stats> {
     super::worker(move || {
         let state = app.state::<SplitState>();
         let _session = state.session.try_lock().map_err(|_| BUSY)?;
-        *state.source_control.lock().map_err(|_| BUSY)? = Control::default();
+        if task_id.is_empty() || task_id.len() > 64 {
+            return Err("请重新开始快照任务".into());
+        }
+        {
+            let mut control = state.source_control.lock().map_err(|_| BUSY)?;
+            control.begin(Some(task_id.clone()));
+            if control.cancelled {
+                return Err("已取消读取拆分库，原快照未变".into());
+            }
+        }
         check_source(&Access::load(&data_dir(&app)?)?, &db)?;
         let resources = app.path().resource_dir().map_err(err)?.join("splitter");
         let mut command = Command::new(resources.join("eqs-split.exe"));
         command.current_dir(&resources);
         super::with_db(&app, true, |library| {
+            let last = std::cell::Cell::new(std::time::Instant::now());
             eqs_core::engine::index_split_source(
                 library,
                 &db_id,
                 &db,
-                |accept| read_query_source(command, &state.source_control, &db, accept),
+                |accept| {
+                    let total = read_query_source(command, &state.source_control, &db, accept)?;
+                    state
+                        .source_control
+                        .lock()
+                        .map_err(|_| BUSY)?
+                        .finish_source_read()?;
+                    let _ = app.emit(
+                        "split-source-progress",
+                        json!({"taskId":task_id,"done":total,"total":total,"finishing":true}),
+                    );
+                    Ok(total)
+                },
                 |done, total| {
-                    let _ = app.emit("split-source-progress", json!({"done":done,"total":total}));
+                    if done == 0 || done == total || last.get().elapsed().as_millis() >= 200 {
+                        last.set(std::time::Instant::now());
+                        let _ = app.emit(
+                            "split-source-progress",
+                            json!({"taskId":task_id,"done":done,"total":total}),
+                        );
+                    }
                 },
             )
         })
@@ -695,6 +742,8 @@ pub(super) async fn split_op(
     .await
 }
 
+#[cfg(test)]
+mod scale;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -931,7 +980,7 @@ if sys.stdin.buffer.readline() == b'cancel\n':
         .is_err());
     }
 
-    fn worker_command(resources: &Path) -> Command {
+    pub(super) fn worker_command(resources: &Path) -> Command {
         let mut command = if cfg!(windows) {
             Command::new(resources.join("eqs-split.exe"))
         } else {
@@ -941,6 +990,24 @@ if sys.stdin.buffer.readline() == b'cancel\n':
         };
         command.current_dir(resources);
         command
+    }
+
+    #[test]
+    fn snapshot_cancellation_is_scoped_from_start_through_the_final_read() {
+        let mut state = Control::default();
+        state.cancel_task("early".into());
+        state.begin(Some("early".into()));
+        assert!(state.cancelled);
+        assert!(state.finish_source_read().is_err());
+        state.begin(Some("in-flight".into()));
+        state.cancel_task("in-flight".into());
+        assert!(state.finish_source_read().is_err());
+        state.begin(Some("sealed".into()));
+        state.finish_source_read().unwrap();
+        state.cancel_task("sealed".into());
+        state.begin(Some("next".into()));
+        state.cancel_task("sealed".into());
+        state.finish_source_read().unwrap();
     }
 
     #[test]

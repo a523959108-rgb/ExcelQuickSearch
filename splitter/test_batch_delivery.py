@@ -42,6 +42,16 @@ class BatchDeliveryTests(unittest.TestCase):
         preview = dispatch("preview", args)
         return dispatch("export", dict(args, stamp=preview["stamp"]), **options)
 
+    def test_disjoint_customer_groups_abort_instead_of_overwriting_delivery(self):
+        self.deliver(self.plan)
+        before = self.snapshot()
+        unordered = [("2026-01-02", "未分区", c, c, n)
+                     for c, n in (("甲", "001"), ("乙", "002"), ("甲", "003"))]
+        with patch("warehouse.ordered_rows", return_value=iter(unordered)):
+            with self.assertRaisesRegex(ValueError, "分组顺序异常"):
+                self.deliver(self.plan)
+        self.assertEqual(self.snapshot(), before)
+
     def test_repeated_deliveries_keep_previous_manifests_and_exact_workbooks(self):
         before = Path(self.db).read_bytes()
         with patch("core.MAX_DATA_ROWS", 1):

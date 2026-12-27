@@ -12,8 +12,10 @@ use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
-const BUDGET: usize = 160 * 1024 * 1024;
+pub(super) const BUDGET: usize = 160 * 1024 * 1024;
 const GPU_ROWS: usize = 1 << 20;
+const PAGE_BLOCK: usize = 256;
+const NO_GROUP: u32 = u32::MAX;
 const TTL: Duration = Duration::from_secs(90);
 const EXPIRED: &str = "比对计划已过期，请重新比对";
 const STREAM: &str = "比对数据超过加速内存预算，已使用流式 CPU 比对";
@@ -47,16 +49,20 @@ struct Plan {
 
 #[derive(Default)]
 struct Index {
-    // The two row IDs are local to a validated snapshot, never supplied by a client.
-    left: Vec<i64>,
-    right: Vec<i64>,
+    // Physical row numbers are unique within each validated sheet snapshot.
+    left: Vec<u32>,
+    right: Vec<u32>,
+    // Large targets are indexed only for the filtered source keys. Preserve
+    // the original target count, but never offer a partial key set to WebGPU.
+    by_key: Vec<Vec<u32>>,
+    target_count: usize,
     keys: Vec<u32>,
     // Key 0 means empty, 1 means a nonempty source missing from the target.
     // Other IDs map to consecutive ranges in right, in original Excel order.
     spans: Vec<[u32; 2]>,
     fields: checks::Fields,
     groups: Vec<checks::Group>,
-    equal: Vec<Option<u32>>,
+    equal: Vec<u32>,
     threads: usize,
     reason: Option<&'static str>,
     offered: bool,
@@ -66,7 +72,9 @@ struct Index {
 
 struct View {
     status: String,
-    // Inclusive running totals over original source rows. Never expand a join.
+    // Inclusive totals every PAGE_BLOCK source rows. For unique targets,
+    // keep only sources introducing at least one previously unseen target.
+    // There can be at most min(source rows, target rows) such sources.
     ends: Vec<u64>,
     counts: [usize; 4],
     unique: bool,
@@ -75,37 +83,58 @@ struct View {
     uses: Vec<u32>,
     empty: Option<Vec<usize>>,
     summary: checks::Summary,
-    picks: Vec<Pick>,
+    picks: Vec<(u32, Pick)>,
 }
 
-struct Scan<'a> {
+pub(super) struct Scan<'a> {
     args: &'a Value,
     fields: &'a checks::Fields,
     task: u64,
     threads: usize,
+    parallel: bool,
     filters: Vec<SourceFilter>,
     q: Query,
     pref: Value,
 }
 
 struct Input {
-    id: i64,
+    row: u32,
     raw: String,
     meta: Option<String>,
 }
 
-impl Scan<'_> {
+impl<'a> Scan<'a> {
+    pub(super) fn new(
+        c: &Connection,
+        args: &'a Value,
+        fields: &'a checks::Fields,
+        task: u64,
+    ) -> Fallible<Self> {
+        Ok(Self {
+            args,
+            fields,
+            task,
+            threads: 1,
+            parallel: false,
+            filters: SourceFilter::parse(args, None)?,
+            q: Query::parse(text(&args["query"]))?,
+            pref: manage::prefs(c)?,
+        })
+    }
+
     // Only the snapshot owner touches SQLite. Rayon processes bounded chunks,
     // preserving input order. Unfiltered scans never materialize whole Hits.
-    fn keys<T: Send>(
+    pub(super) fn keys<T: Send>(
         &mut self,
         c: &Connection,
         side: &Side,
         source: bool,
         convert: impl Fn(&str) -> T + Sync,
-        mut append: impl FnMut(i64, T, checks::Token) -> bool,
+        mut append: impl FnMut(u32, T, checks::Token) -> Fallible<bool>,
     ) -> Fallible<bool> {
-        let visible = yes(&self.args["visibleOnly"]);
+        // Split snapshots contain plain text cells without Excel visibility
+        // or formula metadata. Their workspace identity comes from SQLite.
+        let visible = !side.split && yes(&self.args["visibleOnly"]);
         let full = source && (!self.filters.is_empty() || !matches!(self.q, Query::All));
         let columns = if source {
             &self.fields.left
@@ -128,28 +157,32 @@ impl Scan<'_> {
         } else {
             Hit::default()
         };
-        let mut stmt=c.prepare("SELECT id,CASE WHEN ?2 THEN values_json ELSE json_extract(values_json,?3) END,
+        let mut stmt=c.prepare("SELECT excel_row_num,CASE WHEN ?2 THEN values_json ELSE json_extract(values_json,?3) END,
             CASE WHEN ?4 THEN cell_meta_json END FROM rows WHERE sheet_id=?1 ORDER BY excel_row_num")?;
         let mut rows = stmt.query(params![
             side.id,
             values,
             format!("$[{}]", side.col),
-            visible || full
+            visible || (full && !side.split)
         ])?;
         let transform = |h: &mut Hit,
-                         input: Input|
-         -> Result<Option<(i64, T, checks::Token)>, serde_json::Error> {
-            if let Some(raw) = input.meta {
-                h.meta = serde_json::from_str(&raw)?;
+                         row: u32,
+                         raw: &str,
+                         meta: Option<&str>|
+         -> Result<Option<(u32, T, checks::Token)>, serde_json::Error> {
+            if let Some(raw) = meta {
+                h.meta = serde_json::from_str(raw)?;
                 if visible && is_hidden(&h.meta, side.col) {
                     return Ok(None);
                 }
             }
             if !values {
-                return Ok(Some((input.id, convert(&input.raw), vec![])));
+                return Ok(Some((row, convert(raw), vec![])));
             }
-            h.id = input.id;
-            h.values = serde_json::from_str(&input.raw)?;
+            h.row = row;
+            let mut data = serde_json::Deserializer::from_str(raw);
+            Deserialize::deserialize_in_place(&mut data, &mut h.values)?;
+            data.end()?;
             h.matched_columns.clear();
             h.reasons.clear();
             if !full
@@ -160,13 +193,32 @@ impl Scan<'_> {
                     && self.q.accepts(h, &self.pref, self.args, false)
             {
                 return Ok(Some((
-                    input.id,
+                    row,
                     convert(&h.values[side.col]),
                     checks::token(&h.values, columns),
                 )));
             }
             Ok(None)
         };
+        if !self.parallel {
+            // The plain mode stays single-threaded. Borrow the SQLite buffer
+            // directly so wide cells are not copied into a parallel work queue.
+            let mut h = template;
+            while let Some(row) = rows.next()? {
+                check(self.task)?;
+                let meta = row.get_ref(2)?.as_str_or_null()?;
+                if let Some((rn, key, cells)) =
+                    transform(&mut h, row.get(0)?, row.get_ref(1)?.as_str()?, meta)?
+                {
+                    if !append(rn, key, cells)? {
+                        return Ok(false);
+                    }
+                }
+            }
+            return Ok(true);
+        }
+        let transform =
+            |h: &mut Hit, input: Input| transform(h, input.row, &input.raw, input.meta.as_deref());
         loop {
             check(self.task)?;
             let mut chunk = Vec::with_capacity(1024);
@@ -174,7 +226,7 @@ impl Scan<'_> {
             while chunk.len() < 1024 && bytes < 2 * 1024 * 1024 {
                 let Some(row) = rows.next()? else { break };
                 let input = Input {
-                    id: row.get(0)?,
+                    row: row.get(0)?,
                     raw: row.get(1)?,
                     meta: row.get(2)?,
                 };
@@ -193,8 +245,8 @@ impl Scan<'_> {
                         .collect()
                 });
                 for result in keys {
-                    if let Some((id, k, cells)) = result? {
-                        if !append(id, k, cells) {
+                    if let Some((rn, k, cells)) = result? {
+                        if !append(rn, k, cells)? {
                             return Ok(false);
                         }
                     }
@@ -202,8 +254,8 @@ impl Scan<'_> {
             } else {
                 let mut h = template.clone();
                 for input in chunk {
-                    if let Some((id, k, cells)) = transform(&mut h, input)? {
-                        if !append(id, k, cells) {
+                    if let Some((rn, k, cells)) = transform(&mut h, input)? {
+                        if !append(rn, k, cells)? {
                             return Ok(false);
                         }
                     }
@@ -224,27 +276,34 @@ fn build(
     let task = ticket();
     let fields = checks::Fields::parse(a, left, right)?;
     let mut groups = checks::Groups::default();
-    let mut scan = Scan {
-        args: a,
-        fields: &fields,
-        task,
-        threads: 1,
-        filters: SourceFilter::parse(a, None)?,
-        q: Query::parse(text(&a["query"]))?,
-        pref: manage::prefs(c)?,
-    };
+    let mut scan = Scan::new(c, a, &fields, task)?;
+    scan.parallel = true;
     let count = |s: &Side| {
+        if s.split {
+            // Each published split snapshot is validated as a dense 1..=N.
+            return Ok(s.max_rows);
+        }
         c.query_row("SELECT count(*) FROM rows WHERE sheet_id=?1", [s.id], |r| {
             r.get::<_, usize>(0)
         })
     };
     let (n, m) = (count(left)?, count(right)?);
+    if m > budget / 144 && n < m / 2 {
+        let index = source_first(c, &mut scan, left, right, n, budget)?;
+        return Ok(index.map(|out| Index { fields, ..out }));
+    }
     // Account conservatively for both the temporary key dictionary and the
     // later pagination/range buffers. Fall back before allocating large vectors.
-    let mut cost = n.saturating_mul(40).saturating_add(m.saturating_mul(36));
-    if fields.enabled() {
-        cost = cost.saturating_add(n.saturating_mul(24));
-    }
+    let mut cost = if n > GPU_ROWS {
+        // One u32 each for the source position, key, and optional comparison
+        // group. The unique view and join runs are bounded by the small side.
+        n.saturating_mul(if fields.enabled() { 12 } else { 8 })
+            .saturating_add(n.div_ceil(PAGE_BLOCK).saturating_mul(8))
+            .saturating_add(m.saturating_mul(64))
+    } else {
+        n.saturating_mul(if fields.enabled() { 64 } else { 40 })
+            .saturating_add(m.saturating_mul(36))
+    };
     if cost > budget {
         return Ok(None);
     }
@@ -260,16 +319,16 @@ fn build(
     let mut dict = HashMap::<Box<str>, u32>::new();
     let (source_key, target_key) =
         linked::alignment_keys(a, &left.headers[left.col], &right.headers[right.col])?;
-    if !scan.keys(c, right, false, target_key, |id, key, cells| {
+    if !scan.keys(c, right, false, target_key, |rn, key, cells| {
         if key.is_empty() {
-            return true;
+            return Ok(true);
         }
         let code = if let Some(&k) = dict.get(key.as_str()) {
             k
         } else {
             cost += 72 + key.len();
             if cost > budget {
-                return false;
+                return Ok(false);
             }
             let next = out.spans.len() as u32;
             dict.insert(key.into_boxed_str(), next);
@@ -278,11 +337,11 @@ fn build(
         };
         groups.add(code, cells, out.spans[code as usize][1], &mut cost);
         if cost > budget {
-            return false;
+            return Ok(false);
         }
-        target.push((code, id));
+        target.push((code, rn));
         out.spans[code as usize][1] += 1;
-        true
+        Ok(true)
     })? {
         return Ok(None);
     }
@@ -298,13 +357,13 @@ fn build(
                 dict.get(key.as_str()).copied().unwrap_or(1)
             }
         },
-        |id, code, cells| {
-            out.left.push(id);
+        |rn, code, cells| {
+            out.left.push(rn);
             out.keys.push(code);
             if fields.enabled() {
-                out.equal.push(groups.find(code, cells));
+                out.equal.push(groups.find(code, cells).unwrap_or(NO_GROUP));
             }
-            true
+            Ok(true)
         },
     )?;
     drop(dict);
@@ -323,8 +382,109 @@ fn build(
         out.right[*start as usize] = id;
     }
     out.threads = scan.threads;
+    out.target_count = out.right.len();
     out.fields = fields;
     out.groups = groups.sets;
+    Ok(Some(out))
+}
+
+// A small source and a very large target can still reuse a CPU plan across
+// pages and status changes. Keep only the matching physical row numbers and
+// relevant comparison ordinals. The text dictionaries die with this build.
+fn source_first(
+    c: &Connection,
+    scan: &mut Scan<'_>,
+    left: &Side,
+    right: &Side,
+    n: usize,
+    budget: usize,
+) -> Fallible<Option<Index>> {
+    let checked = scan.fields.enabled();
+    let mut cost = n.saturating_mul(if checked { 64 } else { 40 });
+    if cost > budget {
+        return Ok(None);
+    }
+    let (source_key, target_key) = linked::alignment_keys(
+        scan.args,
+        &left.headers[left.col],
+        &right.headers[right.col],
+    )?;
+    let mut out = Index {
+        left: Vec::with_capacity(n),
+        keys: Vec::with_capacity(n),
+        equal: Vec::with_capacity(if checked { n } else { 0 }),
+        by_key: vec![vec![], vec![]],
+        ..Index::default()
+    };
+    let mut dict = HashMap::<Box<str>, u32>::new();
+    let mut groups = checks::Groups::default();
+    if !scan.keys(c, left, true, source_key, |row, key, cells| {
+        let code = if key.is_empty() {
+            0
+        } else if let Some(&code) = dict.get(key.as_str()) {
+            code
+        } else {
+            cost += 144 + key.len();
+            let code = out.by_key.len() as u32;
+            dict.insert(key.into_boxed_str(), code);
+            out.by_key.push(vec![]);
+            code
+        };
+        out.left.push(row);
+        out.keys.push(code);
+        if checked {
+            out.equal.push(if code == 0 {
+                NO_GROUP
+            } else {
+                groups.register(code, cells, &mut cost).unwrap_or(NO_GROUP)
+            });
+        }
+        Ok(cost <= budget)
+    })? {
+        return Ok(None);
+    }
+    if !scan.keys(
+        c,
+        right,
+        false,
+        |raw| {
+            let key = target_key(raw);
+            if key.is_empty() {
+                0
+            } else {
+                dict.get(key.as_str()).copied().unwrap_or(1)
+            }
+        },
+        |row, code, cells| {
+            if code != 0 {
+                out.target_count += 1;
+            }
+            if code >= 2 {
+                let rows = &mut out.by_key[code as usize];
+                if checked {
+                    if let Some(group) = groups.find(code, cells) {
+                        groups.record(group, rows.len() as u32, true, &mut cost);
+                    }
+                }
+                alignment::push_position(rows, row, &mut cost);
+            }
+            Ok(cost <= budget)
+        },
+    )? {
+        return Ok(None);
+    }
+    out.spans = out
+        .by_key
+        .iter()
+        .map(|rows| [0, rows.len() as u32])
+        .collect();
+    for code in &mut out.keys {
+        if *code >= 2 && out.by_key[*code as usize].is_empty() {
+            *code = 1;
+        }
+    }
+    out.groups = groups.sets;
+    out.threads = scan.threads;
     Ok(Some(out))
 }
 
@@ -337,17 +497,19 @@ fn encoded(words: impl Iterator<Item = u32>, count: usize) -> String {
 impl Index {
     fn offer(&mut self, requested: bool, encrypted: bool, reply: &mut Value) {
         reply["sourceCount"] = self.left.len().into();
-        reply["targetCount"] = self.right.len().into();
+        reply["targetCount"] = self.target_count.into();
         reply["threads"] = self.threads.into();
         if !requested {
             return;
         }
         self.reason = if encrypted {
             Some("加密资料库仅在本机 CPU 上比对")
-        } else if self.left.is_empty() || self.right.is_empty() {
+        } else if self.left.is_empty() || self.target_count == 0 {
             Some("缺少可比对的行，已使用 CPU")
-        } else if self.left.len().max(self.right.len()) > GPU_ROWS {
+        } else if self.left.len().max(self.target_count) > GPU_ROWS {
             Some("行数超过 GPU 传输上限，已使用 CPU")
+        } else if !self.by_key.is_empty() {
+            Some("已在 CPU 上按主表键筛选目标行")
         } else {
             self.offered = true;
             reply["sourceKeys"] = encoded(self.keys.iter().copied(), self.keys.len()).into();
@@ -411,6 +573,15 @@ impl Index {
             .map_or_else(|| self.spans[self.keys[i] as usize], |r| r[i])
     }
 
+    fn targets(&self, i: usize) -> &[u32] {
+        if self.by_key.is_empty() {
+            let [start, n] = self.range(i);
+            &self.right[start as usize..(start + n) as usize]
+        } else {
+            &self.by_key[self.keys[i] as usize]
+        }
+    }
+
     fn class(&self, i: usize) -> usize {
         match self.range(i)[1] {
             0 if self.keys[i] == 0 => 0,
@@ -427,31 +598,39 @@ impl Index {
         unique: bool,
         mut empty: Option<alignment::Empty<'_>>,
     ) -> Fallible<View> {
-        let mut ends = Vec::with_capacity(self.left.len());
+        let count = if unique {
+            self.left.len().min(self.target_count)
+        } else {
+            self.left.len().div_ceil(PAGE_BLOCK)
+        };
+        let mut ends = Vec::with_capacity(count);
         let mut counts = [0; 4];
         let mut total = 0u64;
         let (mut details, mut distinct) = (0u64, 0u64);
         let mut uses = vec![0u32; self.spans.len()];
         let mut summary = checks::Summary::default();
         let by_value = checks::value_filter(status);
-        let mut picks = if by_value {
-            Vec::with_capacity(self.left.len())
-        } else {
-            vec![]
-        };
+        let mut picks = Vec::with_capacity(if unique { count } else { 0 });
         for i in 0..self.left.len() {
             if i % 4096 == 0 {
                 check(task)?;
             }
             let class = self.class(i);
             counts[class] += 1;
-            let [start, n] = self.range(i);
+            let [_, n] = self.range(i);
             let key = self.keys[i];
             let (all, new) = if key >= 2 {
                 uses[key as usize] += 1;
                 let first = uses[key as usize] == 1;
                 if self.fields.enabled() {
-                    summary.select(status, key, first, n as usize, self.equal[i], &self.groups)
+                    summary.select(
+                        status,
+                        key,
+                        first,
+                        n as usize,
+                        self.equal_group(i),
+                        &self.groups,
+                    )
                 } else {
                     (Pick::All, if first { Pick::All } else { Pick::None })
                 }
@@ -459,20 +638,23 @@ impl Index {
                 (if by_value { Pick::None } else { Pick::All }, Pick::None)
             };
             let selected = if unique { new } else { all };
-            if by_value {
-                picks.push(selected);
-            }
             if by_value || status == "all" || status == STATUSES[class] {
                 let size = n as usize;
                 details += all.count(size, &self.groups) as u64;
                 distinct += new.count(size, &self.groups) as u64;
-                total += selected.count(size.max(1), &self.groups) as u64;
+                let add = selected.count(size.max(1), &self.groups) as u64;
+                total += add;
+                if unique && add != 0 {
+                    picks.push((i as u32, selected));
+                    ends.push(total);
+                }
                 if let Some(empty) = &mut empty {
-                    let ids = &self.right[start as usize..(start + n) as usize];
-                    empty.include(ids, new, &self.groups, task)?;
+                    empty.include(self.targets(i), new, &self.groups, task)?;
                 }
             }
-            ends.push(total);
+            if !unique && ((i + 1) % PAGE_BLOCK == 0 || i + 1 == self.left.len()) {
+                ends.push(total);
+            }
         }
         Ok(View {
             status: status.into(),
@@ -486,6 +668,39 @@ impl Index {
             summary: summary.counts(),
             picks,
         })
+    }
+
+    fn equal_group(&self, i: usize) -> Option<u32> {
+        self.equal.get(i).copied().filter(|&g| g != NO_GROUP)
+    }
+
+    fn locate(&self, view: &View, pos: u64) -> (usize, usize) {
+        let block = view.ends.partition_point(|&end| end <= pos);
+        let previous = if block == 0 { 0 } else { view.ends[block - 1] };
+        let mut local = (pos - previous) as usize;
+        if view.unique {
+            let (i, pick) = view.picks[block];
+            return (i as usize, pick.ordinal(local, &self.groups));
+        }
+        let status = view.status.as_str();
+        let by_value = checks::value_filter(status);
+        let start = block * PAGE_BLOCK;
+        for i in start..self.left.len().min(start + PAGE_BLOCK) {
+            let n = self.range(i)[1] as usize;
+            let pick = if by_value && n != 0 {
+                Pick::detail(status, self.equal_group(i), &self.groups)
+            } else if status == "all" || status == STATUSES[self.class(i)] {
+                Pick::All
+            } else {
+                continue;
+            };
+            let count = pick.count(n.max(1), &self.groups);
+            if local < count {
+                return (i, pick.ordinal(local, &self.groups));
+            }
+            local -= count;
+        }
+        unreachable!("position within validated block totals");
     }
 
     fn page(
@@ -527,9 +742,9 @@ impl Index {
         let [blank, none, one, many] = view.counts;
         let total = view.ends.last().copied().unwrap_or_default();
         let mut get =
-            c.prepare("SELECT excel_row_num,values_json FROM rows WHERE sheet_id=?1 AND id=?2")?;
-        let mut fetch = |side: &Side, id: i64| -> Fallible<(u32, String)> {
-            Ok(get.query_row(params![side.id, id], |r| Ok((r.get(0)?, r.get(1)?)))?)
+            c.prepare("SELECT values_json FROM rows WHERE sheet_id=?1 AND excel_row_num=?2")?;
+        let mut fetch = |side: &Side, rn: u32| -> Fallible<(u32, String)> {
+            Ok((rn, get.query_row(params![side.id, rn], |r| r.get(0))?))
         };
         let (source_key, _) =
             linked::alignment_keys(a, &left.headers[left.col], &right.headers[right.col])?;
@@ -537,17 +752,14 @@ impl Index {
         let mut bytes = 0usize;
         for pos in offset as u64..total.min(offset.saturating_add(limit) as u64) {
             check(task)?;
-            let i = view.ends.partition_point(|&end| end <= pos);
-            let [start, n] = self.range(i);
-            let previous = if i == 0 { 0 } else { view.ends[i - 1] };
-            let pick = view.picks.get(i).copied().unwrap_or(Pick::All);
-            let seq = pick.ordinal((pos - previous) as usize, &self.groups);
+            let (i, seq) = self.locate(&view, pos);
+            let [_, n] = self.range(i);
             let (source_row, src) = fetch(left, self.left[i])?;
             let mut src: Vec<String> = serde_json::from_str(&src)?;
             left.mask(&mut src);
             bytes += src.iter().map(String::len).sum::<usize>();
             let (target_row, mut dst) = if n != 0 {
-                let (row, raw) = fetch(right, self.right[start as usize + seq])?;
+                let (row, raw) = fetch(right, self.targets(i)[seq])?;
                 bytes += raw.len();
                 (Some(row), serde_json::from_str::<Vec<String>>(&raw)?)
             } else {
@@ -967,6 +1179,91 @@ mod tests {
                 }
             }
             assert_eq!(sum, amount);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn small_side_plans_keep_only_needed_rows_and_page_over_empty_blocks() -> Fallible<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = tmp.path().join("test.db");
+        fs::write(
+            tmp.path().join("A.csv"),
+            "编号,金额,备注\nA,001,\nA,2,\nC,,\nD,10,\n,0,\n",
+        )?;
+        let mut rows = "编号,金额,备注\n".to_owned();
+        for i in 0..1025 {
+            match i {
+                254 | 255 => rows.push_str("Ａ,001,\n"),
+                256 => rows.push_str("A,2,有值\n"),
+                1000 => rows.push_str("C,,\n"),
+                1024 => rows.push_str(",0,\n"),
+                _ => rows.push_str(&format!("other-{i},{i},无关\n")),
+            }
+        }
+        fs::write(tmp.path().join("B.csv"), rows)?;
+        init(&db)?;
+        sync(&db, Some(tmp.path()), |_, _, _| {})?;
+        let cat = command(&db, "catalog", json!({}))?;
+        let c = open(&db)?;
+        let side = |name: &str| list(&cat).iter().find(|s| s["file"] == name).unwrap();
+        for reverse in [false, true] {
+            let (small, large) = (side("A.csv"), side("B.csv"));
+            let (source, target) = if reverse {
+                (large, small)
+            } else {
+                (small, large)
+            };
+            let mut a = json!({"source":source,"target":target,"limit":4,"hideEmpty":true,
+                "checks":[{"source":"金额","target":"金额"}]});
+            a["source"]["column"] = "编号".into();
+            a["target"]["column"] = "编号".into();
+            let (left, right) = alignment::sides(&c, &a)?;
+            let (_, rev) = revision(&c, &a)?;
+            let budget = if reverse { BUDGET } else { 8192 };
+            let mut plan = build(&c, &a, &left, &right, budget)?.unwrap();
+            if !reverse {
+                assert_eq!(plan.by_key.iter().map(Vec::len).sum::<usize>(), 4);
+                assert_eq!(plan.groups.len(), 4);
+                let mut reply = json!({});
+                plan.offer(true, false, &mut reply);
+                assert_eq!(reply["targetCount"], 1024);
+                assert!(reply["sourceKeys"].is_null() && reply["targetKeys"].is_null());
+                assert!(build(&c, &a, &left, &right, 128)?.is_none());
+            }
+            for status in [
+                "all",
+                "many",
+                "one",
+                "none",
+                "blank",
+                "same",
+                "different",
+                "bothBlank",
+            ] {
+                a["status"] = status.into();
+                for unique in [true, false] {
+                    a["uniqueTargets"] = unique.into();
+                    for offset in [0, 2, 255, 257, 1022] {
+                        a["offset"] = offset.into();
+                        let mut page = plan.page(&c, &a, &left, &right, rev)?;
+                        for key in ["threads", "backend", "reason"] {
+                            page.as_object_mut().unwrap().remove(key);
+                        }
+                        assert_eq!(
+                            page,
+                            alignment::align(&c, &a)?,
+                            "{status} {unique} {offset}"
+                        );
+                        let view = plan.view.as_ref().unwrap();
+                        if unique {
+                            assert!(view.ends.len() <= 4);
+                        } else {
+                            assert_eq!(view.ends.len(), if reverse { 5 } else { 1 });
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }

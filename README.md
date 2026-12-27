@@ -2,7 +2,20 @@
 
 Windows 本地表格检索、批量对账、图钉对照和带列头导出。数据保存在本机，日常搜索和导出无需安装办公软件。以 Windows 11 x64 为主，支持调用 Excel 和 WPS 表格。
 
-## 0.6.0-beta.4 · 拆分按选定客户交付，跨表核对保留原选择
+## 0.6.0-beta.5 · 千万行拆分与整库联查
+
+[大库操作与复测指南](docs/beta6/scale-065.md) · [变更说明](CHANGELOG.md)
+
+| 使用场景 | 本版操作 |
+| --- | --- |
+| 一次拆分多天数据 | 预览总组数、最大组行数、需分卷的组数和预计工作簿总数。单卷保留表头，最多 1,048,575 行明细 |
+| 历史库每天有新增和重报 | 先预检日期和替换行数。导入后按新旧编号抽查，拆分记录分页浏览 |
+| 拿临时名单查整个库 | 快速查询 → 拆分库 → 加入查询来源。只读获取正式明细，选临时表和拆分库做双向联查或批量比对 |
+| 比对期间正式库更新 | 继续使用原快照。保存结果后手动刷新，读取阶段可以取消。核验通过后切换到新快照 |
+
+**升级前备份正式库**，为临时文件、查询索引和刷新时并存的新旧快照留足空间。原快照可以直接使用，手动刷新后会重算非空列统计。普通同步和强制重建都不会替你刷新拆分库。千万行回归使用 8 列合成历史库，实际耗时和磁盘需求取决于表宽与内容。
+
+### 上一版 0.6.0-beta.4 · 拆分按选定客户交付，跨表核对保留原选择
 
 [下载 Windows x64 安装包](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.4/ExcelQuickSearch-0.6.0-beta.4-x64-setup.exe) · [下载便携版](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.4/ExcelQuickSearch-0.6.0-beta.4-x64-portable.zip) · [样表 05–10](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.4/ExcelQuickSearch-0.6.0-beta.4-samples.zip) · [发布说明和校验值](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.6.0-beta.4) · [稳定版 0.4.0](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.4.0)
 

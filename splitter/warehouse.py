@@ -24,6 +24,7 @@ from openpyxl import Workbook
 from openpyxl.cell import WriteOnlyCell
 
 import core
+from ordered import ordered_rows, row_budget
 from xlsx_input import open_input, worksheet_rows
 from core import ExportCancelled, field_choices, json_value, parse_date_parts, sheet_columns
 
@@ -728,7 +729,7 @@ class Warehouse:
             return self.restore()
 
     def export_query(self, selected, customer, region, rules, start, end, names, today, *, grouped=False,
-                     packed=False):
+                     packed=False, windowed=False):
         columns = dict(self.db.execute("SELECT field_key,id FROM columns_catalog").fetchall())
         choices = self.fields()
 
@@ -791,6 +792,9 @@ class Warehouse:
 
         projection = "count(*) AS n" if grouped else ", ".join(project(column(label)) for label in selected)
         tail = "GROUP BY 1,2,3" if grouped else "ORDER BY folder,area,customer_name,source_id,source_row"
+        if windowed:
+            projection += ", source_id, source_row"
+            tail = ""
         query = f"""
             SELECT {("?" if folder else "coalesce(business_date::VARCHAR,?)")} AS folder,
                    coalesce(mapping.region,'未分区') AS area, {name_expr} AS customer_name, {projection}
@@ -805,19 +809,22 @@ class Warehouse:
             cancelled(event)
             today = date.today().isoformat()
             packed = len(selected) >= WIDE_EXPORT_COLUMNS
+            size = self.db.execute("SELECT count(*) FROM details").fetchone()[0]
+            if progress and size > row_budget(len(selected)):
+                progress(f"按日期和客户分批读取 · 每批最多 {row_budget(len(selected)):,} 行")
             query, params, headers = self.export_query(
-                selected, customer, region, rules, start, end, names, today, packed=packed
+                selected, customer, region, rules, start, end, names, today, packed=packed, windowed=True
             )
             # Grab paths before opening the streaming detail cursor. Include
             # earlier imports even after a newer batch replaced their rows.
             sources = core.source_paths(self.db.execute("SELECT DISTINCT path FROM sources").fetchall())
-            cursor = self.db.execute(query, params)
             tick = row_progress(progress, "已写入待交付工作簿")
 
             def records():
                 # The driver buffers vectors internally. Never hold two 8192-row
                 # Python batches (over five million objects for 320 columns).
-                for row in iter(cursor.fetchone, None):
+                for row in ordered_rows(self.db, query, params, len(selected), size,
+                                        lambda: cancelled(event), grouped=True):
                     cancelled(event)
                     yield row
 
@@ -832,7 +839,12 @@ class Warehouse:
                 report = pending.open("x", newline="", encoding="utf-8-sig")
                 writer = csv.writer(report)
                 writer.writerow(["相对路径", "明细行数"])
+                previous = None
                 for key, rows in groupby(records(), lambda row: row[:3]):
+                    order = (*key[:2], key[2] is None, key[2] or "")
+                    if previous is not None and order <= previous:
+                        raise ValueError("客户分组顺序异常，已停止导出，避免重复覆盖工作簿。")
+                    previous = order
                     groups += 1
                     folder, area, _ = key
                     directory = root / core.safe_filename(folder, today) / core.safe_filename(area, "未分区")

@@ -121,8 +121,7 @@ fn open(db: &Path) -> Fallible<crate::database::Pooled> {
 pub fn init(db: &Path) -> Res<()> {
     if db.try_exists().map_err(err)? {
         let c = open(db).map_err(err)?;
-        c.execute_batch("DELETE FROM file_versions WHERE state IN('staging','retired');")
-            .map_err(err)?;
+        split_source::recover(&c).map_err(err)?;
     } else {
         if let Some(parent) = db.parent() {
             fs::create_dir_all(parent).map_err(err)?;
@@ -156,7 +155,8 @@ fn summary(c: &Connection) -> Fallible<Stats> {
         [],
         |r| r.get(0),
     )?;
-    let rows = c.query_row("SELECT COALESCE(sum((SELECT count(*) FROM rows r WHERE r.sheet_id=s.id)),0)
+    let rows = c.query_row("SELECT COALESCE(sum(CASE WHEN w.path_key GLOB 'eqs:split:*'
+        THEN s.last_row_num ELSE (SELECT count(*) FROM rows r WHERE r.sheet_id=s.id) END),0)
         FROM workspaces w JOIN files f ON w.id=f.workspace_id JOIN sheets s ON s.version_id=f.active_version_id
         WHERE w.enabled=1 AND f.state NOT IN('missing','protected')", [], |r| r.get(0))?;
     let mut q = c.prepare(
@@ -190,11 +190,20 @@ pub fn remove(db: &Path, id: i64) -> Res<Stats> {
     let mut c = open(db).map_err(err)?;
     let tx = c.transaction().map_err(err)?;
     tx.execute("DELETE FROM sheet_rules WHERE path_key IN (SELECT path_key FROM files WHERE workspace_id=?1)",[id]).map_err(err)?;
-    tx.execute("DELETE FROM workspaces WHERE id=?1", [id])
-        .map_err(err)?;
+    let retired = split_source::detach(&tx, id).map_err(err)?;
+    if retired.is_empty() {
+        tx.execute("DELETE FROM workspaces WHERE id=?1", [id])
+            .map_err(err)?;
+    }
     tx.execute("UPDATE app_meta SET revision=revision+1", [])
         .map_err(err)?;
     tx.commit().map_err(err)?;
+    invalidate_alignment(db);
+    redis_cache::invalidate(db);
+    for version in retired {
+        // Already detached. An interrupted drain will be retried at startup.
+        let _ = split_source::discard(&c, version);
+    }
     summary(&c).map_err(err)
 }
 
@@ -529,8 +538,8 @@ fn write_chunk(
             .collect::<Result<Vec<_>, _>>()?,
     };
     check(task)?;
-    // Workbooks commit chunks independently. A streamed split source already
-    // owns a transaction covering its workspace, version, rows and FTS entries.
+    // Workbooks commit independent chunks. A split snapshot groups several
+    // chunks into one bounded transaction covering both rows and FTS entries.
     let tx = c
         .is_autocommit()
         .then(|| c.unchecked_transaction())

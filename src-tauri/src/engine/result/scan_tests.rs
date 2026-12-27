@@ -157,6 +157,17 @@ fn scoped_browse_matches_full_scan_across_blocks_pins_and_schemas() -> Fallible<
             let fast = run(a.clone())?;
             assert_eq!(fast["total"], 15);
             assert_eq!(list(&fast["groups"]).len(), n);
+            let mut home = a.clone();
+            home.as_object_mut().unwrap().remove("sheetScope");
+            assert_eq!(run(home.clone())?, fast, "home {mode} offset={offset}");
+            for group in list(&fast["groups"]) {
+                home["group"] = group["key"].clone();
+                let page = run(home.clone())?;
+                assert_eq!(page["total"], group["count"]);
+                let mut check = home.clone();
+                check["sourceFilters"] = json!([{"column":"区域","values":["北区"]}]);
+                assert_eq!(page, run(check)?, "group {mode} offset={offset}");
+            }
             // This filter accepts every fixture row but forces a per-cell scan.
             a["sourceFilters"] = json!([{"column":"区域","values":["北区"]}]);
             assert_eq!(fast, run(a)?, "{mode} offset={offset}");
