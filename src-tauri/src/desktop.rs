@@ -179,7 +179,7 @@ async fn remove_root(app: AppHandle, id: i64) -> Res<Stats> {
 #[tauri::command]
 async fn engine_cmd(app: AppHandle, op: String, mut args: Value) -> Res<Value> {
     if matches!(&*op, "align_progress" | "align_cancel") {
-        return engine::align_progress::control(&op, &args);
+        return engine::alignment_control(&op, &args);
     }
     if op == "cancel_screen" {
         engine::cancel_screen(&args);

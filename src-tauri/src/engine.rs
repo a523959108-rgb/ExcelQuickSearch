@@ -1,5 +1,5 @@
 //! Local, read-only source indexing. A file is published by a single SQLite transaction.
-pub(crate) mod align_progress;
+mod align_progress;
 mod batch;
 pub(crate) mod coverage;
 mod manage;
@@ -10,6 +10,7 @@ mod snapshot;
 mod split_source;
 pub mod versions;
 use crate::parser;
+pub use align_progress::control as alignment_control;
 pub use manage::{exclude, load_rules, save_rules};
 use query::Query;
 pub(crate) use result::accelerated::invalidate_alignment;

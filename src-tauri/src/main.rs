@@ -6,6 +6,15 @@ mod desktop;
 // Exercise the shared model, ranking and worker validation on non-Windows CI.
 #[cfg(all(test, not(windows)))]
 mod desktop {
+    #[test]
+    fn alignment_progress_is_available_to_the_desktop_binary() {
+        let args = serde_json::json!({"comparisonId":"bridge-test"});
+        assert_eq!(
+            eqs_core::engine::alignment_control("align_progress", &args).unwrap(),
+            serde_json::Value::Null
+        );
+    }
+
     mod npu;
     mod split;
     mod update_lock;

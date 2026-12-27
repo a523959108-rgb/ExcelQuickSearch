@@ -66,7 +66,8 @@ pub(super) fn enter(args: &Value) -> Fallible<Option<Guard>> {
     Ok(Some(Guard(s.to_owned())))
 }
 
-pub(crate) fn control(op: &str, args: &Value) -> Res<Value> {
+/// Inspect or stop one in-flight comparison without acquiring the library lock.
+pub fn control(op: &str, args: &Value) -> Res<Value> {
     let s = id(args).map_err(err)?;
     let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
     if op == "align_cancel" {
