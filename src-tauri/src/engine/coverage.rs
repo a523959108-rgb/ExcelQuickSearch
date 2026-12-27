@@ -1,4 +1,4 @@
-//! Positional non-blank flags and one bounded linked-result bitmap in the
+//! Positional non-blank flags and one bounded result bitmap in the
 //! unlocked library's pool. No paths, headers or cell values are retained.
 use super::Fallible;
 use std::{
@@ -23,7 +23,7 @@ type Entry = (Key, Arc<[bool]>);
 #[derive(Default)]
 pub(crate) struct Cache {
     entries: Mutex<VecDeque<Entry>>,
-    pub(super) linked: Mutex<Option<Arc<super::result::linked_page::Matches>>>,
+    pub(super) split_page: Mutex<Option<Arc<super::result::split_page::Matches>>>,
     #[cfg(test)]
     pub(super) hits: std::sync::atomic::AtomicUsize,
 }

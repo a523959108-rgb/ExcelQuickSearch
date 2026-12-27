@@ -647,18 +647,40 @@ mod tests {
             Ok(got)
         };
         assert!(run(&request)?["total"].is_null());
-        assert!(cache.linked.lock().unwrap().is_none());
+        assert!(cache.split_page.lock().unwrap().is_none());
         request["quick"] = false.into();
         let first = run(&request)?;
         assert_eq!(first["total"], 1045);
         assert_eq!(first["groups"][0]["empty"], json!(["只在南区有", "空白"]));
-        assert!(cache.linked.lock().unwrap().is_some());
+        assert!(cache.split_page.lock().unwrap().is_some());
         request["group"] = first["groups"][0]["key"].clone();
         for offset in [65, 516, 1026, 1045, 1100] {
             request["offset"] = offset.into();
             for quick in [true, false] {
                 request["quick"] = quick.into();
                 run(&request)?;
+            }
+        }
+        // The same bitmap slot may be reused in standard mode. Bare terms
+        // can also match the note, unlike a field-qualified search or link.
+        for (term, count) in [
+            ("北区", 2089),
+            ("分区:北区", 1045),
+            ("分区:南区", 1044),
+            ("备注:北区", 2089),
+            ("备注:南区", 0),
+            ("分区:南区 | 序号:002088", 1045),
+        ] {
+            let mut standard = request.clone();
+            standard["linkedCell"] = Value::Null;
+            standard["query"] = term.into();
+            standard["quick"] = false.into();
+            standard["offset"] = 0.into();
+            assert_eq!(run(&standard)?["total"], count, "{term}");
+            for offset in [516, 1030, 2080] {
+                standard["quick"] = true.into();
+                standard["offset"] = offset.into();
+                run(&standard)?;
             }
         }
         request["offset"] = 0.into();

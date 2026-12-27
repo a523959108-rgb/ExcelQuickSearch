@@ -8,13 +8,35 @@ from unittest.mock import patch
 
 import duckdb
 
-from ordered import ordered_rows, row_budget
+from ordered import _bounds, ordered_rows, row_budget
 from scale_fixture import create_history
 from verify_scale import run
 from worker import dispatch
 
 
 class ScaleTest(unittest.TestCase):
+    def test_source_bytes_split_only_long_bands_with_gaps_and_multiple_sources(self):
+        with closing(duckdb.connect()) as db, patch("ordered.MAX_TEXT_BYTES", 12), patch("ordered.MAX_ROWS", 10):
+            db.execute("CREATE TABLE t(source_id INTEGER,source_row INTEGER,s VARCHAR)")
+            # A small first band, a long middle band with holes and a single
+            # oversized row, then two short bands in different sources.
+            rows = [(1, 2, "先"), (1, 10, "前"), (1, 12, "文字"), (1, 15, "月底"),
+                    (1, 16, "一条非常长的备注"), (1, 19, "尾"),
+                    (1, 24, None), (2, 2, "后"), (3, 2, "另一批次")]
+            db.executemany("INSERT INTO t VALUES (?,?,?)", rows[::-1])
+            query = "SELECT * FROM t WHERE source_id<=?"
+            sizes = "SELECT source_id,source_row,coalesce(strlen(s),0) raw_bytes FROM t WHERE source_id<=?"
+            bands = list(_bounds(db, query, [2], 10, False, lambda: None, sizes=sizes))
+            self.assertEqual(bands, [
+                ((1, 2), (1, 2), 1), ((1, 10), (1, 12), 2), ((1, 15), (1, 15), 1),
+                ((1, 16), (1, 16), 1), ((1, 19), (1, 19), 1), ((1, 24), (2, 2), 2)])
+            # This fits into a single window by count. It still needs the
+            # text guard, even when there are no previous batches.
+            streamed = ordered_rows(db, query, [2], 1, 8, lambda: None, sizes=sizes)
+            self.assertEqual(list(streamed), [(s,) for _, _, s in rows[:8]])
+            self.assertEqual(db.execute("SELECT count(*) FROM duckdb_tables() "
+                                        "WHERE table_name='eqs_ordered_bands'").fetchone()[0], 0)
+
     def test_deep_lookup_skips_bands_and_projects_only_the_page(self):
         with TemporaryDirectory() as tmp, patch("ordered.MAX_ROWS", 128):
             source = Path(tmp) / "history.duckdb"

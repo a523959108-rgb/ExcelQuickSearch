@@ -89,7 +89,10 @@ def client(opts, result):
 
 def run(opts, result):
     stage, root, n = opts.stage, opts.root, opts.rows
-    if stage.startswith("seed"):
+    if stage == "long":
+        from fixture import long_text
+        long_text(root, result)
+    elif stage.startswith("seed"):
         from fixture import create
         side = stage[-1]
         lib = root / f"{side}.duckdb"
@@ -136,7 +139,7 @@ def run(opts, result):
 if __name__ == "__main__":
     cmd = argparse.ArgumentParser(description=__doc__)
     cmd.add_argument("stage", choices=["seedA", "seedB", "ingestA", "ingestB", "single",
-                                      "warehouse", "lookup", "AB", "BA", "ABtail", "BAtail", "repeat"])
+                                      "warehouse", "lookup", "AB", "BA", "ABtail", "BAtail", "repeat", "long"])
     cmd.add_argument("--rows", type=int, default=100_000)
     cmd.add_argument("--engine", type=Path, default=Path("src-tauri/target/release/examples/wide"))
     cmd.add_argument("--root", type=Path, required=True)

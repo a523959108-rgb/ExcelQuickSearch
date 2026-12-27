@@ -9,7 +9,7 @@ permissions:
   contents: read
 jobs:
   verify:
-    name: 'Verified paging and mixed workload · ${{ matrix.rows }} rows per side'
+    name: 'Wide query, reconciliation and long text · ${{ matrix.rows }} rows per side'
     runs-on: windows-2022
     timeout-minutes: 355
     strategy:
@@ -52,6 +52,15 @@ jobs:
             src-tauri/target/release/.fingerprint
       - name: Build native measurement bridge
         run: cargo build --release --locked --manifest-path src-tauri/Cargo.toml --example wide
+      - name: Bound long text with a 512 MiB DuckDB budget
+        run: python -B -u tools/wide/measure.py long --root "$env:WIDE_ROOT" --engine src-tauri/target/release/examples/wide.exe --report wide-reports --rows "$env:WIDE_ROWS"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: wide-long-${{ matrix.rows }}-${{ github.run_number }}-${{ github.run_attempt }}
+          path: wide-reports/*.json
+          if-no-files-found: warn
+          retention-days: 30
       - name: Build A · 100-column formal history
         run: python -B -u tools/wide/measure.py seedA --root "$env:WIDE_ROOT" --engine src-tauri/target/release/examples/wide.exe --report wide-reports --rows "$env:WIDE_ROWS"
       - name: Stream A into the query library
@@ -59,7 +68,7 @@ jobs:
       - uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: page-ingestA-${{ matrix.rows }}-${{ github.run_number }}-${{ github.run_attempt }}
+          name: wide-ingestA-${{ matrix.rows }}-${{ github.run_number }}-${{ github.run_attempt }}
           path: wide-reports/*.json
           if-no-files-found: warn
           retention-days: 30
@@ -68,7 +77,7 @@ jobs:
       - uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: page-single-${{ matrix.rows }}-${{ github.run_number }}-${{ github.run_attempt }}
+          name: wide-single-${{ matrix.rows }}-${{ github.run_number }}-${{ github.run_attempt }}
           path: wide-reports/*.json
           if-no-files-found: warn
           retention-days: 30
@@ -81,7 +90,7 @@ jobs:
       - uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: page-ingestB-${{ matrix.rows }}-${{ github.run_number }}-${{ github.run_attempt }}
+          name: wide-ingestB-${{ matrix.rows }}-${{ github.run_number }}-${{ github.run_attempt }}
           path: wide-reports/*.json
           if-no-files-found: warn
           retention-days: 30
@@ -90,7 +99,7 @@ jobs:
       - uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: page-lookup-${{ matrix.rows }}-${{ github.run_number }}-${{ github.run_attempt }}
+          name: wide-lookup-${{ matrix.rows }}-${{ github.run_number }}-${{ github.run_attempt }}
           path: wide-reports/*.json
           if-no-files-found: warn
           retention-days: 30
@@ -99,7 +108,7 @@ jobs:
       - uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: page-AB-${{ matrix.rows }}-${{ github.run_number }}-${{ github.run_attempt }}
+          name: wide-AB-${{ matrix.rows }}-${{ github.run_number }}-${{ github.run_attempt }}
           path: wide-reports/*.json
           if-no-files-found: warn
           retention-days: 30
@@ -108,7 +117,7 @@ jobs:
       - uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: page-BA-${{ matrix.rows }}-${{ github.run_number }}-${{ github.run_attempt }}
+          name: wide-BA-${{ matrix.rows }}-${{ github.run_number }}-${{ github.run_attempt }}
           path: wide-reports/*.json
           if-no-files-found: warn
           retention-days: 30
@@ -121,7 +130,7 @@ jobs:
       - uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: page-repeat-${{ matrix.rows }}-${{ github.run_number }}-${{ github.run_attempt }}
+          name: wide-repeat-${{ matrix.rows }}-${{ github.run_number }}-${{ github.run_attempt }}
           path: wide-reports/*.json
           if-no-files-found: warn
           retention-days: 30

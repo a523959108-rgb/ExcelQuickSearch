@@ -6,13 +6,42 @@ import duckdb
 
 MAX_ROWS = 131_072
 MAX_CELLS = 1_048_576
+# The cell budget bounds numeric and short-string columns. Long text can
+# dominate both the JSON vectors and the sort, outside DuckDB's buffer pool.
+MAX_TEXT_BYTES = 8 * 1024 * 1024
 
 
 def row_budget(width):
     return max(1, min(MAX_ROWS, MAX_CELLS // max(1, width)))
 
 
-def _bounds(db, query, params, limit, grouped, stop):
+def _text_slices(db, query, params, key, lo, hi, expected, stop):
+    """Split one oversized source band using only row numbers and byte lengths."""
+    stop()
+    lengths = db.execute(f"""
+        SELECT source_row,raw_bytes FROM ({query}) scoped
+        WHERE source_id=? AND source_row BETWEEN ? AND ? ORDER BY source_row
+    """, [*params, key, lo, hi]).fetchall()
+    if len(lengths) != expected:
+        raise ValueError("文本分段与明细行数不一致，请刷新拆分库后重试。")
+    start = prev = None
+    count = used = 0
+    for row, length in lengths:
+        if prev == row:
+            raise ValueError("来源行号重复，无法按原表顺序读取，请先检查拆分库。")
+        if count and used + length > MAX_TEXT_BYTES:
+            yield (key, start), (key, prev), count
+            used = count = 0
+        if not count:
+            start = row
+        prev = row
+        count += 1
+        used += length
+    if count:
+        yield (key, start), (key, prev), count
+
+
+def _bounds(db, query, params, limit, grouped, stop, *, sizes=None):
     """Sort narrow keys once. Adjacent segments fill a batch, even across sources.
 
     source_row is the physical row in one source, so a band contains at most
@@ -20,17 +49,20 @@ def _bounds(db, query, params, limit, grouped, stop):
     ordinal, rather than the TEMP table's storage order, survives parallel scans.
     """
     groups = "folder,area,customer_name," if grouped else ""
+    if sizes and grouped:
+        raise ValueError("按文本大小读取仅适用于原始行序。")
     stop()
     db.execute(f"""
         CREATE OR REPLACE TEMP TABLE eqs_ordered_bands AS
         SELECT *, row_number() OVER (ORDER BY {"folder,area,customer_name NULLS LAST," if grouped else ""}source_id,lo) AS ordinal
         FROM (
-            SELECT {groups}source_id,min(source_row) AS lo,max(source_row) AS hi,count(*) AS n
-            FROM ({query}) base
+            SELECT {groups}source_id,min(source_row) AS lo,max(source_row) AS hi,count(*) AS n,
+                   {"sum(raw_bytes)" if sizes else "0"} AS bytes_in_band
+            FROM ({sizes or query}) base
             GROUP BY {groups}source_id,source_row // {limit}
         ) bands
     """, params)
-    last = size = 0
+    last = size = used = 0
     first = end = None
     while True:
         stop()
@@ -39,16 +71,20 @@ def _bounds(db, query, params, limit, grouped, stop):
         """, [last]).fetchall()
         if not page:
             break
-        for *key, lo, hi, n, last in page:
+        for *key, lo, hi, n, length, last in page:
             if n > limit:
                 raise ValueError("来源行号重复，无法按原表顺序读取，请先检查拆分库。")
-            if size and size + n > limit:
+            if size and (size + n > limit or used + length > MAX_TEXT_BYTES):
                 yield first, end, size
-                size = 0
+                size = used = 0
+            if sizes and length > MAX_TEXT_BYTES:
+                yield from _text_slices(db, sizes, params, key[0], lo, hi, n, stop)
+                continue
             if not size:
                 first = (*key, lo)
             end = (*key, hi)
             size += n
+            used += length
         if len(page) < 2048:
             break
     if size:
@@ -132,7 +168,7 @@ def _drop_ranges(db):
         db.execute("DROP TABLE IF EXISTS temp.main.eqs_ordered_bands")
 
 
-def ordered_rows(db, query, params, width, total, stop, *, grouped=False):
+def ordered_rows(db, query, params, width, total, stop, *, grouped=False, sizes=None):
     """The base query includes source_id and source_row but no ORDER BY."""
     # In DuckDB 1.5 a parallel Relation.fetchone() with insertion order
     # disabled can deliver sorted chunks in task completion order, even for
@@ -142,9 +178,9 @@ def ordered_rows(db, query, params, width, total, stop, *, grouped=False):
     order = ("folder,area,customer_name NULLS LAST," if grouped else "") + "source_id,source_row"
     sql = f"SELECT * EXCLUDE(source_id,source_row) FROM ({query}) base"
     budget = row_budget(width)
-    batched = total > budget
+    batched = total > budget or sizes is not None
     if batched:
-        ranges = _bounds(db, query, params, budget, grouped, stop)
+        ranges = _bounds(db, query, params, budget, grouped, stop, sizes=sizes)
     else:
         ranges = [(None, None, None)]
     try:

@@ -115,11 +115,24 @@ def info(store, message):
                 bytes=store.path.stat().st_size, batches=batches, blockBytes=block, message=message)
 
 
-def display_columns(store):
+def physical_columns(store):
     fields = store.fields()
     # Never splice a user-provided field name into SQL. The physical column
     # numbers come from the original splitter's columns_catalog INTEGER keys.
     ids = dict(store.db.execute("SELECT field_key,id FROM columns_catalog").fetchall())
+    return {label: f"f{int(ids[key])}" for label, (_, key) in fields.items()}
+
+
+def source_sizes(physical):
+    # Read byte lengths of the STRING arms only, before turning the full
+    # UNION rows into JSON. Keep expression depth logarithmic for wide books.
+    parts = [f"coalesce(strlen({col}.s),0)" for col in physical.values()]
+    while len(parts) > 1:
+        parts = ["(" + "+".join(parts[i:i+16]) + ")" for i in range(0, len(parts), 16)]
+    return f"SELECT source_id,source_row,{parts[0]} AS raw_bytes FROM details"
+
+
+def display_columns(physical):
     def display(col):
         # Fast paths for text / BIGINT. m is always DECIMAL(38,12): strip
         # fractional padding up to the dot, never zeros from the integer.
@@ -127,7 +140,7 @@ def display_columns(store):
         return (f"coalesce({col}.s,{col}.i::VARCHAR,"
                 f"rtrim(rtrim({col}.m::VARCHAR,'0'),'.'),{col}::VARCHAR,'')")
 
-    return {label: display(f"f{int(ids[key])}") for label, (_, key) in fields.items()}
+    return {label: display(col) for label, col in physical.items()}
 
 
 def display_row(row):
@@ -135,7 +148,7 @@ def display_row(row):
 
 
 def lookup(store, args, event=None):
-    columns = display_columns(store)
+    columns = display_columns(physical_columns(store))
     if not columns:
         return dict(fields=[], rows=[], total=0)
     field = args["field"]
@@ -160,7 +173,8 @@ def lookup(store, args, event=None):
 
 def query_source(store, event, emit):
     """Stream the current committed detail rows to the parent over its private pipe."""
-    columns = display_columns(store)
+    physical = physical_columns(store)
+    columns = display_columns(physical)
     total = store.db.execute("SELECT count(*) FROM details").fetchone()[0]
     if not columns or not total:
         raise ValueError("拆分库暂无可查询的明细，请先在拆分工作台导入数据。")
@@ -179,7 +193,8 @@ def query_source(store, event, emit):
     budget = SOURCE_BYTES - len(prefix) - len(suffix)
     chunk = []
     size = count = 0
-    for row in ordered_rows(store.db, query, [], len(columns), total, lambda: cancelled(event)):
+    for row in ordered_rows(store.db, query, [], len(columns), total, lambda: cancelled(event),
+                            sizes=source_sizes(physical)):
         cancelled(event)
         data = row[0].encode("utf-8")
         if len(data) > budget:

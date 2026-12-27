@@ -5,10 +5,10 @@ mod browse;
 mod column_filter;
 mod layout;
 mod linked;
-pub(super) mod linked_page;
 #[cfg(test)]
 mod scan_tests;
 mod source_filter;
+pub(super) mod split_page;
 use super::*;
 pub(super) use alignment::{align, preview as align_preview, visit as visit_alignment};
 pub(super) use linked::{linked_preview, linked_targets};
@@ -941,6 +941,18 @@ pub(super) fn run_with(
             && s.chars()
                 .all(|c| c.is_ascii_digit() || ('\u{3400}'..='\u{9fff}').contains(&c))
     });
+    let single_scope = !extended
+        && !yes(&a["searchFormulas"])
+        && !yes(&a["visibleOnly"])
+        && !special
+        && !planned
+        && !sort
+        && !simple_union
+        && rules.is_empty()
+        && filters.is_empty()
+        && batch.is_none()
+        && !expand
+        && op == "search";
     let browsing = (display || profile.is_some())
         && !expand
         && !planned
@@ -981,25 +993,23 @@ pub(super) fn run_with(
     let mut lookup = planned
         .then(|| c.prepare(&format!("SELECT {FIELDS} FROM {view} a WHERE a.row_id=?1")))
         .transpose()?;
-    let mut ready_page = if browsing && op == "search" && !simple_union {
-        match (&mut linked, coverage, &envelope) {
-            (Some(cell), Some(cache), Some(bounds)) if bounds.single.is_some() => {
-                linked_page::Request {
-                    c,
-                    a,
-                    rev,
-                    pref: &pref,
-                    view,
-                    cache,
-                    bounds,
-                    terms: &params[0],
-                    offset,
-                    limit,
-                    quick,
-                    by_source,
-                }
-                .run(cell, &ensure_current)?
+    let mut ready_page = if single_scope {
+        match (coverage, &envelope) {
+            (Some(cache), Some(bounds)) if bounds.single.is_some() => split_page::Request {
+                c,
+                a,
+                rev,
+                pref: &pref,
+                view,
+                cache,
+                bounds,
+                terms: &params[0],
+                offset,
+                limit,
+                quick,
+                by_source,
             }
+            .run(linked.as_mut(), &q, &ensure_current)?,
             _ => None,
         }
     } else {

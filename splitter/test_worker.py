@@ -289,6 +289,34 @@ class SplitWorkerTests(unittest.TestCase):
                                    "true" if i % 2 == 0 else "false", "0.125"] +
                              [""] * 94 + [str(9223372036854775807 - i)])
         self.assertEqual(dispatch("lookup", dict(self.query, offset=n-24))["rows"], rows[-24:])
+        with patch("ordered.MAX_TEXT_BYTES", 64 * 1024):
+            self.assertEqual(self.read_source(), (names, rows))
+
+    def test_mid_sheet_long_notes_do_not_change_order_or_rewrite_the_source(self):
+        from core import sheet_columns
+        from warehouse import CELL
+        from ordered import _text_slices
+        headers = [f"字段{i}" for i in range(100)]
+        note = "长备注\n" * 4000
+        with closing(Warehouse(self.db)) as store, store.transaction():
+            store.prepare_columns([sheet_columns(headers)], None)
+            store.db.execute("INSERT INTO sources VALUES (1,'long','wide.xlsx','明细','hash',1050)")
+            store.db.execute(f"""
+                INSERT INTO details (source_id,source_row,f0,f99)
+                SELECT 1,i+2,union_value(i:=i)::{CELL},
+                       CASE WHEN i BETWEEN 400 AND 650 THEN union_value(s:=?::VARCHAR)::{CELL} END
+                FROM range(1050) t(i) ORDER BY i DESC
+            """, [note])
+            store.publish("long", None)
+        before = Path(self.db).read_bytes()
+        with patch("ordered._text_slices", wraps=_text_slices) as split:
+            names, rows = self.read_source()
+        split.assert_called_once()
+        self.assertEqual(names, headers)
+        self.assertEqual(len(rows), 1050)
+        for i, row in enumerate(rows):
+            self.assertEqual(row, [str(i)] + [""] * 98 + [note if 400 <= i <= 650 else ""])
+        self.assertEqual(Path(self.db).read_bytes(), before)
 
     def test_query_source_rejects_invalid_empty_missing_and_extra_arguments(self):
         db = Path(self.db)

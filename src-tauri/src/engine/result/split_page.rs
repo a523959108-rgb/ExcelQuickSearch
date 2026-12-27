@@ -1,4 +1,4 @@
-//! Single split-block link. An exact count already visits every candidate.
+//! Single split-block lookup, either linked or by a simple search term. An exact count already visits every candidate.
 //! Retain just the accepted positions so a page change never needs to rescan
 //! millions of 100-column rows. Each page reads fresh rows (including pins)
 //! from the public view inside the same read transaction.
@@ -14,7 +14,7 @@ struct Key {
     sheet: i64,
     lo: i64,
     hi: i64,
-    link: [u8; 32],
+    lookup: [u8; 32],
 }
 
 #[cfg(test)]
@@ -127,10 +127,55 @@ pub(super) struct Request<'a> {
     pub by_source: bool,
 }
 
+fn term(q: &Query) -> Option<(&str, &str, bool)> {
+    match q {
+        Query::And(q) | Query::Or(q) if q.len() == 1 => term(&q[0]),
+        Query::Term {
+            field,
+            value,
+            exact,
+        } if !matches!(field.as_str(), "file" | "sheet") => Some((field, value, *exact)),
+        _ => None,
+    }
+}
+
+enum Test<'a> {
+    Link(&'a linked::LinkedCell),
+    Han(&'a str),
+    Column(alignment::projection::Projection, &'a str, bool),
+}
+
+impl Test<'_> {
+    fn passes(&self, raw: &[u8]) -> Fallible<bool> {
+        match self {
+            Self::Link(cell) => cell
+                .projected(raw)?
+                .ok_or_else(|| "联查列已更改，请刷新".into()),
+            Self::Column(col, needle, exact) => Ok(col
+                .read(raw, &|s| query::matches_text(s, needle, *exact))?
+                .0),
+            Self::Han(word) => {
+                // A sequence of Han characters cannot cross the JSON cell
+                // separators. Serialized \u escapes can hide a real match.
+                if std::str::from_utf8(raw)?.contains(word) {
+                    return Ok(true);
+                }
+                if !raw.contains(&b'\\') {
+                    return Ok(false);
+                }
+                Ok(serde_json::from_slice::<Vec<String>>(raw)?
+                    .iter()
+                    .any(|s| s.contains(word)))
+            }
+        }
+    }
+}
+
 impl Request<'_> {
     pub fn run(
         &self,
-        cell: &mut linked::LinkedCell,
+        mut cell: Option<&mut linked::LinkedCell>,
+        q: &Query,
         check: &impl Fn() -> Fallible<()>,
     ) -> Fallible<Option<Page>> {
         let Some((sheet, flags)) = &self.bounds.single else {
@@ -146,11 +191,16 @@ impl Request<'_> {
             sheet: *sheet,
             lo,
             hi,
-            link: Sha256::digest(serde_json::to_vec(&self.a["linkedCell"])?).into(),
+            lookup: Sha256::digest(serde_json::to_vec(&(
+                &self.a["linkedCell"],
+                &self.a["query"],
+                &self.pref["aliases"],
+            ))?)
+            .into(),
         };
         let prior = self
             .cache
-            .linked
+            .split_page
             .lock()
             .ok()
             .and_then(|slot| slot.as_ref().filter(|m| m.key == key).cloned());
@@ -181,9 +231,11 @@ impl Request<'_> {
             {
                 return Ok(None);
             }
-            cell.accepts(&mut h, self.pref, self.a);
-            if cell.projected(row.get_ref(8)?.as_bytes()?)?.is_none() {
-                return Ok(None);
+            if let Some(cell) = cell.as_deref_mut() {
+                cell.accepts(&mut h, self.pref, self.a);
+                if cell.projected(row.get_ref(8)?.as_bytes()?)?.is_none() {
+                    return Ok(None);
+                }
             }
             h
         };
@@ -191,6 +243,32 @@ impl Request<'_> {
         let found = if let Some(saved) = prior {
             saved
         } else {
+            let test = if let Some(lookup) = cell.as_deref() {
+                Test::Link(lookup)
+            } else if let Some((field, value, exact)) = term(q) {
+                if field.is_empty()
+                    && !exact
+                    && !value.is_empty()
+                    && value
+                        .chars()
+                        .all(|c| ('\u{3400}'..='\u{9fff}').contains(&c))
+                {
+                    Test::Han(value)
+                } else {
+                    let mut cols = (0..sample.headers.len())
+                        .filter(|&i| query::allows(&sample, self.pref, self.a, field, i));
+                    let (Some(i), None) = (cols.next(), cols.next()) else {
+                        return Ok(None);
+                    };
+                    Test::Column(
+                        alignment::projection::Projection::new(i, &[], sample.headers.len()),
+                        value,
+                        exact,
+                    )
+                }
+            } else {
+                return Ok(None);
+            };
             let mut positions = Positions::default();
             let mut empty = vec![true; sample.headers.len()];
             // A column absent from the entire sheet is also absent here.
@@ -215,7 +293,7 @@ impl Request<'_> {
                 }
                 scanned += 1;
                 let raw = row.get_ref(1)?.as_bytes()?;
-                if !cell.projected(raw)?.ok_or("联查列已更改，请刷新")? {
+                if !test.passes(raw)? {
                     continue;
                 }
                 let id = row.get::<_, i64>(0)?;
@@ -243,14 +321,18 @@ impl Request<'_> {
                 return Ok(None);
             };
             let mut h = read(row, self.by_source)?;
-            if !cell.accepts(&mut h, self.pref, self.a) {
+            let matches = match cell.as_deref_mut() {
+                Some(cell) => cell.accepts(&mut h, self.pref, self.a),
+                None => q.accepts(&mut h, self.pref, self.a, false),
+            };
+            if !matches {
                 return Ok(None);
             }
             hits.push(h);
         }
         check()?;
         if cold && found.rows.count > SPARSE {
-            if let Ok(mut slot) = self.cache.linked.lock() {
+            if let Ok(mut slot) = self.cache.split_page.lock() {
                 *slot = Some(Arc::clone(&found));
             }
         }

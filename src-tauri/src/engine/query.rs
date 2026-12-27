@@ -394,13 +394,7 @@ impl Query {
                 value,
                 exact,
             } => {
-                let test = |s: &str| {
-                    if *exact {
-                        normalized(s.trim()) == value.as_str()
-                    } else {
-                        normalized(s).contains(value)
-                    }
-                };
+                let test = |s: &str| matches_text(s, value, *exact);
                 match field.as_str() {
                     "file" => return test(&h.file),
                     "sheet" => return test(&h.sheet),
@@ -436,6 +430,14 @@ impl Query {
                 found
             }
         }
+    }
+}
+
+pub(super) fn matches_text(s: &str, value: &str, exact: bool) -> bool {
+    if exact {
+        normalized(s.trim()) == value
+    } else {
+        normalized(s).contains(value)
     }
 }
 

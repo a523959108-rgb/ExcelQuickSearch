@@ -11,7 +11,7 @@ from core import sheet_columns
 from warehouse import CELL, Warehouse
 
 
-def fields(side, rows):
+def fields(side, rows, *, long_owner=False):
     """One logical order line per row. A and B have different orders and column names."""
     headers, expressions = [], []
 
@@ -33,7 +33,7 @@ def fields(side, rows):
     col("分区", "s", "['北区','南区','东区','西区'][(seq//7)%4+1]")
     col("项目名称", "s", "'项目' || (seq%25001)::VARCHAR")
     col("合同号", "s", "'HT-' || lpad((seq//4)::VARCHAR,8,'0')")
-    col("负责人", "s", "'员工' || (seq%782)::VARCHAR")
+    col("负责人", "s", "repeat('测',8192) || seq::VARCHAR" if long_owner else "'员工' || (seq%782)::VARCHAR")
     col("签单日期", "s", "(DATE '2025-01-01'+(seq%365)::INTEGER)::VARCHAR")
     col("备注", "s", "'账期 ' || (seq%12+1)::VARCHAR || ' 月，到期需复核 ' || (seq%17)::VARCHAR",
         "seq%4<>1")
@@ -94,4 +94,55 @@ def create(path, side, rows, reserve_mib=2048, step=print):
         assert db.execute("SELECT count(*),count(f4),count(f99) FROM details").fetchone() == (
             rows, rows*99//100, rows)
     return path.stat().st_size
+
+
+def long_text(root, result):
+    """This used to exhaust a 512 MiB DuckDB budget with only 20,000 rows."""
+    import hashlib
+    import json
+    import tempfile
+    from unittest.mock import patch
+    import worker
+    from checks import check, verify
+
+    n = 20_000
+    result.update(rows=n, characters=8192, duckdbMiB=512)
+    with tempfile.TemporaryDirectory(prefix="long-text-", dir=root) as tmp:
+        lib = Path(tmp) / "long.duckdb"
+        headers, columns = fields("A", n, long_owner=True)
+        with closing(Warehouse(lib)) as store:
+            store.db.execute("SET threads=1")
+            store.db.execute("SET memory_limit='384MiB'")
+            with store.transaction():
+                store.prepare_columns([sheet_columns(headers)], None)
+                store.db.execute("INSERT INTO sources VALUES (?,?,?,?,?,?)",
+                                 [1, "test", "synthetic.xlsx", "明细", "test", n])
+                store.db.execute(f"""INSERT INTO details SELECT 1,seq+2,DATE '2026-04-15',{columns}
+                                    FROM (SELECT i seq,i k,15 d FROM range({n}) r(i))""")
+                store.publish("test", None)
+            store.checkpoint()
+        result["sourceBytes"] = lib.stat().st_size
+        digest = hashlib.sha256()
+        body = "测" * 8192
+        seen = size = 0
+
+        def receive(data):
+            nonlocal seen, size
+            digest.update(data)
+            message = json.loads(data)
+            if not size:
+                check(message["source"] == dict(headers=headers, total=n), "Wrong long text headers")
+            else:
+                for row in message["chunk"]:
+                    verify("A", n, seen+1, row)
+                    check(row[9] == body + str(seen), "Long text truncated or reordered")
+                    seen += 1
+            size += len(data)
+
+        t = time.monotonic()
+        with patch.object(worker, "import_budget_mib", return_value=512):
+            target = worker.dispatch("query_source", dict(db=str(lib)), emit=receive)
+        result["ms"]["validateStream"] = round(1000*(time.monotonic()-t), 3)
+        check(seen == target["rows"] == n, "Incomplete long text stream")
+        result.update(streamBytes=size, streamDigest=digest.hexdigest())
 

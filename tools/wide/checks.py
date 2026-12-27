@@ -90,6 +90,35 @@ def region_b(n, skip, take):
     return positions
 
 
+def region_pages(find, name, n, label_prefix, **criteria):
+    for quick in (True, False):
+        page = find(f"{label_prefix}_{'quick' if quick else 'total'}",
+                    **criteria,
+                    quick=quick, limit=50)
+        check(len(page["items"]) == 50 and all(hit["values"][6] == "北区" for hit in page["items"]),
+              "Wrong regional filter")
+        if not quick:
+            check(page["total"] == n//28*7 + min(n%28, 7), "Incorrect total for 北区")
+    # Jump by rank, then validate source order including the permuted B
+    # sheet. The expected positions use an independent 28-row cycle.
+    total = page["total"]
+    for label, offset in (("middle", total//2), ("last", total-50), ("back", 0)):
+        window = find(f"{label_prefix}_{label}", group=page["groups"][0]["key"],
+                      **criteria,
+                      quick=True, itemsOnly=True, limit=50, offset=offset)
+        check(len(window["items"]) == 50 and window["hasMore"] == (offset+50 < total),
+              f"Wrong regional page {label}")
+        if name == "A":
+            expected = [i//7*28+i%7 for i in range(offset, offset+50)]
+        else:
+            # B wraps every n/37 rows. Count matches over full cycles
+            # per segment. Do not allocate a Python list of n positions.
+            expected = region_b(n, offset, 50)
+        for pos, hit in zip(expected, window["items"], strict=True):
+            verify(name, n, pos+1, hit["values"])
+            check(hit["values"][6] == "北区", "Non-match in regional page")
+
+
 def query(call, n, result, pair, extended=False):
     _, tabs = library(call, n, pair)
     for name, tab in tabs.items():
@@ -133,32 +162,12 @@ def query(call, n, result, pair, extended=False):
                 verify(name, n, physical(key, name, n), linked["items"][0]["values"])
             result[f"{source_name}to{name}_{method}"] = summary(samples)
         if extended:
-            for quick in (True, False):
-                page = find(f"region_{'quick' if quick else 'total'}",
-                            linkedCell=dict(source=source, column="分区", value="北区", matchMode="exact"),
-                            quick=quick, limit=50)
-                check(len(page["items"]) == 50 and all(hit["values"][6] == "北区" for hit in page["items"]),
-                      "Wrong regional filter")
-                if not quick:
-                    check(page["total"] == n//28*7 + min(n%28, 7), "Incorrect total for 北区")
-            # Jump by rank, then validate source order including the permuted B
-            # sheet. The expected positions use an independent 28-row cycle.
-            total = page["total"]
-            for label, offset in (("middle", total//2), ("last", total-50), ("back", 0)):
-                window = find(f"region_{label}", group=page["groups"][0]["key"],
-                              linkedCell=dict(source=source, column="分区", value="北区", matchMode="exact"),
-                              quick=True, itemsOnly=True, limit=50, offset=offset)
-                check(len(window["items"]) == 50 and window["hasMore"] == (offset+50 < total),
-                      f"Wrong regional page {label}")
-                if name == "A":
-                    expected = [i//7*28+i%7 for i in range(offset, offset+50)]
-                else:
-                    # B wraps every n/37 rows. Count matches over full cycles
-                    # per segment. Do not allocate a Python list of n positions.
-                    expected = region_b(n, offset, 50)
-                for pos, hit in zip(expected, window["items"], strict=True):
-                    verify(name, n, pos+1, hit["values"])
-                    check(hit["values"][6] == "北区", "Non-match in regional page")
+            link = dict(source=source, column="分区", value="北区", matchMode="exact")
+            region_pages(find, name, n, "region", linkedCell=link)
+            region_pages(find, name, n, "unqualified", query="北区")
+            region_pages(find, name, n, "qualified", query="分区:北区")
+            miss = find("switch_field", query="项目名称:北区")
+            check(not miss["items"] and not miss["total"], "Stale page from previous filter")
         if name == "B":
             for key, expected in ((1, 0), (3, 2)):
                 linked = find(f"duplicates{key}", linkedCell=dict(source=source, column=source["column"],
