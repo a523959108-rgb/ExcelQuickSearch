@@ -4,7 +4,15 @@ Windows 本地表格检索、批量对账、图钉对照和带列头导出。数
 
 ## 0.6.0-beta.5 · 千万行拆分与整库联查
 
-[大库操作与复测指南](docs/beta6/scale-065.md) · [变更说明](CHANGELOG.md)
+[下载 Windows x64 安装包](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.5/ExcelQuickSearch-0.6.0-beta.5-x64-setup.exe) · [便携版](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.5/ExcelQuickSearch-0.6.0-beta.5-x64-portable.zip) · [发布说明](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.6.0-beta.5) · [SHA-256](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.5/SHA256SUMS.txt) · [稳定版 0.4.0](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.4.0)
+
+默认分支 `main` 保留稳定版 0.4.0 源码。双工作台和千万行支持见 [Beta 分支](https://github.com/a523959108-rgb/ExcelQuickSearch/tree/beta) 或 [本次发布的源码](https://github.com/a523959108-rgb/ExcelQuickSearch/tree/v0.6.0-beta.5)。
+
+已安装 0.6.0-beta.1 或更新版本时，可在右上角点「Beta 更新 → 更新并重启」。便携版请解压到新目录并保留原来的数据。
+
+[10 步演练和 5 本样表](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.5/ExcelQuickSearch-Beta5-checks.zip) · [大库操作与复测指南](docs/beta6/scale-065.md) · [样表 05–10](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.5/ExcelQuickSearch-0.6.0-beta.5-samples.zip) · [变更说明](CHANGELOG.md)
+
+[Windows 测试报告](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.5/Windows-tests.md) · [千万行实测记录](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.5/Windows-10M.json) · [百万行检索样本](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.5/Windows-benchmark.csv) · [构建与测试](https://github.com/a523959108-rgb/ExcelQuickSearch/actions/runs/52121074526) · [构建提交](https://github.com/a523959108-rgb/ExcelQuickSearch/commit/d846bdf6f6a030439bcf893d68aec91c8ae48a62)
 
 | 使用场景 | 本版操作 |
 | --- | --- |
@@ -14,11 +22,15 @@ Windows 本地表格检索、批量对账、图钉对照和带列头导出。数
 | 比对期间正式库更新 | 继续使用原快照。保存结果后手动刷新，读取阶段可以取消。核验通过后切换到新快照 |
 | 刷新或移除大快照 | 优化旧索引清理，保留临时表及已停用来源。移除快照只影响查询副本，数据库文件的空闲空间可留给下次写入 |
 
-**升级前备份正式库**，为临时文件、查询索引和刷新时并存的新旧快照留足空间。原快照可以直接使用，手动刷新后会重算非空列统计。普通同步和强制重建都不会替你刷新拆分库。千万行回归使用 8 列合成历史库，实际耗时和磁盘需求取决于表宽与内容。
+**升级前备份正式拆分库和查询库**，为临时文件、查询索引和刷新时并存的新旧快照留足空间。原快照可以直接使用，手动刷新后会重算非空列统计。普通同步和强制重建都不会替你刷新拆分库。千万行回归使用 8 列合成历史库，实际耗时和磁盘需求取决于表宽与内容。
 
-### 上一版 0.6.0-beta.4 · 拆分按选定客户交付，跨表核对保留原选择
+**Windows 实测**　用 10 份合成来源构造 20 天、8 列的 1,000 万行历史库。17 个客户共导出 18 个工作簿，程序逐行回读。另用两份 50 万行 Excel 分别新增和重报，最后保留 1,050 万行。查询专项将原 1,000 万行整库接入，和 3 行临时名单做双向比对，移除快照后临时表仍在。
 
-[下载 Windows x64 安装包](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.4/ExcelQuickSearch-0.6.0-beta.4-x64-setup.exe) · [下载便携版](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.4/ExcelQuickSearch-0.6.0-beta.4-x64-portable.zip) · [样表 05–10](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.4/ExcelQuickSearch-0.6.0-beta.4-samples.zip) · [发布说明和校验值](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.6.0-beta.4) · [稳定版 0.4.0](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.4.0)
+**耗时和容量参考**　本次 Windows 云端全量导出用时 28 分 37 秒，导出阶段记录的测试进程峰值工作集约 557 MiB。首次接入快速查询用时 21 分 50 秒，查询库主文件约 2.69 GiB。刷新时新旧两版会同时占用磁盘，请另外为临时文件留出空间。实际宽表和长文本可能占用更多内存与磁盘。
+
+**想先试一遍**　解压上面的「10 步演练」，打开「验收清单.html」。用独立的空库依次导入、重报和联查，按页面上的预期行数核对。勾选进度保存在当前浏览器，反馈可导出到本地。
+
+### 上一版 0.6.0-beta.4 · 拆分交付与跨表核对
 
 [27 项修复与回归用例](docs/beta6/review-064.md) · [交互验收清单和 19 本样表](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.4/ExcelQuickSearch-Beta4-27-checks.zip) · [Windows 测试报告](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.4/Windows-tests.md) · [百万行压测数据](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.4/Windows-benchmark.csv) · [构建与测试](https://github.com/a523959108-rgb/ExcelQuickSearch/actions/runs/52106803352) · [构建提交](https://github.com/a523959108-rgb/ExcelQuickSearch/commit/37e8fa3ca6740c76147aa18b28716a14df1454f3)
 

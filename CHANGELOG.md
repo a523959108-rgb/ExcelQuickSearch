@@ -2,7 +2,9 @@
 
 ## 0.6.0-beta.5 · 千万行拆分与整库联查
 
-[操作步骤、容量边界与复测命令](docs/beta6/scale-065.md)
+[Windows 下载](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.6.0-beta.5) · [操作步骤、容量边界与复测命令](docs/beta6/scale-065.md) · [10 步演练和 5 本样表](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.5/ExcelQuickSearch-Beta5-checks.zip)
+
+[Windows 测试报告](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.5/Windows-tests.md) · [千万行实测记录](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.5/Windows-10M.json) · [百万行检索样本](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.5/Windows-benchmark.csv) · [构建与测试](https://github.com/a523959108-rgb/ExcelQuickSearch/actions/runs/52121074526) · [构建提交](https://github.com/a523959108-rgb/ExcelQuickSearch/commit/d846bdf6f6a030439bcf893d68aec91c8ae48a62)
 
 - **拆分交付**　按来源和分组坐标分批排序，列越多，每批行数越少。修复多线程读取时同组明细可能分散、重复写入同一文件的问题。分组顺序或行数异常会停止交付。明细深分页先定位行号再取值。
 - **预览和分卷**　显示全部分组数、最大组行数、需要分卷的组数、单卷上限和预计文件数。预览列表超过 100 组时说明显示范围。
@@ -10,6 +12,7 @@
 - **大快照更新和移除**　减少大批删除引起的全文索引反复合并。大快照占主要空间时，新索引与数据一起切换。多个大型来源共用一库时按批清理。新增加密库重开、切换失败回滚、停用来源保留与公式检索回归。
 - **浏览与比对**　连续快照直达指定行，缓存非空列信息。批量比对按数据量选择建索引的一侧，估算超出预算时分批处理，保留一对多结果和未匹配项。
 - **回归**　加入千万行全量分卷和逐行回读、50 万行新增与同日替换、真实拆分程序整库接入查询、双向联查比对、末页、移除快照与来源摘要校验。另测小批次、空客户、分页边界、取消、异常清理和加密查询库。
+- **Windows 验证**　1,000 万行分成 17 组、18 份文件，逐行回读一致。50 万行新增和同日替换后总数 1,050 万。另测整库快照、双向比对、移除后仅余 3 行临时名单，拆分库摘要一致。安装版从 Beta 4 升级，便携版下载校验后的 ZIP。
 
 ## 0.6.0-beta.4 · 27 项复审修复
 
