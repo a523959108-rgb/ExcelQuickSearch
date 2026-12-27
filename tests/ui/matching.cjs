@@ -47,7 +47,33 @@ async function run(kind){
   }else{
    await click('左右联查')
    await choose(label('联查主表'),'1主表.xlsx')
-   if(kind==='L01'){
+   if(kind==='L03'){
+    // Hold the first menu read so cancellation and stale response handling
+    // are exercised even with the single-row fixture.
+    await p.evaluate(()=>{
+     const real=window.__eqsRust
+     window.__eqsRust=async(cmd,args)=>{
+      if(args?.op==='lookup_values'&&!args.args.searchValue&&!window.held){
+       window.held=args.args.screenId
+       await new Promise(res=>{window.releaseValues=res})
+      }
+      return real(cmd,args)
+     }
+    })
+    await p.getByRole('button',{name:'筛选主表列 合同ID',exact:true}).click()
+    const panel=p.getByRole('dialog')
+    await p.waitForFunction(()=>window.held)
+    await panel.locator('input').first().fill('HT-001')
+    await panel.getByText('HT-001',{exact:true}).waitFor()
+    await p.waitForFunction(()=>window.calls.some(a=>a.args?.op==='cancel_screen'&&a.args.args.screenId===window.held))
+    await p.evaluate(()=>window.releaseValues())
+    await panel.locator('.ls-choices label').filter({hasText:'HT-001'}).locator('input').check()
+    await click('应用筛选')
+    await p.getByText('合同ID = HT-001',{exact:true}).first().waitFor()
+    await p.waitForFunction(()=>window.calls.some(a=>a.args?.op==='search'&&a.args.args?.sourceFilters?.[0]?.values[0]==='ht-001'))
+    await click('清空列筛选')
+    await p.locator('.lookup-source td button[title="HT-001"]').first().waitFor()
+   }else if(kind==='L01'){
     await p.locator('.lookup-source td button[title="HT-001"]').first().click()
     const choices=p.getByRole('dialog').locator('label')
     await choices.filter({hasText:'合同ＩＤ'}).first().waitFor()
@@ -116,4 +142,4 @@ async function run(kind){
   process.exitCode=1
  }finally{await browser.close()}
 }
-;(async()=>{for(const name of (process.argv.slice(2).length?process.argv.slice(2):['B01','L01','L02','L02name','V01']))await run(name)})()
+;(async()=>{for(const name of (process.argv.slice(2).length?process.argv.slice(2):['B01','L01','L02','L02name','L03','V01']))await run(name)})()

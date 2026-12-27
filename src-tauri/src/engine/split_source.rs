@@ -1,6 +1,7 @@
 //! A split source is a read-only, manually refreshed snapshot. Only the query
 //! database is opened here. The splitter owns authorization and the DuckDB reader.
 use super::*;
+pub(super) mod facets;
 mod full_text;
 
 pub(super) const PREFIX: &str = "eqs:split:";
@@ -128,6 +129,7 @@ struct Writer<'a> {
     bytes: usize,
     present: Vec<bool>,
     pending: Vec<usize>,
+    facets: facets::Builder,
 }
 
 impl Writer<'_> {
@@ -156,6 +158,7 @@ impl Writer<'_> {
                     params![self.version, self.width, total, raw, hash(&raw), r#"{"splitSource":true}"#],
                 )?;
                 self.sheet = Some(self.c.last_insert_rowid());
+                self.facets = facets::Builder::start(self.c, self.width, self.total)?;
             }
             Frame::Chunk(rows) => {
                 let sheet = self.sheet.ok_or(INVALID)?;
@@ -165,6 +168,7 @@ impl Writer<'_> {
                 {
                     return Err(INVALID.into());
                 }
+                self.facets.push(self.c, sheet, &rows)?;
                 // Precompute column presence for the *complete* snapshot.
                 // A normally empty column should not force 10M JSON parses
                 // each time a user selects the source in the tree.
@@ -241,7 +245,7 @@ pub fn index_split_source(
         let mut staged = false;
         let job = (|| -> Fallible<Stats> {
             let replacement = full_text::Replacement::start(&tx, old, version)?;
-            let mut writer = Writer { c: &c, task, version, sheet: None, width: 0, total: 0, written: 0, bytes: 0, present: vec![], pending: vec![],
+            let mut writer = Writer { c: &c, task, version, sheet: None, width: 0, total: 0, written: 0, bytes: 0, present: vec![], pending: vec![], facets: facets::Builder::default(),
                 replacement: replacement.as_ref().map(|r| r.target()) };
             let mut start = 0;
             // Take/replace the transaction on batch boundaries. An error drops
@@ -275,6 +279,7 @@ pub fn index_split_source(
             if count != writer.total || count != writer.written || count != reported {
                 return Err(INVALID.into());
             }
+            writer.facets.finish(&tx, writer.sheet.ok_or(INVALID)?)?;
             let stamp = now();
             let bits: String = writer.present.iter().map(|&v| if v { '1' } else { '0' }).collect();
             tx.execute("UPDATE file_versions SET fingerprint=?1 WHERE id=?2 AND state='staging'",
@@ -586,6 +591,124 @@ mod tests {
             },
             |_, _| {},
         )
+    }
+
+    #[test]
+    fn indexed_regions_choices_and_legacy_pages_match_the_full_scan() -> Fallible<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = tmp.path().join("地区.db");
+        init(&db)?;
+        let id = command(&db, "get", json!({}))?["dbId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let src = tmp.path().join("测试.duckdb");
+        fs::write(&src, b"original")?;
+        let n = 8192 + 7;
+        let load = |reversed: bool| {
+            index_split_source(
+                &db,
+                &id,
+                &src,
+                |send| {
+                    send(
+                        json!({"source":{"headers":["分区","层级","客户","币种","南区字段","全空"],"total":n}}),
+                    )?;
+                    for start in (0..n).step_by(256) {
+                        let chunk = (start..(start + 256).min(n))
+                            .map(|i| {
+                                let north = (i % 2 == 0) != reversed;
+                                json!([
+                                    if north { "北区" } else { "南区" },
+                                    (["a", "Ａ", " A ", "B", ""][i % 5]),
+                                    format!("客户{i:05}"),
+                                    if i % 4 == 1 { "USD" } else { "CNY" },
+                                    if north { "" } else { "仅南区" },
+                                    ""
+                                ])
+                            })
+                            .collect::<Vec<_>>();
+                        send(json!({"chunk":chunk}))?;
+                    }
+                    Ok(n)
+                },
+                |_, _| {},
+            )
+        };
+        load(false)?;
+        let tab = &command(&db, "catalog", json!({}))?[0];
+        let cache = coverage::Cache::default();
+        let run = |op: &str, mut args: Value| -> Fallible<Value> {
+            for k in ["sheet", "fileId", "block"] {
+                args[k] = tab[k].clone();
+            }
+            args["groupBy"] = "sheet".into();
+            let c = open(&db)?;
+            let a = result::run_with(&c, &args, op, None, Some(&cache))?.0;
+            let b = result::run(&c, &args, op)?.0;
+            for k in ["items", "groups", "total", "hasMore", "sheetCounts"] {
+                assert_eq!(a[k], b[k], "{k}, {args}");
+            }
+            Ok(a)
+        };
+        let north = json!({"column":"分区","values":["北区"]});
+        let south = json!({"column":"分区","values":["南区"]});
+        let level = json!({"column":"层级","values":[" a ",""]});
+        let client = json!({"column":"客户","values":["客户00000","客户00001","客户08198"]});
+        let req = json!({"sourceFilters":[north],"limit":20,"offset":4080});
+        let page = run("search", req.clone())?;
+        assert_eq!(page["total"], 4100);
+        assert_eq!(page["groups"][0]["empty"], json!(["南区字段", "全空"]));
+        assert_eq!(
+            run("search", json!({"sourceFilters":[south]}))?["total"],
+            4099
+        );
+        assert_eq!(
+            run("search", json!({"sourceFilters":[north,client]}))?["total"],
+            2
+        );
+        run(
+            "search",
+            json!({"sourceFilters":[north,level],"offset":550,"limit":20}),
+        )?;
+        run("search", json!({"sourceFilters":[level]}))?;
+        run("search", json!({"query":"层级:a","offset":4000}))?;
+        run("search", json!({"query":"分区:北区","limit":50}))?;
+        let choices = run(
+            "lookup_values",
+            json!({"column":"层级","sourceFilters":[south,level]}),
+        )?;
+        assert!(list(&choices["items"])
+            .iter()
+            .any(|x| x["label"] == "Ａ" && x["key"] == "a"));
+        run(
+            "lookup_values",
+            json!({"column":"客户","searchValue":"客户08198","sourceFilters":[north]}),
+        )?;
+        run(
+            "lookup_values",
+            json!({"column":"层级","sourceFilters":[client]}),
+        )?;
+        run(
+            "lookup_values",
+            json!({"column":"客户","sourceFilters":[south]}),
+        )?;
+        let c = open(&db)?;
+        c.execute_batch("DROP TABLE split_facets_v1; UPDATE file_versions SET fingerprint='split-columns-v1:111110', rules_revision=2;")?;
+        drop(c);
+        run(
+            "lookup_values",
+            json!({"column":"客户","searchValue":"户081","sourceFilters":[north]}),
+        )?;
+        run(
+            "search",
+            json!({"sourceFilters":[north,level],"offset":660}),
+        )?;
+        run("search", json!({"query":"分区:北区"}))?;
+        load(true)?;
+        assert_eq!(run("search", req)?["total"], 4099);
+        assert_eq!(fs::read(&src)?, b"original");
+        Ok(())
     }
 
     #[test]

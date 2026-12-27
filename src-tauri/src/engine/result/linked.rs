@@ -660,22 +660,34 @@ impl LinkedCell {
         self.projected(row.get_ref(8)?.as_bytes()?)
     }
 
+    pub(super) fn target_column(&self) -> Option<usize> {
+        match self.targets.as_slice() {
+            [(index, _)] if self.projection.is_some() => Some(*index),
+            _ => None,
+        }
+    }
+
+    pub(super) fn scalar(&self, value: &str) -> bool {
+        let [(_, part)] = self.targets.as_slice() else {
+            return false;
+        };
+        if matches!(part, Part::Whole) && value.trim() == self.value {
+            return true;
+        }
+        let actual = normalized(value);
+        let key = part.extract(&actual);
+        if self.exact {
+            key == self.value
+        } else {
+            key.contains(&self.value)
+        }
+    }
+
     pub(super) fn projected(&self, raw: &[u8]) -> Fallible<Option<bool>> {
-        let (Some(p), [(_, part)]) = (&self.projection, self.targets.as_slice()) else {
+        let (Some(p), [(_, _)]) = (&self.projection, self.targets.as_slice()) else {
             return Ok(None);
         };
-        let (ok, _) = p.read(raw, &|value| {
-            if matches!(part, Part::Whole) && value.trim() == self.value {
-                return true;
-            }
-            let actual = normalized(value);
-            let key = part.extract(&actual);
-            if self.exact {
-                key == self.value
-            } else {
-                key.contains(&self.value)
-            }
-        })?;
+        let (ok, _) = p.read(raw, &|value| self.scalar(value))?;
         Ok(Some(ok))
     }
 }

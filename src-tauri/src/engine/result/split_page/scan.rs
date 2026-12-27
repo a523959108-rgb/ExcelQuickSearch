@@ -1,0 +1,195 @@
+//! Count and filter a published snapshot, projecting only the columns used
+//! by this request. Values for the returned page still come from the view.
+use super::*;
+use crate::engine::split_source::facets::Dictionary;
+use alignment::projection::Projection;
+use source_filter::{Mask, Plan};
+
+impl Test<'_> {
+    fn column(&self) -> Option<usize> {
+        match self {
+            Test::Link(cell) => cell.target_column(),
+            Test::Column(p, ..) => Some(p.key),
+            _ => None,
+        }
+    }
+    fn matches(&self, raw: &str) -> bool {
+        match self {
+            Test::Link(cell) => cell.scalar(raw),
+            Test::Column(_, word, exact) => query::matches_text(raw, word, *exact),
+            _ => false,
+        }
+    }
+}
+
+// Raw spellings may normalize to a single value. Keep the spelling from
+// its first surviving row, not from the first row in the whole table.
+fn summarize(
+    c: &Connection,
+    dict: &Dictionary,
+    mask: &Mask,
+    choice: &mut Choices<'_>,
+    check: &impl Fn() -> Fallible<()>,
+) -> Fallible<()> {
+    let mut stats = vec![(usize::MAX, 0usize); dict.labels.len()];
+    dict.scan(c, check, |base, ids| {
+        for (i, &code) in ids.iter().enumerate() {
+            if mask.accepts(i + base) {
+                let (first, count) = &mut stats[usize::from(code)];
+                *first = (*first).min(i + base);
+                *count += 1;
+            }
+        }
+    })?;
+    let mut ordered: Vec<_> = stats.iter().zip(&dict.labels).collect();
+    ordered.sort_unstable_by_key(|v| v.0 .0);
+    for ((_, count), s) in ordered {
+        if *count > 0 {
+            choice.add_count(s, *count)
+        }
+    }
+    Ok(())
+}
+
+struct Presence {
+    empty: Vec<bool>,
+    pending: Vec<usize>,
+}
+impl Presence {
+    fn new(flags: &str) -> Self {
+        Self {
+            empty: vec![true; flags.len()],
+            pending: flags
+                .bytes()
+                .enumerate()
+                .filter(|(_, b)| *b == b'1')
+                .map(|(i, _)| i)
+                .collect(),
+        }
+    }
+    fn see(&mut self, raw: &[u8], sample: &mut Hit) -> Fallible<()> {
+        if !self.pending.is_empty() {
+            replace_values(raw, sample)?;
+            self.pending.retain(|&i| {
+                self.empty[i] = sample.values.get(i).is_none_or(|s| s.trim().is_empty());
+                self.empty[i]
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Request<'_> {
+    pub(super) fn collect(
+        &self,
+        sample: &mut Hit,
+        test: &Test<'_>,
+        filters: &[SourceFilter],
+        mut choices: Option<&mut Choices<'_>>,
+        check: &impl Fn() -> Fallible<()>,
+    ) -> Fallible<Option<(Positions, Vec<bool>)>> {
+        let (sheet, flags) = self.bounds.single.as_ref().ok_or("拆分表范围已更改")?;
+        let (lo, hi) = (self.bounds.lo, self.bounds.hi);
+        let span = (hi - lo + 1) as usize;
+        let c = self.c;
+        let Some(mut plan) = Plan::new(c, *sheet, span, &sample.headers, filters, check)? else {
+            return Ok(None);
+        };
+        let mut indexed = matches!(test, Test::Master);
+        if let Some(column) = test.column() {
+            if let Some(dict) = Dictionary::open(c, *sheet, column, span)? {
+                plan.mask
+                    .intersect(c, span, &dict, |s| test.matches(s), check)?;
+                indexed = true;
+            }
+        }
+        let mut positions = Positions::default();
+        let mut presence = Presence::new(flags);
+        let projection = if let Some(choice) = choices.as_mut() {
+            let Some(i) = source_filter::column_index(sample, choice.column, self.pref, self.a)
+            else {
+                return Ok(None);
+            };
+            if plan.indexed() {
+                if let Some(dict) = Dictionary::open(c, *sheet, i, span)? {
+                    summarize(c, &dict, &plan.mask, choice, check)?;
+                    return Ok(Some((positions, presence.empty)));
+                }
+            }
+            Some(Projection::new(i, &[], sample.headers.len()))
+        } else {
+            None
+        };
+        if choices.is_none() && plan.indexed() && indexed && !plan.mask.0.is_empty() {
+            positions.bits = plan.mask.0;
+            positions.count = positions.bits.iter().map(|w| w.count_ones() as usize).sum();
+            // Presence is relative to the filtered set. Stop fetching as
+            // soon as all possibly non-empty columns have witnesses.
+            let mut st =
+                c.prepare_cached("SELECT values_json FROM rows WHERE id=?1 AND sheet_id=?2")?;
+            'words: for (index, &word) in positions.bits.iter().enumerate() {
+                if index.is_multiple_of(1024) {
+                    check()?;
+                }
+                let mut rest = word;
+                while rest != 0 {
+                    if presence.pending.is_empty() {
+                        break 'words;
+                    }
+                    let offset = index * 64 + rest.trailing_zeros() as usize;
+                    let mut rows = st.query(params![lo + offset as i64, sheet])?;
+                    let Some(row) = rows.next()? else {
+                        return Ok(None);
+                    };
+                    presence.see(row.get_ref(0)?.as_bytes()?, sample)?;
+                    rest &= rest - 1;
+                }
+            }
+            return Ok(Some((positions, presence.empty)));
+        }
+        let narrowed = if self.terms.is_none() {
+            let rules:i64=c.query_row("SELECT v.rules_revision FROM file_versions v JOIN sheets s ON s.version_id=v.id WHERE s.id=?1",[sheet],|r|r.get(0))?;
+            let extended = rules >= query::INDEX_RULES;
+            if rules >= 2 {
+                choices
+                    .as_ref()
+                    .and_then(|choice| choice.terms(extended))
+                    .or_else(|| plan.terms(extended))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let terms = self.terms.or(narrowed.as_deref());
+        let mut stmt = c.prepare(if terms.is_some() {
+            "SELECT r.id,r.values_json FROM rows_fts
+                 CROSS JOIN rows r ON r.id=rows_fts.rowid
+                 WHERE rows_fts MATCH ?1 AND rows_fts.rowid BETWEEN ?2 AND ?3
+                 AND r.sheet_id=?4 ORDER BY rows_fts.rowid"
+        } else {
+            "SELECT id,values_json FROM rows WHERE id BETWEEN ?2 AND ?3 AND sheet_id=?4 ORDER BY id"
+        })?;
+        let mut rs = stmt.query(params![terms, lo, hi, sheet])?;
+        let mut scanned = 0usize;
+        while let Some(row) = rs.next()? {
+            if scanned.is_multiple_of(256) {
+                check()?
+            }
+            scanned += 1;
+            let raw = row.get_ref(1)?.as_bytes()?;
+            let index = (row.get::<_, i64>(0)? - lo) as usize;
+            if !plan.accepts(index, raw)? || (!indexed && !test.passes(raw)?) {
+                continue;
+            }
+            if let (Some(choice), Some(p)) = (choices.as_mut(), &projection) {
+                let (value, _) = p.read(raw, &str::to_owned)?;
+                choice.add_count(&value, 1);
+            } else {
+                positions.push(index, span);
+                presence.see(raw, sample)?;
+            }
+        }
+        Ok(Some((positions, presence.empty)))
+    }
+}

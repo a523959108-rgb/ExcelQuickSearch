@@ -9,7 +9,7 @@ permissions:
   contents: read
 jobs:
   verify:
-    name: 'Wide query, reconciliation and long text · ${{ matrix.rows }} rows per side'
+    name: 'Indexed master and linked 100-column regression · ${{ matrix.rows }} rows per side'
     runs-on: windows-2022
     timeout-minutes: 355
     strategy:
@@ -57,7 +57,7 @@ jobs:
       - uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: wide-long-${{ matrix.rows }}-${{ github.run_number }}-${{ github.run_attempt }}
+          name: master-long-${{ matrix.rows }}-${{ github.run_number }}-${{ github.run_attempt }}
           path: wide-reports/*.json
           if-no-files-found: warn
           retention-days: 30
@@ -68,7 +68,7 @@ jobs:
       - uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: wide-ingestA-${{ matrix.rows }}-${{ github.run_number }}-${{ github.run_attempt }}
+          name: master-ingestA-${{ matrix.rows }}-${{ github.run_number }}-${{ github.run_attempt }}
           path: wide-reports/*.json
           if-no-files-found: warn
           retention-days: 30
@@ -77,7 +77,7 @@ jobs:
       - uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: wide-single-${{ matrix.rows }}-${{ github.run_number }}-${{ github.run_attempt }}
+          name: master-single-${{ matrix.rows }}-${{ github.run_number }}-${{ github.run_attempt }}
           path: wide-reports/*.json
           if-no-files-found: warn
           retention-days: 30
@@ -90,7 +90,7 @@ jobs:
       - uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: wide-ingestB-${{ matrix.rows }}-${{ github.run_number }}-${{ github.run_attempt }}
+          name: master-ingestB-${{ matrix.rows }}-${{ github.run_number }}-${{ github.run_attempt }}
           path: wide-reports/*.json
           if-no-files-found: warn
           retention-days: 30
@@ -99,7 +99,7 @@ jobs:
       - uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: wide-lookup-${{ matrix.rows }}-${{ github.run_number }}-${{ github.run_attempt }}
+          name: master-lookup-${{ matrix.rows }}-${{ github.run_number }}-${{ github.run_attempt }}
           path: wide-reports/*.json
           if-no-files-found: warn
           retention-days: 30
@@ -108,7 +108,7 @@ jobs:
       - uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: wide-AB-${{ matrix.rows }}-${{ github.run_number }}-${{ github.run_attempt }}
+          name: master-AB-${{ matrix.rows }}-${{ github.run_number }}-${{ github.run_attempt }}
           path: wide-reports/*.json
           if-no-files-found: warn
           retention-days: 30
@@ -117,7 +117,7 @@ jobs:
       - uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: wide-BA-${{ matrix.rows }}-${{ github.run_number }}-${{ github.run_attempt }}
+          name: master-BA-${{ matrix.rows }}-${{ github.run_number }}-${{ github.run_attempt }}
           path: wide-reports/*.json
           if-no-files-found: warn
           retention-days: 30
@@ -127,10 +127,12 @@ jobs:
         run: python -B -u tools/wide/measure.py BAtail --root "$env:WIDE_ROOT" --engine src-tauri/target/release/examples/wide.exe --report wide-reports --rows "$env:WIDE_ROWS"
       - name: Continuous session · many-to-many by customer and region in both directions
         run: python -B -u tools/wide/measure.py repeat --root "$env:WIDE_ROOT" --engine src-tauri/target/release/examples/wide.exe --report wide-reports --rows "$env:WIDE_ROWS"
+      - name: Filter the master and reconcile a region
+        run: python -B -u tools/wide/measure.py left --root "$env:WIDE_ROOT" --engine src-tauri/target/release/examples/wide.exe --report wide-reports --rows "$env:WIDE_ROWS"
       - uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: wide-repeat-${{ matrix.rows }}-${{ github.run_number }}-${{ github.run_attempt }}
+          name: master-left-${{ matrix.rows }}-${{ github.run_number }}-${{ github.run_attempt }}
           path: wide-reports/*.json
           if-no-files-found: warn
           retention-days: 30

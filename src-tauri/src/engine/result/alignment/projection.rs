@@ -4,7 +4,7 @@
 use super::*;
 
 pub(in super::super) struct Projection {
-    key: usize,
+    pub(in super::super) key: usize,
     checks: Vec<usize>,
     width: usize,
     split: usize,

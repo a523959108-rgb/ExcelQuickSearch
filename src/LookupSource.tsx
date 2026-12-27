@@ -1,6 +1,7 @@
 import {useEffect, useMemo, useState, Fragment} from "react"
 import {ChevronLeft, ChevronRight, Copy, EyeOff, Filter, FilterX, MoveHorizontal, Pin, PinOff, RotateCcw, Search, X} from "lucide-react"
 import {sheetLabel, isSplitSource, splitOrdinal, rowLabel, copyText, engine, limit as defaultLimit, num, type UI, type Patch, type Hit, type Page, type SourceFilter, type Source} from "./data"
+import {nextScreenId} from "./screenId"
 import {SourceFilterMenu,filterLabel} from "./SourceFilterMenu"
 import {MasterColumnsButton,useMasterColumns} from "./MasterColumns"
 import {useMasterViewport} from "./MasterViewport"
@@ -51,15 +52,17 @@ export function LookupSource({source,pref,patch,dbId,revision,onlineOnly,visible
   useEffect(()=>flip(0),[scope,limit])
   useEffect(()=>{
     if (ime) return
-    let live=true
+    let live=true,pending=false
+    const screenId=nextScreenId()
     const timer=setTimeout(()=>{
-      engine<Page>("search",request).then(page=>{
+      pending=true
+      engine<Page>("search",{...request,screenId}).then(page=>{
         if (live) setReply({request,page})
       }).catch(e=>{
         if (live) setReply({request,error:String(e)})
-      })
+      }).finally(()=>{pending=false})
     },filter&&!offset ? 150 : 0)
-    return ()=>{live=false;clearTimeout(timer)}
+    return ()=>{live=false;clearTimeout(timer);if(pending)void engine("cancel_screen",{screenId}).catch(()=>{})}
   },[request,ime])
 
   const rows=page?.items??[]

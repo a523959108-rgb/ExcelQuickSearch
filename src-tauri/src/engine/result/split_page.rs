@@ -4,6 +4,7 @@
 //! from the public view inside the same read transaction.
 use super::*;
 use std::sync::Arc;
+mod scan;
 
 const SPARSE: usize = 512;
 const MAX_SPAN: usize = 32 * 1024 * 1024;
@@ -120,7 +121,7 @@ pub(super) struct Request<'a> {
     pub view: &'a str,
     pub cache: &'a coverage::Cache,
     pub bounds: &'a SplitWindow,
-    pub terms: &'a str,
+    pub terms: Option<&'a str>,
     pub offset: usize,
     pub limit: usize,
     pub quick: bool,
@@ -140,6 +141,7 @@ fn term(q: &Query) -> Option<(&str, &str, bool)> {
 }
 
 enum Test<'a> {
+    Master,
     Link(&'a linked::LinkedCell),
     Han(&'a str),
     Column(alignment::projection::Projection, &'a str, bool),
@@ -148,6 +150,7 @@ enum Test<'a> {
 impl Test<'_> {
     fn passes(&self, raw: &[u8]) -> Fallible<bool> {
         match self {
+            Self::Master => Ok(true),
             Self::Link(cell) => cell
                 .projected(raw)?
                 .ok_or_else(|| "联查列已更改，请刷新".into()),
@@ -176,6 +179,8 @@ impl Request<'_> {
         &self,
         mut cell: Option<&mut linked::LinkedCell>,
         q: &Query,
+        filters: &[SourceFilter],
+        choices: Option<&mut Choices<'_>>,
         check: &impl Fn() -> Fallible<()>,
     ) -> Fallible<Option<Page>> {
         let Some((sheet, flags)) = &self.bounds.single else {
@@ -194,17 +199,17 @@ impl Request<'_> {
             lookup: Sha256::digest(serde_json::to_vec(&(
                 &self.a["linkedCell"],
                 &self.a["query"],
+                &self.a["sourceFilters"],
                 &self.pref["aliases"],
             ))?)
             .into(),
         };
-        let prior = self
-            .cache
-            .split_page
-            .lock()
-            .ok()
-            .and_then(|slot| slot.as_ref().filter(|m| m.key == key).cloned());
-        if self.quick && prior.is_none() {
+        let prior = self.cache.split_page.lock().ok().and_then(|slot| {
+            slot.as_ref()
+                .filter(|m| choices.is_none() && m.key == key)
+                .cloned()
+        });
+        if self.quick && prior.is_none() && filters.is_empty() {
             // A cold first page must not wait for an exact count or mask.
             return Ok(None);
         }
@@ -245,6 +250,8 @@ impl Request<'_> {
         } else {
             let test = if let Some(lookup) = cell.as_deref() {
                 Test::Link(lookup)
+            } else if matches!(q, Query::All) {
+                Test::Master
             } else if let Some((field, value, exact)) = term(q) {
                 if field.is_empty()
                     && !exact
@@ -269,43 +276,11 @@ impl Request<'_> {
             } else {
                 return Ok(None);
             };
-            let mut positions = Positions::default();
-            let mut empty = vec![true; sample.headers.len()];
-            // A column absent from the entire sheet is also absent here.
-            // For all other columns, inspect the accepted subset only.
-            let mut unknown: Vec<_> = flags
-                .bytes()
-                .enumerate()
-                .filter(|(_, f)| *f == b'1')
-                .map(|(i, _)| i)
-                .collect();
-            let mut stmt = self.c.prepare(
-                "SELECT r.id,r.values_json FROM rows_fts
-                 CROSS JOIN rows r ON r.id=rows_fts.rowid
-                 WHERE rows_fts MATCH ?1 AND rows_fts.rowid BETWEEN ?2 AND ?3
-                 AND r.sheet_id=?4 ORDER BY rows_fts.rowid",
-            )?;
-            let mut rs = stmt.query(params![self.terms, lo, hi, sheet])?;
-            let mut scanned = 0usize;
-            while let Some(row) = rs.next()? {
-                if scanned.is_multiple_of(256) {
-                    check()?;
-                }
-                scanned += 1;
-                let raw = row.get_ref(1)?.as_bytes()?;
-                if !test.passes(raw)? {
-                    continue;
-                }
-                let id = row.get::<_, i64>(0)?;
-                positions.push((id - lo) as usize, span);
-                if !unknown.is_empty() {
-                    replace_values(raw, &mut sample)?;
-                    unknown.retain(|&i| {
-                        empty[i] = sample.values.get(i).is_none_or(|s| s.trim().is_empty());
-                        empty[i]
-                    });
-                }
-            }
+            let Some((positions, empty)) =
+                self.collect(&mut sample, &test, filters, choices, check)?
+            else {
+                return Ok(None);
+            };
             Arc::new(Matches {
                 key,
                 rows: positions,
@@ -325,7 +300,7 @@ impl Request<'_> {
                 Some(cell) => cell.accepts(&mut h, self.pref, self.a),
                 None => q.accepts(&mut h, self.pref, self.a, false),
             };
-            if !matches {
+            if !matches || !filters.iter().all(|f| f.accepts(&h, self.pref, self.a)) {
                 return Ok(None);
             }
             hits.push(h);

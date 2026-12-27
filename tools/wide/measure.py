@@ -13,7 +13,7 @@ from time import monotonic
 
 import psutil
 
-from checks import query, align, check, repeated
+from checks import query, align, check, repeated, left
 
 
 def size(path):
@@ -130,6 +130,8 @@ def run(opts, result):
         with client(opts, result) as call:
             if stage == "repeat":
                 repeated(call, n, result)
+            elif stage == "left":
+                left(call, n, result)
             elif stage in ("single", "lookup"):
                 query(call, n, result, stage == "lookup", opts.extended)
             else:
@@ -139,7 +141,7 @@ def run(opts, result):
 if __name__ == "__main__":
     cmd = argparse.ArgumentParser(description=__doc__)
     cmd.add_argument("stage", choices=["seedA", "seedB", "ingestA", "ingestB", "single",
-                                      "warehouse", "lookup", "AB", "BA", "ABtail", "BAtail", "repeat", "long"])
+                                      "warehouse", "lookup", "AB", "BA", "ABtail", "BAtail", "repeat", "long", "left"])
     cmd.add_argument("--rows", type=int, default=100_000)
     cmd.add_argument("--engine", type=Path, default=Path("src-tauri/target/release/examples/wide"))
     cmd.add_argument("--root", type=Path, required=True)

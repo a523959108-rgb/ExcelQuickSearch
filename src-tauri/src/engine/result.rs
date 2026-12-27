@@ -619,18 +619,29 @@ fn fts_window(
             return Ok(None);
         }
         let fingerprint: Option<String> = row.get(1)?;
-        let Some(data) = fingerprint
-            .as_deref()
-            .and_then(|v| v.strip_prefix("split-columns-v2:"))
-        else {
+        let Some(fingerprint) = fingerprint.as_deref() else {
             return Ok(None);
         };
-        let mut parts = data.splitn(3, ':');
-        let (Some(lo), Some(hi), Some(flags)) = (
-            parts.next().and_then(|s| s.parse::<i64>().ok()),
-            parts.next().and_then(|s| s.parse::<i64>().ok()),
-            parts.next(),
-        ) else {
+        let (lo, hi, flags) = if let Some(data) = fingerprint.strip_prefix("split-columns-v2:") {
+            let mut parts = data.splitn(3, ':');
+            let (Some(lo), Some(hi), Some(flags)) = (
+                parts.next().and_then(|s| s.parse::<i64>().ok()),
+                parts.next().and_then(|s| s.parse::<i64>().ok()),
+                parts.next(),
+            ) else {
+                return Ok(None);
+            };
+            (lo, hi, flags)
+        } else if let Some(flags) = fingerprint.strip_prefix("split-columns-v1:") {
+            // The previous writer used the same monotonic sequence. Resolve
+            // its endpoints with two indexed seeks, without rebuilding it.
+            let (Some(lo),Some(hi))=c.query_row(
+                "SELECT (SELECT id FROM rows WHERE sheet_id=?1 ORDER BY excel_row_num LIMIT 1),
+                        (SELECT id FROM rows WHERE sheet_id=?1 ORDER BY excel_row_num DESC LIMIT 1)",
+                [row.get::<_,i64>(2)?], |r|Ok((r.get::<_,Option<i64>>(0)?,r.get::<_,Option<i64>>(1)?)))?
+                else {return Ok(None)};
+            (lo, hi, flags)
+        } else {
             return Ok(None);
         };
         if lo <= 0 || hi < lo {
@@ -696,7 +707,7 @@ pub(super) fn run_with(
 ) -> Fallible<(Value, Vec<Hit>)> {
     let started = Instant::now();
     let task = ticket();
-    let screen = if matches!(op, "search" | "batch" | "profile_values") {
+    let screen = if matches!(op, "search" | "batch" | "profile_values" | "lookup_values") {
         a["screenId"].as_u64().unwrap_or_default()
     } else {
         0
@@ -877,12 +888,23 @@ pub(super) fn run_with(
             params.push(group.to_owned());
         }
     }
+    let master = matches!(q, Query::All)
+        && linked.is_none()
+        && batch.is_none()
+        && (!filters.is_empty() || choices.is_some())
+        && matches!(op, "search" | "lookup_values");
     let envelope = if fts {
         fts_window(c, &restrictions[1..], &params[1..])?
+    } else if master {
+        let scope = restrictions
+            .iter()
+            .map(|s| s.replace("seq.sheet_id", "a.sheet_id"))
+            .collect::<Vec<_>>();
+        fts_window(c, &scope, &params)?
     } else {
         None
     };
-    if let Some(bounds) = &envelope {
+    if let Some(bounds) = envelope.as_ref().filter(|_| fts) {
         restrictions
             .push("rows_fts.rowid BETWEEN CAST(? AS INTEGER) AND CAST(? AS INTEGER)".into());
         params.extend([bounds.lo.to_string(), bounds.hi.to_string()]);
@@ -949,10 +971,10 @@ pub(super) fn run_with(
         && !sort
         && !simple_union
         && rules.is_empty()
-        && filters.is_empty()
+        && (filters.is_empty() || master)
         && batch.is_none()
         && !expand
-        && op == "search";
+        && (op == "search" || master);
     let browsing = (display || profile.is_some())
         && !expand
         && !planned
@@ -1003,13 +1025,19 @@ pub(super) fn run_with(
                 view,
                 cache,
                 bounds,
-                terms: &params[0],
+                terms: if fts { Some(&params[0]) } else { None },
                 offset,
                 limit,
                 quick,
                 by_source,
             }
-            .run(linked.as_mut(), &q, &ensure_current)?,
+            .run(
+                linked.as_mut(),
+                &q,
+                &filters,
+                choices.as_mut(),
+                &ensure_current,
+            )?,
             _ => None,
         }
     } else {

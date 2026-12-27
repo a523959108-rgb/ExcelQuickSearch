@@ -1,4 +1,5 @@
 import {useEffect,useLayoutEffect,useMemo,useRef,useState} from "react"
+import {nextScreenId} from "./screenId"
 import {Search,X} from "lucide-react"
 import {engine,num,type SourceFilter} from "./data"
 
@@ -36,13 +37,15 @@ export function SourceFilterMenu({column,anchor,scope,current,apply,close}:Props
   },[anchor])
   useEffect(()=>{
     if(composing)return
-    let live=true
+    let live=true,pending=false
+    const screenId=nextScreenId()
     const timer=setTimeout(()=>{
-      engine<Choices>("lookup_values",request).then(choices=>{
+      pending=true
+      engine<Choices>("lookup_values",{...request,screenId}).then(choices=>{
         if(live)receive({request,choices})
-      }).catch(e=>{if(live)receive({request,error:String(e)})})
+      }).catch(e=>{if(live)receive({request,error:String(e)})}).finally(()=>{pending=false})
     },search?160:0)
-    return ()=>{live=false;clearTimeout(timer)}
+    return ()=>{live=false;clearTimeout(timer);if(pending)void engine("cancel_screen",{screenId}).catch(()=>{})}
   },[request,composing])
   function toggle(values:Option[],checked:boolean){
     pick(old=>{

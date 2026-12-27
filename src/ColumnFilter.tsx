@@ -1,3 +1,4 @@
+import {nextScreenId} from "./screenId"
 import {useEffect,useRef,useState} from "react"
 import {ListFilter,X} from "lucide-react"
 import {engine,num,type Group,type Page,type Query,type Rule,type Sort} from "./data"
@@ -6,7 +7,6 @@ import {Tick} from "./Control"
 import {pickedRule,selectedValues,type Profile} from "./columnValues"
 import "./ColumnFilter.css"
 
-let request=Date.now()*1000
 type Props={apply:(q:Query)=>void;query:Query;page?:Page;enhancements:string[];column:string;group:string;close:()=>void}
 export function Filter({apply,query,page,enhancements,column,group,close}:Props){
  const rest=query.filters??[],prev=rest.find(r=>r.column===column&&r.group===group)
@@ -23,7 +23,7 @@ export function Filter({apply,query,page,enhancements,column,group,close}:Props)
   enhancements:query.entries||query.linkedCell?[]:enhancements})
  useEffect(()=>{
   if(!byValue)return
-  const screenId=++request
+  const screenId=nextScreenId()
   let live=true,pending=true
   display(undefined);fail("")
   engine<Profile>("profile_values",{...scope.current,screenId,searchValue:search.value}).then(v=>{

@@ -77,6 +77,8 @@ fn main() -> Result<(), String> {
             "get"
                 | "catalog"
                 | "search"
+                | "lookup_values"
+                | "profile_values"
                 | "batch"
                 | "align"
                 | "align_prepare"

@@ -1,3 +1,4 @@
+import {nextScreenId} from "./screenId"
 import {single,withPendingInput} from "./searchInput"
 import {columnMap,filterGroups} from "./selectionColumns"
 import {useEffect,useState,useRef,useMemo} from "react"
@@ -10,7 +11,7 @@ function frameLog(failed:boolean,elapsed=0,scope=0){
 }
 type Tab={id:number;view:View;offset:number;choice:Choice;beforeFilters?:Group[];dirty?:boolean;renamed?:boolean;revision?:number;expired?:boolean;hideSource?:boolean}
 const blankStats:Stats={files:0,rows:0,roots:[],issues:[],skipped:0,updated:0}
-let next=0, nextScreen=Date.now()*100
+let next=0
 const tab=(view=standard):Tab=>({id:++next,view,offset:0,choice:clearChoice(),renamed:view.title!==standard.title&&view.title!==view.query.query})
 function currentLookup(view:View,revision?:number):View{
  if(!view.lookup?.selected||view.lookup.selected.revision===revision)return view
@@ -200,7 +201,7 @@ export function useDesk(problem:(s:string)=>void,notify:(s:string)=>void){
   let live=true
   const start=performance.now()
   busy(true);fail("")
-  const screenId=++nextScreen
+  const screenId=nextScreenId()
   let started=false
   const run=async()=>{
    started=true

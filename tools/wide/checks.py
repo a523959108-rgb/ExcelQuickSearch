@@ -273,3 +273,66 @@ def repeated(call, n, result):
         check(link["total"] == 1, "Lost the linked query while a comparison was open")
         verify(right, n, physical(9, right, n), link["items"][0]["values"])
         call(prefix+"_drop", "align_drop", **args)
+
+
+def left(call, n, result):
+    """Exercise the actual source menu, paging and a filtered reconciliation."""
+    info, tabs = library(call, n, True)
+    north = dict(column="分区", values=["北区"])
+    dollars = dict(column="币种", values=["USD"])
+    region_count = n//28*7 + min(n%28, 7)
+    us_count = (n+27)//28
+    for name, tab in tabs.items():
+        base = {i: tab[i] for i in ("fileId", "sheet", "block")}
+
+        def find(tag, op="search", **args):
+            return call(f"{name}_{tag}", op, **base, groupBy="sheet", query="", **args)
+
+        def counts(tag, column, rules=(), word=""):
+            reply = find(tag, "lookup_values", column=column, sourceFilters=rules, searchValue=word)
+            check(not reply["hasMore"], "Unexpected truncation")
+            return {v["label"]: v["count"] for v in reply["items"]}
+
+        regions = counts("regions", "分区")
+        check(regions["北区"] == region_count and len(regions) == 4 and sum(regions.values()) == n,
+              "Incorrect filtered region counts")
+        check(counts("currencies", "币种", [north, dollars]) ==
+              {"USD": us_count, "CNY": region_count-us_count}, "Current column was not excluded")
+        check(counts("customer", "客户名称", word="客户00007") == {"客户00007": n//50_000},
+              "Incorrect customer menu search")
+        region_pages(find, name, n, "master", sourceFilters=[north])
+        both = find("combined", sourceFilters=[north, dollars], limit=50, offset=us_count-50)
+        check(both["total"] == us_count and len(both["items"]) == 50, "Incorrect filter intersection")
+        for item in both["items"]:
+            check(item["values"][6] == "北区" and item["values"][97] == "USD", "Filter cross-over")
+        exact = find("identifier", sourceFilters=[dict(column="客户名称", values=["客户00007"])], limit=50)
+        check(exact["total"] == n//50_000 and all(h["values"][3] == "客户00007" for h in exact["items"]),
+              "Wrong projected filter")
+
+    # The independent reference repeats every lcm(100,28)=700 rows.
+    def number_of(*remainders):
+        return sum((n+699-i)//700 for i in range(700) if i % 28 < 7 and i % 100 in remainders)
+    blank, none, many = number_of(0), number_of(1, 2), number_of(3)
+    different = number_of(3, 4, 5, 6)
+    details = region_count - blank - none + many
+    expected = dict(total=region_count+many, details=details, distinct=details,
+                    one=details-2*many, many=many, blank=blank, none=none,
+                    different=different, same=details-different, bothBlank=0)
+    args = dict(source=tabs["A"], target=tabs["B"], dbId=info["dbId"], revision=info["revision"],
+                limit=50, hideEmpty=True, sourceFilters=[north], checks=[dict(source="金额", target="金额")])
+    plan = call("filteredPrepare", "align_prepare", **args)
+    args["planId"] = plan["planId"]
+    for label, offset in (("first", 0), ("middle", expected["total"]//2), ("last", expected["total"]-50)):
+        page = call("filtered_"+label, "align_page", offset=offset, **args)
+        result["counts"] = {k: page[k] for k in expected}
+        check(result["counts"] == expected, f"Filter lost during alignment {result['counts']} != {expected}")
+        check(len(page["items"]) == 50, "Short filtered page")
+        for row in page["items"]:
+            verify("A", n, row["sourceRow"], row["left"])
+            check(row["left"][6] == "北区", "Wrong source region")
+            if row["targetRow"] is not None:
+                verify("B", n, row["targetRow"], row["right"])
+                check(row["right"][4] == row["left"][4] != "", "Incorrect regional key")
+                check((row["left"][5] != row["right"][5]) == (row["verdict"] == "different"),
+                      "Incorrect regional amount")
+    call("drop", "align_drop", **args)

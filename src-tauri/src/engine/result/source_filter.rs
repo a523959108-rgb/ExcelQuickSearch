@@ -6,7 +6,7 @@ fn key(s: &str) -> String {
 }
 
 pub(super) struct SourceFilter {
-    column: String,
+    pub(super) column: String,
     values: HashSet<String>,
 }
 
@@ -33,8 +33,23 @@ impl SourceFilter {
         Ok(filters)
     }
 
+    pub(super) fn matches(&self, raw: &str) -> bool {
+        self.values.contains(&key(raw))
+    }
+
+    pub(super) fn terms(&self, extended: bool) -> Option<String> {
+        if self.values.len() > 32 {
+            return None;
+        }
+        self.values
+            .iter()
+            .map(|v| query::terms(v, extended, 3).map(|s| format!("({s})")))
+            .collect::<Option<Vec<_>>>()
+            .map(|words| words.join(" OR "))
+    }
+
     pub fn accepts(&self, hit: &Hit, pref: &Value, scope: &Value) -> bool {
-        column_value(hit, &self.column, pref, scope).is_some_and(|v| self.values.contains(&key(v)))
+        column_value(hit, &self.column, pref, scope).is_some_and(|v| self.matches(v))
     }
 }
 
@@ -44,11 +59,13 @@ pub(super) fn column_value<'a>(
     pref: &Value,
     scope: &Value,
 ) -> Option<&'a str> {
-    let i = hit.headers.iter().position(|h| h == column)?;
-    if !query::allows(hit, pref, scope, "", i) {
-        return None;
-    }
+    let i = column_index(hit, column, pref, scope)?;
     Some(hit.values.get(i).map_or("", String::as_str))
+}
+
+pub(super) fn column_index(hit: &Hit, column: &str, pref: &Value, scope: &Value) -> Option<usize> {
+    let i = hit.headers.iter().position(|h| h == column)?;
+    query::allows(hit, pref, scope, "", i).then_some(i)
 }
 
 pub(super) struct Choices<'a> {
@@ -80,6 +97,14 @@ impl<'a> Choices<'a> {
         let Some(value) = column_value(hit, self.column, pref, scope) else {
             return;
         };
+        self.add_count(value, 1);
+    }
+
+    pub(super) fn terms(&self, extended: bool) -> Option<String> {
+        query::terms(&self.search, extended, 3)
+    }
+
+    pub(super) fn add_count(&mut self, value: &str, count: usize) {
         let k = key(value);
         if !k.contains(&self.search) {
             return;
@@ -96,7 +121,7 @@ impl<'a> Choices<'a> {
         self.counts
             .entry(k)
             .or_insert_with(|| (value.trim().into(), 0))
-            .1 += 1;
+            .1 += count;
     }
 
     pub fn finish(self) -> Value {
@@ -106,6 +131,100 @@ impl<'a> Choices<'a> {
             .map(|(key, (label, count))| json!({"key":key,"label":label,"count":count}))
             .collect();
         json!({"items":values,"hasMore":self.more})
+    }
+}
+
+// Shared by the left pane, its options menu and the source side of a full
+// comparison. Exact values and case folding must agree across all three.
+use crate::engine::split_source::facets::Dictionary;
+use alignment::projection::Projection;
+
+#[derive(Default)]
+pub(super) struct Mask(pub Vec<u64>);
+impl Mask {
+    pub fn intersect(
+        &mut self,
+        c: &Connection,
+        count: usize,
+        dict: &Dictionary,
+        test: impl Fn(&str) -> bool,
+        check: &impl Fn() -> Fallible<()>,
+    ) -> Fallible<()> {
+        let allowed: Vec<_> = dict.labels.iter().map(|v| u64::from(test(v))).collect();
+        if self.0.is_empty() {
+            self.0.resize(count.div_ceil(64), u64::MAX);
+        }
+        dict.scan(c, check, |base, ids| {
+            for (word, chunk) in ids.chunks(64).enumerate() {
+                let place = &mut self.0[base / 64 + word];
+                if *place == 0 {
+                    continue;
+                }
+                let mut bits = 0;
+                for (bit, &id) in chunk.iter().enumerate() {
+                    bits |= allowed[id as usize] << bit;
+                }
+                *place &= bits;
+            }
+        })
+    }
+    pub fn accepts(&self, index: usize) -> bool {
+        self.0.is_empty()
+            || self
+                .0
+                .get(index / 64)
+                .is_some_and(|word| word & (1 << (index % 64)) != 0)
+    }
+}
+
+pub(super) struct Plan<'a> {
+    pub mask: Mask,
+    residual: Vec<(&'a SourceFilter, Projection)>,
+}
+
+impl<'a> Plan<'a> {
+    pub fn new(
+        c: &Connection,
+        sheet: i64,
+        count: usize,
+        headers: &[String],
+        filters: &'a [SourceFilter],
+        check: &impl Fn() -> Fallible<()>,
+    ) -> Fallible<Option<Self>> {
+        let mut plan = Self {
+            mask: Mask::default(),
+            residual: vec![],
+        };
+        for f in filters {
+            let Some(column) = headers.iter().position(|v| v == &f.column) else {
+                return Ok(None);
+            };
+            if let Some(dict) = Dictionary::open(c, sheet, column, count)? {
+                plan.mask
+                    .intersect(c, count, &dict, |s| f.matches(s), check)?;
+            } else {
+                plan.residual
+                    .push((f, Projection::new(column, &[], headers.len())));
+            }
+        }
+        Ok(Some(plan))
+    }
+    pub fn indexed(&self) -> bool {
+        self.residual.is_empty()
+    }
+    pub fn terms(&self, extended: bool) -> Option<String> {
+        self.residual.iter().find_map(|(f, _)| f.terms(extended))
+    }
+    pub fn accepts(&self, index: usize, raw: &[u8]) -> Fallible<bool> {
+        if !self.mask.accepts(index) {
+            return Ok(false);
+        }
+        for (f, p) in &self.residual {
+            if !p.read(raw, &|v| f.matches(v))?.0 {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 

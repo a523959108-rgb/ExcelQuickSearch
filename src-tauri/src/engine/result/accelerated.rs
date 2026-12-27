@@ -192,13 +192,26 @@ impl<'a> Scan<'a> {
         // Split snapshots contain plain text cells without Excel visibility
         // or formula metadata. Their workspace identity comes from SQLite.
         let visible = !side.split && yes(&self.args["visibleOnly"]);
-        let full = source && (!self.filters.is_empty() || !matches!(self.q, Query::All));
+        let full =
+            source && (!matches!(self.q, Query::All) || (!side.split && !self.filters.is_empty()));
         let columns = if source {
             &self.fields.left
         } else {
             &self.fields.right
         };
         if side.split && !full {
+            let filters = if source { self.filters.as_slice() } else { &[] };
+            let Some(plan) = source_filter::Plan::new(
+                c,
+                side.id,
+                side.max_rows,
+                &side.headers,
+                filters,
+                &|| check(self.task),
+            )?
+            else {
+                return Ok(true);
+            };
             // SQLite json_extract parses a whole wide row even for column 1.
             // Borrow its compact byte array and avoid cloning it for Rayon.
             let projection =
@@ -210,8 +223,13 @@ impl<'a> Scan<'a> {
             while let Some(row) = rows.next()? {
                 check(self.task)?;
                 advance()?;
-                let (key, cells) = projection.read(row.get_ref(1)?.as_bytes()?, &convert)?;
-                if !append(row.get(0)?, key, cells)? {
+                let row_num: u32 = row.get(0)?;
+                let raw = row.get_ref(1)?.as_bytes()?;
+                if !filters.is_empty() && !plan.accepts((row_num - 1) as usize, raw)? {
+                    continue;
+                }
+                let (key, cells) = projection.read(raw, &convert)?;
+                if !append(row_num, key, cells)? {
                     return Ok(false);
                 }
             }
