@@ -28,7 +28,7 @@ fn summarize(
     c: &Connection,
     dict: &Dictionary,
     mask: &Mask,
-    choice: &mut Choices<'_>,
+    choice: &mut dyn source_filter::ValueMenu,
     check: &impl Fn() -> Fallible<()>,
 ) -> Fallible<()> {
     let mut stats = vec![(usize::MAX, 0usize); dict.labels.len()];
@@ -85,14 +85,26 @@ impl Request<'_> {
         sample: &mut Hit,
         test: &Test<'_>,
         filters: &[SourceFilter],
-        mut choices: Option<&mut Choices<'_>>,
+        mut choices: Option<&mut dyn source_filter::ValueMenu>,
         check: &impl Fn() -> Fallible<()>,
     ) -> Fallible<Option<(Positions, Vec<bool>)>> {
         let (sheet, flags) = self.bounds.single.as_ref().ok_or("拆分表范围已更改")?;
         let (lo, hi) = (self.bounds.lo, self.bounds.hi);
         let span = (hi - lo + 1) as usize;
         let c = self.c;
-        let Some(mut plan) = Plan::new(c, *sheet, span, &sample.headers, filters, check)? else {
+        let active = filters
+            .iter()
+            .chain(self.rules.iter().filter_map(|r| r.for_group(sample)))
+            .collect::<Vec<_>>();
+        // A missing or hidden field isn't the same as a present blank cell.
+        // Let the ordinary row matcher decide in that case.
+        if active
+            .iter()
+            .any(|f| source_filter::column_index(sample, &f.column, self.pref, self.a).is_none())
+        {
+            return Ok(None);
+        }
+        let Some(mut plan) = Plan::new(c, *sheet, span, &sample.headers, active, check)? else {
             return Ok(None);
         };
         let mut indexed = matches!(test, Test::Master);
@@ -106,13 +118,13 @@ impl Request<'_> {
         let mut positions = Positions::default();
         let mut presence = Presence::new(flags);
         let projection = if let Some(choice) = choices.as_mut() {
-            let Some(i) = source_filter::column_index(sample, choice.column, self.pref, self.a)
+            let Some(i) = source_filter::column_index(sample, choice.column(), self.pref, self.a)
             else {
                 return Ok(None);
             };
             if plan.indexed() {
                 if let Some(dict) = Dictionary::open(c, *sheet, i, span)? {
-                    summarize(c, &dict, &plan.mask, choice, check)?;
+                    summarize(c, &dict, &plan.mask, *choice, check)?;
                     return Ok(Some((positions, presence.empty)));
                 }
             }

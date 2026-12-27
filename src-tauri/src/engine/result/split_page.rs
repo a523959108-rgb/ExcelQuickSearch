@@ -126,6 +126,7 @@ pub(super) struct Request<'a> {
     pub limit: usize,
     pub quick: bool,
     pub by_source: bool,
+    pub rules: &'a [column_filter::Rule<'a>],
 }
 
 fn term(q: &Query) -> Option<(&str, &str, bool)> {
@@ -180,7 +181,7 @@ impl Request<'_> {
         mut cell: Option<&mut linked::LinkedCell>,
         q: &Query,
         filters: &[SourceFilter],
-        choices: Option<&mut Choices<'_>>,
+        choices: Option<&mut dyn source_filter::ValueMenu>,
         check: &impl Fn() -> Fallible<()>,
     ) -> Fallible<Option<Page>> {
         let Some((sheet, flags)) = &self.bounds.single else {
@@ -200,6 +201,8 @@ impl Request<'_> {
                 &self.a["linkedCell"],
                 &self.a["query"],
                 &self.a["sourceFilters"],
+                &self.a["filters"],
+                self.by_source,
                 &self.pref["aliases"],
             ))?)
             .into(),
@@ -209,7 +212,7 @@ impl Request<'_> {
                 .filter(|m| choices.is_none() && m.key == key)
                 .cloned()
         });
-        if self.quick && prior.is_none() && filters.is_empty() {
+        if self.quick && prior.is_none() && filters.is_empty() && self.rules.is_empty() {
             // A cold first page must not wait for an exact count or mask.
             return Ok(None);
         }
@@ -300,7 +303,10 @@ impl Request<'_> {
                 Some(cell) => cell.accepts(&mut h, self.pref, self.a),
                 None => q.accepts(&mut h, self.pref, self.a, false),
             };
-            if !matches || !filters.iter().all(|f| f.accepts(&h, self.pref, self.a)) {
+            if !matches
+                || !filters.iter().all(|f| f.accepts(&h, self.pref, self.a))
+                || !self.rules.iter().all(|r| r.accepts(&h, self.pref, self.a))
+            {
                 return Ok(None);
             }
             hits.push(h);

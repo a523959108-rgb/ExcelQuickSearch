@@ -891,8 +891,8 @@ pub(super) fn run_with(
     let master = matches!(q, Query::All)
         && linked.is_none()
         && batch.is_none()
-        && (!filters.is_empty() || choices.is_some())
-        && matches!(op, "search" | "lookup_values");
+        && (!filters.is_empty() || choices.is_some() || !rules.is_empty() || profile.is_some())
+        && matches!(op, "search" | "lookup_values" | "profile_values");
     let envelope = if fts {
         fts_window(c, &restrictions[1..], &params[1..])?
     } else if master {
@@ -970,7 +970,6 @@ pub(super) fn run_with(
         && !planned
         && !sort
         && !simple_union
-        && rules.is_empty()
         && (filters.is_empty() || master)
         && batch.is_none()
         && !expand
@@ -1030,12 +1029,20 @@ pub(super) fn run_with(
                 limit,
                 quick,
                 by_source,
+                rules: &rules,
             }
             .run(
                 linked.as_mut(),
                 &q,
                 &filters,
-                choices.as_mut(),
+                choices
+                    .as_mut()
+                    .map(|v| v as &mut dyn source_filter::ValueMenu)
+                    .or_else(|| {
+                        profile
+                            .as_mut()
+                            .map(|p| p as &mut dyn source_filter::ValueMenu)
+                    }),
                 &ensure_current,
             )?,
             _ => None,

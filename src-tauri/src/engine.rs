@@ -930,7 +930,7 @@ fn exec(db: &Path, op: &str, args: &Value) -> Fallible<Value> {
             let generation = (op == "search")
                 .then(|| redis_cache::generation(db, args))
                 .flatten();
-            let coverage = if matches!(op, "search" | "lookup_values")
+            let coverage = if matches!(op, "search" | "lookup_values" | "profile_values")
                 && !yes(&args["memoryOnly"])
                 && list(&args["readSessionIds"]).is_empty()
             {

@@ -7,7 +7,13 @@ fn key(s: &str) -> String {
 
 pub(super) struct SourceFilter {
     pub(super) column: String,
-    values: HashSet<String>,
+    pub(super) mode: Mode,
+}
+
+pub(super) enum Mode {
+    Contains(String),
+    Exact(String),
+    OneOf(HashSet<String>, bool),
 }
 
 impl SourceFilter {
@@ -27,21 +33,27 @@ impl SourceFilter {
             }
             filters.push(Self {
                 column: column.into(),
-                values,
+                mode: Mode::OneOf(values, false),
             });
         }
         Ok(filters)
     }
 
     pub(super) fn matches(&self, raw: &str) -> bool {
-        self.values.contains(&key(raw))
+        match &self.mode {
+            Mode::Contains(s) => query::fold(raw).contains(s),
+            Mode::Exact(s) => key(raw) == *s,
+            Mode::OneOf(values, _) => values.contains(&key(raw)),
+        }
     }
 
     pub(super) fn terms(&self, extended: bool) -> Option<String> {
-        if self.values.len() > 32 {
-            return None;
-        }
-        self.values
+        let values = match &self.mode {
+            Mode::Contains(s) | Mode::Exact(s) => return query::terms(s, extended, 3),
+            Mode::OneOf(values, _) if !values.is_empty() && values.len() <= 32 => values,
+            _ => return None,
+        };
+        values
             .iter()
             .map(|v| query::terms(v, extended, 3).map(|s| format!("({s})")))
             .collect::<Option<Vec<_>>>()
@@ -49,7 +61,10 @@ impl SourceFilter {
     }
 
     pub fn accepts(&self, hit: &Hit, pref: &Value, scope: &Value) -> bool {
-        column_value(hit, &self.column, pref, scope).is_some_and(|v| self.matches(v))
+        column_value(hit, &self.column, pref, scope).map_or_else(
+            || matches!(&self.mode, Mode::OneOf(_, true)),
+            |v| self.matches(v),
+        )
     }
 }
 
@@ -66,6 +81,17 @@ pub(super) fn column_value<'a>(
 pub(super) fn column_index(hit: &Hit, column: &str, pref: &Value, scope: &Value) -> Option<usize> {
     let i = hit.headers.iter().position(|h| h == column)?;
     query::allows(hit, pref, scope, "", i).then_some(i)
+}
+
+// Both menus must preserve first spelling, blank semantics and exact counts.
+// Only the linked pane may omit unsearched values from the scan: standard
+// profiles also report the total and blank count before the menu search.
+pub(super) trait ValueMenu {
+    fn column(&self) -> &str;
+    fn terms(&self, _extended: bool) -> Option<String> {
+        None
+    }
+    fn add_count(&mut self, value: &str, count: usize);
 }
 
 pub(super) struct Choices<'a> {
@@ -99,12 +125,16 @@ impl<'a> Choices<'a> {
         };
         self.add_count(value, 1);
     }
-
-    pub(super) fn terms(&self, extended: bool) -> Option<String> {
+}
+impl ValueMenu for Choices<'_> {
+    fn column(&self) -> &str {
+        self.column
+    }
+    fn terms(&self, extended: bool) -> Option<String> {
         query::terms(&self.search, extended, 3)
     }
 
-    pub(super) fn add_count(&mut self, value: &str, count: usize) {
+    fn add_count(&mut self, value: &str, count: usize) {
         let k = key(value);
         if !k.contains(&self.search) {
             return;
@@ -123,7 +153,9 @@ impl<'a> Choices<'a> {
             .or_insert_with(|| (value.trim().into(), 0))
             .1 += count;
     }
+}
 
+impl Choices<'_> {
     pub fn finish(self) -> Value {
         let values: Vec<_> = self
             .counts
@@ -188,7 +220,7 @@ impl<'a> Plan<'a> {
         sheet: i64,
         count: usize,
         headers: &[String],
-        filters: &'a [SourceFilter],
+        filters: impl IntoIterator<Item = &'a SourceFilter>,
         check: &impl Fn() -> Fallible<()>,
     ) -> Fallible<Option<Self>> {
         let mut plan = Self {

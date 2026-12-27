@@ -1,21 +1,14 @@
 //! Column filters run before paging and selection. Build sets once, even when
 //! revisiting every row in a large filtered export.
 use super::*;
-use source_filter::column_value;
+use source_filter::{column_value, Mode, ValueMenu};
 const MAX_KEYS: usize = 32_768;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const PAGE: usize = 300;
 
-enum Mode {
-    Contains(String),
-    Exact(String),
-    OneOf(HashSet<String>, bool),
-}
-
 pub(super) struct Rule<'a> {
     group: &'a str,
-    column: &'a str,
-    mode: Mode,
+    filter: SourceFilter,
 }
 
 impl<'a> Rule<'a> {
@@ -48,25 +41,22 @@ impl<'a> Rule<'a> {
             };
             rules.push(Self {
                 group,
-                column,
-                mode,
+                filter: SourceFilter {
+                    column: column.into(),
+                    mode,
+                },
             });
         }
         Ok(rules)
     }
 
+    pub fn for_group(&self, hit: &Hit) -> Option<&SourceFilter> {
+        (self.group.is_empty() || self.group == hit.group).then_some(&self.filter)
+    }
+
     pub fn accepts(&self, hit: &Hit, pref: &Value, args: &Value) -> bool {
-        if !self.group.is_empty() && self.group != hit.group {
-            return true;
-        }
-        let value = column_value(hit, self.column, pref, args);
-        match &self.mode {
-            Mode::Contains(s) => value.is_some_and(|v| query::fold(v).contains(s)),
-            Mode::Exact(s) => value.is_some_and(|v| query::fold(v.trim()) == *s),
-            Mode::OneOf(set, missing) => {
-                value.map_or(*missing, |v| set.contains(&query::fold(v.trim())))
-            }
-        }
+        self.for_group(hit)
+            .is_none_or(|f| f.accepts(hit, pref, args))
     }
 }
 
@@ -97,23 +87,34 @@ impl<'a> Profile<'a> {
     }
 
     pub fn add(&mut self, h: &Hit, pref: &Value, a: &Value) {
-        self.total += 1;
-        let Some(value) = column_value(h, self.column, pref, a) else {
+        if let Some(value) = column_value(h, self.column, pref, a) {
+            self.add_count(value, 1);
+        } else {
+            self.total += 1;
             self.missing += 1;
-            return;
-        };
+        }
+    }
+}
+
+impl ValueMenu for Profile<'_> {
+    fn column(&self) -> &str {
+        self.column
+    }
+
+    fn add_count(&mut self, value: &str, count: usize) {
+        self.total += count;
         let value = value.trim();
         if value.is_empty() {
-            self.blank += 1;
+            self.blank += count;
             return;
         }
         let key = query::fold(value);
         if !key.contains(&self.search) {
             return;
         }
-        self.matched += 1;
+        self.matched += count;
         if let Some(cell) = self.counts.get_mut(&key) {
-            cell.1 += 1;
+            cell.1 += count;
             return;
         }
         // Stop admitting new keys at the budget, never stop scanning. Thus
@@ -124,9 +125,11 @@ impl<'a> Profile<'a> {
             return;
         }
         self.bytes += size;
-        self.counts.insert(key, (value.into(), 1));
+        self.counts.insert(key, (value.into(), count));
     }
+}
 
+impl Profile<'_> {
     pub fn finish(self) -> Value {
         let distinct = self.counts.len();
         let unique = self

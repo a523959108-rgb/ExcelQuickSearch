@@ -646,6 +646,9 @@ mod tests {
             let c = open(&db)?;
             let a = result::run_with(&c, &args, op, None, Some(&cache))?.0;
             let b = result::run(&c, &args, op)?.0;
+            if op == "profile_values" {
+                assert_eq!(a, b, "profile {args}");
+            }
             for k in ["items", "groups", "total", "hasMore", "sheetCounts"] {
                 assert_eq!(a[k], b[k], "{k}, {args}");
             }
@@ -674,6 +677,42 @@ mod tests {
         run("search", json!({"sourceFilters":[level]}))?;
         run("search", json!({"query":"层级:a","offset":4000}))?;
         run("search", json!({"query":"分区:北区","limit":50}))?;
+        let g = &page["items"][0]["group"];
+        for cond in [
+            json!({"column":"层级","exact":true,"value":"Ａ","group":g}),
+            json!({"column":"层级","value":" A ","group":g}),
+            json!({"column":"层级","values":["b",""],"group":g}),
+            json!({"column":"层级","missing":true,"group":g}),
+            json!({"column":"不存在","missing":true,"group":g}),
+            json!({"column":"分区","values":["南区"],"group":"different"}),
+            json!({"column":"客户","value":"户081"}),
+        ] {
+            run(
+                "search",
+                json!({"filters":[north,cond],"offset":2,"limit":11}),
+            )?;
+            run(
+                "search",
+                json!({"filters":[cond],"query":"分区:北区","limit":10}),
+            )?;
+            run(
+                "profile_values",
+                json!({"column":"币种","group":g,"filters":[cond,south]}),
+            )?;
+        }
+        for col in ["客户", "层级", "南区字段", "无此列"] {
+            for q in ["", "户081", "Ａ"] {
+                run(
+                    "profile_values",
+                    json!({"column":col,"group":g,"searchValue":q,"filters":[level,south]}),
+                )?;
+            }
+        }
+        run("search", json!({"filters":[north],"quick":true,"limit":23}))?;
+        run(
+            "search",
+            json!({"filters":[south],"offset":4070,"limit":23}),
+        )?;
         let choices = run(
             "lookup_values",
             json!({"column":"层级","sourceFilters":[south,level]}),
@@ -705,6 +744,11 @@ mod tests {
             json!({"sourceFilters":[north,level],"offset":660}),
         )?;
         run("search", json!({"query":"分区:北区"}))?;
+        run(
+            "profile_values",
+            json!({"column":"客户","group":g,"searchValue":"户081","filters":[north]}),
+        )?;
+        run("search", json!({"filters":[level,north],"offset":88}))?;
         load(true)?;
         assert_eq!(run("search", req)?["total"], 4099);
         assert_eq!(fs::read(&src)?, b"original");
