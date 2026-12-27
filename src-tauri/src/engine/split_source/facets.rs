@@ -1,8 +1,10 @@
 //! Optional low-cardinality indexes owned by the immutable split sheet.
 //! Snapshot transactions publish (or discard) the entire sheet including
 //! its indexes. A previous library need not migrate or re-attach anything.
+mod han;
 mod occupancy;
 use super::*;
+pub(in crate::engine) use han::candidates as han_columns;
 use miniz_oxide::{deflate::compress_to_vec, inflate::decompress_to_vec_with_limit};
 pub(in crate::engine) use occupancy::counts as cell_counts;
 use std::collections::HashMap;
@@ -73,6 +75,7 @@ impl Column {
 pub(super) struct Builder {
     columns: Vec<Column>,
     occupancy: occupancy::Writer,
+    han: han::Writer,
     seen: usize,
 }
 
@@ -84,6 +87,7 @@ impl Builder {
         c.execute_batch(CREATE)?;
         Ok(Self {
             occupancy: occupancy::Writer::new(width),
+            han: han::Writer::new(width),
             columns: (0..width.min(MAX_SAMPLE_COLUMNS))
                 .map(|index| Column {
                     index,
@@ -104,6 +108,7 @@ impl Builder {
     ) -> Fallible<()> {
         for row in rows {
             self.occupancy.push(row, self.seen);
+            self.han.push(row);
             let mut i = 0;
             while i < self.columns.len() {
                 let col = &mut self.columns[i];
@@ -140,6 +145,7 @@ impl Builder {
 
     pub(super) fn finish(&mut self, c: &Connection, sheet: i64) -> Fallible<()> {
         self.occupancy.flush(c, sheet, self.seen, true)?;
+        self.han.finish(c, sheet, self.seen)?;
         for col in &mut self.columns {
             col.flush(c, sheet)?;
             let mut labels = vec![""; col.ids.len()];
@@ -166,6 +172,10 @@ fn available(c: &Connection, count: usize) -> Fallible<bool> {
             [], |r| r.get::<_,bool>(0))?)
 }
 impl Dictionary {
+    pub fn index(&self) -> usize {
+        self.column
+    }
+
     // A positive witness only. A non-match here says nothing about other
     // columns (including those dropped at the distinct-value limit).
     pub fn containing(
@@ -282,6 +292,12 @@ mod tests {
         builder.push(&c, 1, &tail)?;
         builder.finish(&c, 1)?;
         assert!(Dictionary::open(&c, 1, 1, n)?.is_none());
+        assert_eq!(han_columns(&c, 1, n, 3, "大")?, Some(vec![2]));
+        assert_eq!(han_columns(&c, 1, n, 3, "大Ａ")?, Some(vec![2]));
+        assert_eq!(han_columns(&c, 1, n, 3, "小")?, Some(vec![]));
+        assert_eq!(han_columns(&c, 1, n + 1, 3, "大")?, None);
+        assert_eq!(han_columns(&c, 1, n, 3, "a")?, None);
+        assert_eq!(han_columns(&c, 2, n, 3, "大")?, None);
         assert!(Dictionary::open(&c, 1, 0, n + 1)?.is_none());
         assert_eq!(
             c.query_row(
@@ -326,6 +342,8 @@ mod tests {
             builder.push(&c, 2, &data)?;
         }
         builder.finish(&c, 2)?;
+        let cols = han_columns(&c, 2, MIN_ROWS, 300, "低基数")?.unwrap();
+        assert!(cols.contains(&200) && cols.contains(&299) && !cols.contains(&0));
         assert_eq!(
             c.query_row(
                 "SELECT count(*) FROM split_facets_v1 WHERE part=0 AND col>=0",

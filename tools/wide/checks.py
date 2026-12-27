@@ -178,7 +178,7 @@ def query(call, n, result, pair, extended=False):
                         verify(name, n, pos, hit["values"])
 
 
-def align(call, n, result, direction, full=True, tail=False):
+def align(call, n, result, direction, full=True, tail=False, multi=False):
     info, tabs = library(call, n, True)
     left, right = direction
     a, b = tabs[left], tabs[right]
@@ -189,7 +189,13 @@ def align(call, n, result, direction, full=True, tail=False):
         a["column"] = b["column"] = "明细唯一序号"
         expected = dict(total=n, details=n, distinct=n, one=n, many=0, blank=0, none=0)
     else:
-        args["checks"] = [dict(source="金额", target="金额")]
+        fields = ["金额"] if not multi else [
+            "客户名称", "金额", "项目名称", "合同号", "3月数量", "6月产品", "6月回款", "7月状态",
+            "9月折扣率", "12月渠道", "币种", "明细唯一序号"]
+        indices = [a["headers"].index(field) for field in fields]
+        check([b["headers"][i] for i in indices] == fields, "Target field ordering")
+        args["checks"] = [dict(source=field, target=field) for field in fields]
+        result["compareColumns"] = [i+1 for i in indices]
         u = n//100
         expected = dict(total=n+u if forward else n, details=98*u, distinct=(98 if forward else 97)*u,
                         one=(96 if forward else 98)*u, many=u if forward else 0, blank=u,
@@ -211,7 +217,9 @@ def align(call, n, result, direction, full=True, tail=False):
                 check(item["left"][99] == item["right"][99], "Tail alignment")
             else:
                 check(item["left"][4] and item["left"][4] == item["right"][4], "Wrong linked ID")
-                changed = item["left"][5] != item["right"][5]
+                changed = [i for i, j in enumerate(indices)
+                           if item["left"][j].strip() != item["right"][j].strip()]
+                check(item["changed"] == changed, f"{label} incorrect differing field list")
                 check(item["verdict"] == ("different" if changed else "same"), "Wrong value comparison")
                 if status == "different":
                     check(changed, "Difference filter")

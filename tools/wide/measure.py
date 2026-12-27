@@ -137,13 +137,13 @@ def run(opts, result):
             elif stage in ("single", "lookup"):
                 query(call, n, result, stage == "lookup", opts.extended)
             else:
-                align(call, n, result, stage[:2], not opts.first_only, stage.endswith("tail"))
+                align(call, n, result, stage[:2], not opts.first_only, stage.endswith("tail"), stage.endswith("multi"))
 
 
 if __name__ == "__main__":
     cmd = argparse.ArgumentParser(description=__doc__)
     cmd.add_argument("stage", choices=["seedA", "seedB", "ingestA", "ingestB", "single",
-                                      "warehouse", "lookup", "AB", "BA", "ABtail", "BAtail", "repeat", "long", "left", "order"])
+                                      "warehouse", "lookup", "AB", "BA", "ABtail", "BAtail", "ABmulti", "BAmulti", "repeat", "long", "left", "order"])
     cmd.add_argument("--rows", type=int, default=100_000)
     cmd.add_argument("--engine", type=Path, default=Path("src-tauri/target/release/examples/wide"))
     cmd.add_argument("--root", type=Path, required=True)

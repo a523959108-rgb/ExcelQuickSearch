@@ -681,6 +681,10 @@ mod tests {
         run("search", json!({"sourceFilters":[level]}))?;
         run("search", json!({"query":"层级:a","offset":4000}))?;
         run("search", json!({"query":"分区:北区","limit":50}))?;
+        run("search", json!({"query":"南区","limit":12}))?;
+        run("search", json!({"query":"未匹配","limit":12}))?;
+        run("search", json!({"query":"客户:南区","limit":12}))?;
+        run("search", json!({"query":"客户:北区","limit":12}))?;
         // A matching high-cardinality field in a 南区 row must survive even
         // if the region dictionary proves the other 4,100 matches.
         assert_eq!(

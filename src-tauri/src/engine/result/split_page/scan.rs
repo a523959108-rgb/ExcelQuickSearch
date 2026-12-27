@@ -1,7 +1,7 @@
 //! Count and filter a published snapshot, projecting only the columns used
 //! by this request. Values for the returned page still come from the view.
 use super::*;
-use crate::engine::split_source::facets::{cell_counts, Dictionary};
+use crate::engine::split_source::facets::{cell_counts, han_columns, Dictionary};
 use alignment::projection::Projection;
 use source_filter::{Mask, Plan};
 
@@ -88,6 +88,7 @@ impl Request<'_> {
         &self,
         sheet: i64,
         span: usize,
+        width: usize,
         mask: &mut Mask,
         test: &Test<'_>,
         check: &impl Fn() -> Fallible<()>,
@@ -96,6 +97,11 @@ impl Request<'_> {
             return Ok(false);
         };
         let c = self.c;
+        let possible = han_columns(c, sheet, span, width, word)?;
+        if possible.as_ref().is_some_and(Vec::is_empty) {
+            mask.0 = vec![0; span.div_ceil(64)];
+            return Ok(true);
+        }
         let Some(dict) = Dictionary::containing(c, sheet, span, word)? else {
             return Ok(false);
         };
@@ -103,6 +109,10 @@ impl Request<'_> {
         proven.intersect(c, span, &dict, |s| s.contains(*word), check)?;
         for (bits, allowed) in proven.0.iter_mut().zip(&mask.0) {
             *bits &= allowed;
+        }
+        if possible.as_deref() == Some(&[dict.index()][..]) {
+            *mask = proven;
+            return Ok(true);
         }
         let (lo, hi) = (self.bounds.lo, self.bounds.hi);
         let mut st = c.prepare(
@@ -167,6 +177,13 @@ impl Request<'_> {
         {
             return Ok(None);
         }
+        if let Test::Column(col, word, _) = test {
+            if han_columns(c, *sheet, span, flags.len(), word)?
+                .is_some_and(|columns| !columns.contains(&col.key))
+            {
+                return Ok(Some((Positions::default(), vec![true; flags.len()])));
+            }
+        }
         let unfiltered = active.is_empty();
         let Some(mut plan) = Plan::new(c, *sheet, span, &sample.headers, active, check)? else {
             return Ok(None);
@@ -180,7 +197,7 @@ impl Request<'_> {
             }
         }
         if !indexed && plan.indexed() && choices.is_none() {
-            indexed = self.prove_han(*sheet, span, &mut plan.mask, test, check)?;
+            indexed = self.prove_han(*sheet, span, flags.len(), &mut plan.mask, test, check)?;
         }
         let mut positions = Positions::default();
         let mut presence = Presence::new(flags);
