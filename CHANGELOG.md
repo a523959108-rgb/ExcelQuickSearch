@@ -2,6 +2,10 @@
 
 ## 0.6.0-beta.6 · 2026-12-28
 
+[Windows 下载](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/tag/v0.6.0-beta.6) · [双千万行宽表实测](https://github.com/a523959108-rgb/ExcelQuickSearch/blob/beta/docs/beta6/wide-100.md) · [回归记录](https://github.com/a523959108-rgb/ExcelQuickSearch/releases/download/v0.6.0-beta.6/Windows-tests.md) · [构建提交](https://github.com/a523959108-rgb/ExcelQuickSearch/commit/87d4f8a53af452c39087f0afe324f0082e4dd145)
+
+升级前备份两库。旧查询快照可继续使用，完成当前对账后手动刷新以启用新索引。测试中两个源库接入耗时合计约 55 分钟，峰值工作集升至 2.74 GiB，建议提前安排接入并预留磁盘。
+
 - 修复只读快照内部行号不连续时，主表排序报错或框选导出错行的问题。
 - 调整比对每页行数或“忽略全空列”时，待新结果成功返回再应用设置。中途停止仍按原页长翻页，避免漏行或重复。
 - 支持在多份只读拆分快照间合并命中计数与空列状态。跨表翻页遵循原有行序，单表刷新后也会重新核对结果。
