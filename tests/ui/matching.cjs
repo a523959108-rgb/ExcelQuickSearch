@@ -102,9 +102,10 @@ async function run(kind){
      await p.evaluate(()=>{
       const bridge=window.__TAURI_INTERNALS__,invoke=bridge.invoke
       let blocked,stop,armed=true
+      window.blockNextPage=()=>{armed=true}
       bridge.invoke=async(command,msg)=>{
        if(command==='engine_cmd'){
-        if(armed&&['align','align_prepare'].includes(msg?.op)){
+        if(armed&&['align','align_prepare','align_page'].includes(msg?.op)){
          armed=false;blocked=msg.args.comparisonId
          return new Promise((_,reject)=>{stop=()=>reject(Error('比对已停止'))})
         }
@@ -133,6 +134,19 @@ async function run(kind){
      const requests=window.calls.filter(a=>['align','align_prepare'].includes(a.args?.op))
      return requests.length===1&&requests[0].args.args.comparisonId!==window.stopped
     }))
+    if(kind==='L02'){
+     const size=label('比对每页行数')
+     assert.equal(await size.inputValue(),'50')
+     await p.evaluate(()=>window.blockNextPage())
+     await size.selectOption('100')
+     await p.getByText('正在读取目标表 · 8,192 / 10,000,000 行').waitFor()
+     await click('停止比对')
+     await p.getByText('已停止比对，仍显示上一次结果',{exact:true}).waitFor()
+     assert.equal(await size.inputValue(),'50')
+     await label('目标表明细').getByText('HT-999',{exact:true}).first().waitFor()
+     await size.selectOption('100')
+     await p.waitForFunction(()=>document.querySelector('[aria-label="比对每页行数"]').value==='100')
+    }
    }
   }
   assert.deepEqual(errors,[])

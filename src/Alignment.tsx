@@ -189,6 +189,10 @@ export function Alignment({source,targets,lookup,query,pref,patch,revision,close
    const data=await session.read(mode,{...scope,offset:start,limit:size,status:which,hideEmpty,uniqueTargets},fresh,
     label=>{if(request===requestId.current)progress(label)})
    if(request!==requestId.current)return
+   // Commit navigation and display preferences with the page. Stopping an
+   // in-flight resize must leave the previous report's next offset intact.
+   if(size!==limit)resize(size)
+   if(hideEmpty!==!!pref.lookupHideEmpty)patch({lookupHideEmpty:hideEmpty})
    show(data);setUnique(uniqueTargets);go(start);filter(which);scroll(0)
   }catch(e){if(request===requestId.current){fail(String(e));show(undefined)}}
   finally{if(request===requestId.current)pending(false)}
@@ -255,12 +259,12 @@ export function Alignment({source,targets,lookup,query,pref,patch,revision,close
     </select></label>
     {busy?<button key="stop" onClick={stop}><RefreshCw className="spin" aria-hidden="true"/>停止比对</button>:
      <button key="run" className="primary" disabled={!mayCompare} onClick={()=>run(0,"all",!!pref.lookupHideEmpty,true)}>开始比对</button>}
-    <Tick label="忽略全空列" v={!!pref.lookupHideEmpty} change={v=>{if(!busy){patch({lookupHideEmpty:v});if(report)void run(offset,status,v)}}}/>
+    <Tick label="忽略全空列" v={!!pref.lookupHideEmpty} change={v=>{if(!busy){if(report)void run(offset,status,v);else patch({lookupHideEmpty:v})}}}/>
     <small className="clip grow" title={lookup.filter}>沿用主表{lookup.sourceFilters?.length?" "+lookup.sourceFilters.length+" 列":""}筛选{lookup.filter?"及搜索词「"+lookup.filter+"」":""} · 按编码或名称整格匹配，空值不互配</small>
     <label>每页<select aria-label="比对每页行数" value={limit} disabled={busy} onChange={e=>{
      const size=+e.target.value
-     resize(size)
      if(report)void run(0,status,!!pref.lookupHideEmpty,false,size)
+     else resize(size)
     }}>{distinct([10,25,50,100].map(n=>Math.min(n,maxRows))).map(n=><option key={n}>{n}</option>)}</select></label>
     <button disabled={busy||!report?.items.length} onClick={copy}><Copy/>{unique&&!checking?"复制本页独立目标":"复制本页"}</button>
     <button disabled={busy||!report?.total} aria-haspopup="dialog" title="导出当前筛选的全部页，沿用明细或按目标行汇总设置" onClick={()=>download(true)}><FileDown/>{status==="different"?"导出差异":"导出全部页"}</button>
