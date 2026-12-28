@@ -470,3 +470,62 @@ fn off_page_link_checks_the_selected_column_and_counts_only_true_matches() -> Fa
     }
     Ok(())
 }
+
+#[test]
+fn split_master_sort_and_range_skip_rowid_gaps() -> Fallible<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("gap.db");
+    let source = dir.path().join("gap.duckdb");
+    fs::write(&source, b"fixture")?;
+    init(&db)?;
+    // Reserve an id between two chunks, then release the extra row while
+    // staging. The published sheet is dense in Excel ordinals, not rowids.
+    open(&db)?.execute_batch(
+        "CREATE TRIGGER reserve_id AFTER INSERT ON rows WHEN NEW.excel_row_num=256 BEGIN
+           INSERT INTO rows(sheet_id,excel_row_num,values_json,row_digest,tokens)
+             VALUES(NEW.sheet_id,768,'[\"reserved\"]','','');
+         END;
+         CREATE TRIGGER release_id AFTER INSERT ON rows WHEN NEW.excel_row_num=257 BEGIN
+           DELETE FROM rows WHERE sheet_id=NEW.sheet_id AND excel_row_num=768;
+         END;",
+    )?;
+    let info = command(&db, "get", json!({}))?;
+    index_split_source(
+        &db,
+        text(&info["dbId"]),
+        &source,
+        |send| {
+            send(json!({"source":{"headers":["编号"],"total":768}}))?;
+            for base in [0, 256, 512] {
+                let chunk: Vec<_> = (1..=256).map(|i| [(i + base).to_string()]).collect();
+                send(json!({"chunk":chunk}))?;
+            }
+            Ok(768)
+        },
+        |_, _| {},
+    )?;
+    let span: usize =
+        open(&db)?.query_row("SELECT max(id)-min(id)+1 FROM rows", [], |r| r.get(0))?;
+    assert_eq!(span, 769);
+    let tab = &command(&db, "catalog", json!({}))?[0];
+    let mut args = json!({"fileId":tab["fileId"],"groupBy":"sheet","offset":510,"limit":4,
+        "sort":{"column":"编号","desc":true}});
+    let page = command(&db, "search", args.clone())?;
+    assert_eq!(page["total"], 768);
+    let values: Vec<_> = list(&page["items"])
+        .iter()
+        .map(|h| text(&h["values"][0]))
+        .collect();
+    assert_eq!(values, ["258", "257", "256", "255"]);
+    let group = text(&page["groups"][0]["key"]);
+    args["sort"] = Value::Null;
+    args["selection"] = json!({"ids":[],"ranges":[{"group":group,"first":254,"last":257,
+        "columns":["编号"]}],"columns":{(group):["编号"]}});
+    let mut exported = vec![];
+    visit_selected(&db, &args, &mut |hit| {
+        exported.push(hit.values[0].clone());
+        Ok(())
+    })?;
+    assert_eq!(exported, ["255", "256", "257", "258"]);
+    Ok(())
+}

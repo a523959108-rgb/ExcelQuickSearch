@@ -201,7 +201,17 @@ impl Request<'_> {
         }
         let mut positions = Positions::default();
         let mut presence = Presence::new(flags);
-        if unfiltered && matches!(test, Test::Master) && choices.is_none() {
+        // The snapshot records its exact row count in last_row_num. An ID
+        // envelope with gaps must collect actual IDs via ROW_WINDOW below.
+        if unfiltered
+            && matches!(test, Test::Master)
+            && choices.is_none()
+            && c.query_row(
+                "SELECT last_row_num FROM sheets WHERE id=?1",
+                [sheet],
+                |r| r.get::<_, usize>(0),
+            )? == span
+        {
             positions.bits = vec![u64::MAX; span.div_ceil(64)];
             if !span.is_multiple_of(64) {
                 if let Some(last) = positions.bits.last_mut() {
